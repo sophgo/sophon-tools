@@ -201,6 +201,14 @@ test 算子： =  !=  -eq  -ne  -lt  -le  -gt  -ge  -z  -n  !  -a  -o
 6. **`CONFIG_SYS_MAXARGS` 上限**：`test` 与 `setenv` 的 `U_BOOT_CMD` 用的是
    `CONFIG_SYS_MAXARGS`。本文最长的一条命令（`ota_fail` 的闪灯链）远低于常见默认值 16，
    但若某产品改小了该值需复核。
+7. **bm1684 的 env 落点与 OTA 写入区可能重叠（既有事实，本次未改）**：
+   `build/bm1684/.config` 是 `CONFIG_ENV_IS_IN_MMC` + `CONFIG_ENV_OFFSET=0x0` +
+   `CONFIG_ENV_SIZE=0x100000` + `CONFIG_SYS_MMC_ENV_DEV=0`，也就是 `saveenv` 写到 eMMC
+   用户区起始处；而 OTA 分区段的第一段正是把 gpt 写到起始扇区 `0x0`。
+   **旧版脚本在每个段尾同样会 `saveenv`**（`ota_update_flag_add1` 里），所以这不是本次
+   改动引入的，本文也不对它的实际后果下结论 —— 需要真机确认 bm1684 上这块区域是否被
+   U-Boot 预留、以及 GPT 写入后 env 是否失效。CV 三款用 `ENV_IS_IN_FAT`（`mmc 0:1`
+   的 `u-boot.env` 文件），不受这一条影响。
 
 ## 6. 复核方法（可复跑）
 
