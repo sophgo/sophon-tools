@@ -30,8 +30,15 @@ ROOT = os.environ.get("VALEN_ROOT", "/w")
 
 
 def load_requests(path, scene):
-    """Read a shared request list and make its image paths absolute."""
-    cases = []
+    """Read a shared request list and resolve its media, without substituting.
+
+    A named image that cannot be found is an error rather than a silent swap for
+    the default scene: answering a different picture would make the two official
+    references describe different inputs, and it is how a picture-only predicate
+    case once got an answer for an image that was never sent.
+    """
+    scene_dir = os.path.dirname(os.path.abspath(scene))
+    cases, missing = [], []
     for case in json.load(open(path)):
         request = json.loads(json.dumps(case["request"]))
         for message in request.get("input") if isinstance(request.get("input"), list) else []:
@@ -39,11 +46,20 @@ def load_requests(path, scene):
                 if part.get("type") != "input_image":
                     continue
                 name = part["image_url"]
-                if not os.path.isabs(name):
-                    beside = os.path.join(os.path.dirname(os.path.abspath(scene)), os.path.basename(name))
-                    name = beside if os.path.isfile(beside) else scene
-                part["image_url"] = os.path.abspath(name)
+                candidates = [name] if os.path.isabs(name) else [
+                    os.path.join(scene_dir, name), os.path.abspath(name)]
+                found = next((os.path.abspath(c) for c in candidates if os.path.isfile(c)), None)
+                if found is None:
+                    missing.append({"case": case["name"], "path": name, "tried": candidates})
+                    continue
+                part["image_url"] = found
         cases.append({"name": case["name"], "request": request})
+    if missing:
+        print("missing media in the request list:", file=sys.stderr)
+        for item in missing:
+            print(f"  {item['case']}: {item['path']} (tried {', '.join(item['tried'])})",
+                  file=sys.stderr)
+        raise SystemExit(2)
     return cases
 
 

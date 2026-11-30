@@ -55,6 +55,22 @@ def compare(reference, actual):
             return False
         return True
 
+    def numeric_or_null(value, kind, case, name):
+        """Required numeric fields must be present, numeric and finite.
+
+        `confidence` used to fall into the metadata branch, which recorded a row
+        and never failed: a NaN or null confidence passed. These fields are part
+        of the public contract, so a missing/non-finite value is a failure, while
+        a valid number keeps the existing (unchanged) comparison rule.
+        """
+        if value is None:
+            fail(kind, case, name, "required value is missing or null")
+            return False
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            fail(kind, case, name, f"expected a number, got {type(value).__name__}")
+            return False
+        return numeric(value, kind, case, name)
+
     for case_name, ref_case in reference["cases"].items():
         act_case = actual["cases"].get(case_name)
         if act_case is None:
@@ -62,9 +78,14 @@ def compare(reference, actual):
             continue
         for key, ref_value in ref_case["answers"].items():
             name, field = key.rsplit(".", 1)
-            act_value = act_case["answers"].get(key)
-            if act_value is None:
+            if key not in act_case["answers"]:
                 fail("missing_answer", case_name, name, f"{field} absent")
+                continue
+            act_value = act_case["answers"][key]
+            if act_value is None:
+                # Present but null is its own defect: `get()` collapsed it into
+                # "absent" and the field then went unchecked.
+                fail("null_answer", case_name, name, f"{field} present but null")
                 continue
             if field == "probability":
                 error = abs(ref_value - act_value)
@@ -124,7 +145,13 @@ def compare(reference, actual):
                         continue
                     worst = max(abs(a - b) for a, b in zip(ref_value, act_value))
                     rows.append(("point", case_name, name, ref_value, act_value, worst))
-            elif field in ("confidence", "value", "label", "type"):
+            elif field == "confidence":
+                # Required number on choice, score and bbox answers. The value
+                # itself is not gated (no tolerance was ever specified for it),
+                # but it must exist and be finite.
+                if numeric_or_null(act_value, "confidence", case_name, name):
+                    rows.append(("confidence", case_name, name, ref_value, act_value, 0.0))
+            elif field in ("value", "label", "type"):
                 rows.append(("meta", case_name, name, ref_value, act_value, 0.0))
 
     return rows, failures

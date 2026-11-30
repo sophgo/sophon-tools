@@ -61,6 +61,23 @@ def expected_candidates(question):
     return []
 
 
+def required(answers, field, path, add):
+    """Fetch a required answer field, distinguishing absent from null.
+
+    `answers.get(field)` collapses "key missing" and "key present with null"
+    into `None`, so a null silently skipped every check below it and the file
+    passed. Both are reported; null gets its own kind so the fix is obvious.
+    """
+    if field not in answers:
+        add("missing_field", path, "absent")
+        return None
+    value = answers[field]
+    if value is None:
+        add("null_value", path, "present but null")
+        return None
+    return value
+
+
 def finite(value, path, add):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         add("non_numeric", path, f"expected a number, got {type(value).__name__}")
@@ -80,20 +97,28 @@ def check_distribution(entries, question, path, add):
     if len(entries) != len(want):
         add("candidate_count", path, f"{len(entries)} entries, request declares {len(want)}")
         return
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            add("bad_shape", f"{path}[{index}]", f"expected an object, got {type(entry).__name__}")
+            return
     key = "value" if question["type"] == "choice" else "label"
     got = [(entry.get(key), entry.get("value") if key == "label" else None) for entry in entries]
     if got != want:
         add("candidate_order_or_label", path, f"{got} != {want}")
     total = 0.0
     for index, entry in enumerate(entries):
-        probability = entry.get("probability")
-        if probability is None:
-            add("missing_field", f"{path}[{index}].probability", "absent")
+        field = f"{path}[{index}].probability"
+        if "probability" not in entry:
+            add("missing_field", field, "absent")
             continue
-        if not finite(probability, f"{path}[{index}].probability", add):
+        probability = entry["probability"]
+        if probability is None:
+            add("null_value", field, "present but null")
+            continue
+        if not finite(probability, field, add):
             continue
         if not 0.0 <= probability <= 1.0:
-            add("probability_range", f"{path}[{index}].probability", repr(probability))
+            add("probability_range", field, repr(probability))
         total += probability
     if not math.isclose(total, 1.0, abs_tol=PROBABILITY_SUM_TOLERANCE):
         add("probability_sum", path, f"sums to {total:.8f}")
@@ -106,24 +131,27 @@ def check_case(case_name, case, request_case, add):
         return
     for question in request_case["questions"]:
         name = question["name"]
-        for field in expected_fields(question):
-            if field not in answers:
-                add("missing_field", f"{case_name}.{field}", "absent")
 
         if question["type"] == "predicate":
-            value = answers.get(f"{name}.probability")
+            value = required(answers, f"{name}.probability",
+                             f"{case_name}.{name}.probability", add)
             if value is not None and finite(value, f"{case_name}.{name}.probability", add):
                 if not 0.0 <= value <= 1.0:
                     add("probability_range", f"{case_name}.{name}.probability", repr(value))
 
         elif question["type"] in ("choice", "score"):
-            entries = answers.get(f"{name}.probabilities")
+            entries = required(answers, f"{name}.probabilities",
+                               f"{case_name}.{name}.probabilities", add)
             if entries is not None:
                 check_distribution(entries, question, f"{case_name}.{name}.probabilities", add)
-            value = answers.get(f"{name}.{'choice' if question['type'] == 'choice' else 'score'}")
+            field = "choice" if question["type"] == "choice" else "score"
+            value = required(answers, f"{name}.{field}", f"{case_name}.{name}.{field}", add)
             if question["type"] == "choice":
                 # The winning candidate is a declared label, not a number.
-                if value is not None:
+                if value is not None and not isinstance(value, str):
+                    add("non_numeric", f"{case_name}.{name}.choice",
+                        f"expected a declared label, got {type(value).__name__}")
+                elif value is not None:
                     allowed = [c["value"] for c in question["choices"]]
                     if value not in allowed:
                         add("choice_label", f"{case_name}.{name}.choice", f"{value!r} not in {allowed}")
@@ -131,13 +159,14 @@ def check_case(case_name, case, request_case, add):
                 top = len(question["levels"]) - 1
                 if not 0.0 <= value <= top:
                     add("score_range", f"{case_name}.{name}.score", f"{value} outside 0..{top}")
-            confidence = answers.get(f"{name}.confidence")
+            confidence = required(answers, f"{name}.confidence",
+                                  f"{case_name}.{name}.confidence", add)
             if confidence is not None and finite(confidence, f"{case_name}.{name}.confidence", add):
                 if not 0.0 <= confidence <= 1.0:
                     add("confidence_range", f"{case_name}.{name}.confidence", repr(confidence))
 
         elif question["type"] == "bbox":
-            box = answers.get(f"{name}.bbox")
+            box = required(answers, f"{name}.bbox", f"{case_name}.{name}.bbox", add)
             if box is not None:
                 if not isinstance(box, list) or len(box) != 4:
                     add("bad_shape", f"{case_name}.{name}.bbox", f"{box!r}")
@@ -146,18 +175,19 @@ def check_case(case_name, case, request_case, add):
                         add("bbox_range", f"{case_name}.{name}.bbox", f"{box} outside 0..1")
                     if not (box[0] < box[2] and box[1] < box[3]):
                         add("bbox_order", f"{case_name}.{name}.bbox", f"{box} is not x1<x2, y1<y2")
-            point = answers.get(f"{name}.point")
+            point = required(answers, f"{name}.point", f"{case_name}.{name}.point", add)
             if point is not None:
                 if not isinstance(point, list) or len(point) != 2:
                     add("bad_shape", f"{case_name}.{name}.point", f"{point!r}")
                 elif all(finite(v, f"{case_name}.{name}.point", add) for v in point):
                     if isinstance(box, list) and len(box) == 4 and all(
-                            isinstance(v, (int, float)) for v in box):
+                            isinstance(v, (int, float)) and not isinstance(v, bool) for v in box):
                         centre = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2]
                         if max(abs(a - b) for a, b in zip(centre, point)) > 1e-2:
                             add("point_not_centre", f"{case_name}.{name}.point",
                                 f"{point} vs bbox centre {centre}")
-            confidence = answers.get(f"{name}.confidence")
+            confidence = required(answers, f"{name}.confidence",
+                                  f"{case_name}.{name}.confidence", add)
             if confidence is not None and finite(confidence, f"{case_name}.{name}.confidence", add):
                 if not 0.0 <= confidence <= 1.0:
                     add("confidence_range", f"{case_name}.{name}.confidence", repr(confidence))
@@ -298,9 +328,27 @@ def _mutations(requests, good):
         key = next(k for k in answers if k.endswith(".probability"))
         answers[key] = 1.5
 
+    def null_value(document):
+        # Present but null is the shape that used to pass: `get()` returned
+        # None, every check below skipped it, and the file read as complete.
+        answers = document["cases"][first]["answers"]
+        key = next(k for k in answers if k.endswith(".probability"))
+        answers[key] = None
+
+    def null_candidate(document):
+        for case in requests:
+            for question in case["request"]["questions"]:
+                if question["type"] == "choice":
+                    document["cases"][case["name"]]["answers"][
+                        f"{question['name']}.probabilities"][0]["probability"] = None
+                    return
+        raise RuntimeError("no choice question in the request list")
+
     return [
         ("missing_case", drop_case, "missing_case"),
         ("missing_field", drop_field, "missing_field"),
+        ("null_value", null_value, "null_value"),
+        ("null_candidate", null_candidate, "null_value"),
         ("nan", nan_value, "non_finite"),
         ("inf", inf_value, "non_finite"),
         ("choice_label", wrong_choice, "choice_label"),

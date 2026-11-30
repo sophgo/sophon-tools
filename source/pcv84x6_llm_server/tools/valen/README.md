@@ -29,8 +29,11 @@ python3 run_valen.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
 # 5) 对拍（概率绝对误差、choice 排序与选项、score 标度、bbox IoU、label 与顺序）
 python3 check_reference.py onnx.json --requests requests.json   # 先确认参考本身完整
 python3 compare.py onnx.json board.json                          # 再判板端是否在门槛内
-python3 reference_delta.py ref.json onnx.json                    # 两条官方路径之间的差（噪声底）
+python3 reference_delta.py ref.json onnx.json --fail-over        # 两条官方路径之间的差（噪声底）
 ```
+
+两条参考工具的 `--cases` 都接受卡上那份 `requests.json`；给出的图片找不到时直接失败
+（退出码 2）并列出用例与路径，不会退回默认图。
 
 `--plans` 回放官方编译器产出的行；`--request` 直接在板上编译公开请求
 （`request.py`，与官方 `Compiler` 逐字节一致，见 `tests/test_valen_mask.py`）。
@@ -109,8 +112,30 @@ python3 order_probe.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
 python3 check_reference.py --self-test --requests requests.json
 ```
 
-它伪造一份应通过的文件，再逐项破坏（缺用例、缺字段、NaN、Inf、未声明选项、
-打乱标签顺序、分布和不为 1、bbox 反向、概率越界、空文档），断言每种破坏都被报出。
-`tests/test_valen_reference_tools.py` 把同一批破坏固化成 pytest 用例，
-并额外覆盖 `compare.py` 的 NaN/Inf 判负（`nan > tol` 恒为 False，不显式判就会误判通过）。
+它伪造一份应通过的文件，再逐项破坏（缺用例、缺字段、值为 null、候选概率为 null、
+NaN、Inf、未声明选项、打乱标签顺序、分布和不为 1、bbox 反向、概率越界、空文档），
+断言每种破坏都被报出。
+
+**"缺失"与"值为 null"分开报**：`answers.get(field)` 会把两者都变成 `None`，
+于是 null 字段跳过全部检查、文件读作完整。现在缺失报 `missing_field`、
+null 报 `null_value`，`compare.py` 同理区分 `missing_answer` 与 `null_answer`。
+
+`tests/test_valen_reference_tools.py` 把同一批破坏固化成 pytest 用例，并额外覆盖：
+
+- `compare.py` 的 NaN/Inf 判负（`nan > tol` 恒为 False，不显式判就会误判通过）；
+- `confidence` 这类必需数值字段的存在性与有限性（值本身不设阈值，保持原规则）；
+- `reference_delta.py --fail-over` 对 predicate / score / 候选概率的判负与非有限值；
+- 媒体解析：请求点名而找不到的图片报出用例与路径并以非零退出，**不会**替换成默认图。
+
+## 媒体解析
+
+两张不同的图、以及缺图，都必须按请求本身处理：
+
+- 相对路径先按图片所在目录解析，再按当前目录；
+- 绝对路径照用；
+- **找不到就失败**（`run_onnx_reference.py` 退出码 2，`run_reference.py` 退出码 2），
+  输出里写明用例名与尝试过的路径。
+
+不做替换的理由很直接：替换后算出的参考对应的是另一张图，板端永远对不上；
+而"只问 predicate 的图片请求拿到 0 分"这个现场问题，正是图片根本没被送进去造成的。
 

@@ -40,6 +40,37 @@ def iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def difference(a, b):
+    """Absolute delta, or None when either side is not a finite number.
+
+    Returning None rather than NaN keeps `delta > tolerance` from silently
+    answering False: a non-finite pair has no meaningful delta, and the caller
+    reports it as its own failure instead of letting it through.
+    """
+    for value in (a, b):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
+            return None
+    return abs(a - b)
+
+
+def unit_for(key):
+    """The tolerance class of one answer field.
+
+    The class decides which tolerance applies, so it has to name the field
+    rather than lump every scalar into "number": predicate probabilities and
+    score expectations each have their own budget.
+    """
+    if key.endswith(".probability"):
+        return "probability"
+    if key.endswith(".score"):
+        return "score"
+    if key.endswith(".confidence"):
+        return "confidence"
+    return "number"
+
+
 def rows(left, right):
     """Every comparable field as (case, field, left, right, delta, unit)."""
     out = []
@@ -70,23 +101,23 @@ def rows(left, right):
                     continue
                 for index, (a, b) in enumerate(zip(left_entries, right_entries)):
                     name = value[index].get("label") or value[index].get("value")
-                    out.append((case_name, f"{key}[{name}]", a, b, abs(a - b), "probability"))
+                    out.append((case_name, f"{key}[{name}]", a, b, difference(a, b), "probability"))
             elif key.endswith(".bbox"):
                 if len(value) == 4 and len(other) == 4:
                     out.append((case_name, key, value, other,
-                                max(abs(a - b) for a, b in zip(value, other)), "coordinate"))
+                                max((difference(a, b) or 0.0) if difference(a, b) is not None else math.inf
+                                    for a, b in zip(value, other)), "coordinate"))
                     out.append((case_name, f"{key}.iou", None, None, iou(value, other), "iou"))
             elif key.endswith(".point"):
                 if len(value) == 2 and len(other) == 2:
                     out.append((case_name, key, value, other,
-                                max(abs(a - b) for a, b in zip(value, other)), "coordinate"))
+                                max((difference(a, b) or 0.0) if difference(a, b) is not None else math.inf
+                                    for a, b in zip(value, other)), "coordinate"))
+            elif key.endswith(".choice"):
+                out.append((case_name, key, value, other,
+                            0.0 if value == other else 1.0, "label"))
             elif isinstance(value, (int, float)) and isinstance(other, (int, float)):
-                unit = "label" if key.endswith(".choice") else "number"
-                if key.endswith(".choice"):
-                    out.append((case_name, key, value, other,
-                                0.0 if value == other else 1.0, unit))
-                else:
-                    out.append((case_name, key, value, other, abs(value - other), unit))
+                out.append((case_name, key, value, other, difference(value, other), unit_for(key)))
             else:
                 out.append((case_name, key, value, other,
                             0.0 if value == other else 1.0, "label"))
@@ -97,26 +128,58 @@ def rows(left, right):
 
 
 def summary(entries):
+    """Per-class counts, max and mean, so the printed numbers can be recomputed.
+
+    Every non-label row lands in its class bucket, including rows whose delta is
+    not a finite number: those are counted separately rather than dropped, which
+    keeps `count` equal to the number of rows and makes the mean reproducible by
+    hand from the table above it.
+    """
     by_unit = {}
     for _, _, _, _, delta, unit in entries:
         if unit == "label":
             continue
-        bucket = by_unit.setdefault(unit, [])
-        if delta is not None and math.isfinite(delta):
-            bucket.append(delta)
+        bucket = by_unit.setdefault(unit, {"values": [], "invalid": 0})
+        if delta is None or not (isinstance(delta, (int, float)) and math.isfinite(delta)):
+            bucket["invalid"] += 1
+        else:
+            bucket["values"].append(delta)
     result = {}
-    for unit, values in by_unit.items():
-        if not values:
-            continue
+    for unit, bucket in by_unit.items():
+        values = bucket["values"]
         result[unit] = {
-            "count": len(values),
-            "max": max(values),
-            "mean": sum(values) / len(values),
+            "count": len(values) + bucket["invalid"],
+            "compared": len(values),
+            "invalid": bucket["invalid"],
+            "max": max(values) if values else None,
+            "mean": (sum(values) / len(values)) if values else None,
         }
     labels = [(case, field) for case, field, a, b, _, unit in entries
               if unit == "label" and a != b]
     result["label_mismatches"] = [{"case": c, "field": f} for c, f in labels]
     return result
+
+
+def tolerance_failures(entries):
+    """Every row that breaks its class budget, or whose delta is unusable."""
+    failures = []
+    for case, field, left, right, delta, unit in entries:
+        if unit == "label":
+            continue
+        if delta is None or not (isinstance(delta, (int, float)) and math.isfinite(delta)):
+            failures.append({"case": case, "field": field, "unit": unit,
+                             "detail": f"non-finite or unusable delta ({left!r} vs {right!r})"})
+            continue
+        if unit == "probability" and delta > TOLERANCE["probability_abs"]:
+            failures.append({"case": case, "field": field, "unit": unit,
+                             "detail": f"dP={delta:.6f} > {TOLERANCE['probability_abs']}"})
+        elif unit == "score" and delta > TOLERANCE["score_abs"]:
+            failures.append({"case": case, "field": field, "unit": unit,
+                             "detail": f"dS={delta:.6f} > {TOLERANCE['score_abs']}"})
+        elif unit == "iou" and delta < TOLERANCE["bbox_iou"]:
+            failures.append({"case": case, "field": field, "unit": unit,
+                             "detail": f"IoU={delta:.6f} < {TOLERANCE['bbox_iou']}"})
+    return failures
 
 
 def main():
@@ -141,39 +204,39 @@ def main():
             if isinstance(v, float):
                 return f"{v:.6f}"
             return str(v)
-        print(f"{case:<24}{field:<34}{fmt(a):>13}{fmt(b):>13}{delta:>12.6f}  {unit}")
+
+        shown = "n/a" if delta is None or not math.isfinite(delta) else f"{delta:.6f}"
+        print(f"{case:<24}{field:<34}{fmt(a):>13}{fmt(b):>13}{shown:>12}  {unit}")
 
     print()
     for unit, values in stats.items():
         if unit == "label_mismatches":
             continue
-        print(f"{unit:<12} n={values['count']:<4} max={values['max']:.6f} mean={values['mean']:.6f}")
+        worst = "n/a" if values["max"] is None else f"{values['max']:.6f}"
+        mean = "n/a" if values["mean"] is None else f"{values['mean']:.6f}"
+        note = f" (invalid={values['invalid']})" if values["invalid"] else ""
+        print(f"{unit:<12} n={values['count']:<4} max={worst} mean={mean}{note}")
     if stats.get("label_mismatches"):
         print("label mismatches:", json.dumps(stats["label_mismatches"], ensure_ascii=False))
     if missing:
         print("unpaired fields:", json.dumps(missing, ensure_ascii=False))
 
-    exceeded = []
-    for case, field, a, b, delta, unit in entries:
-        if unit == "probability" and delta > TOLERANCE["probability_abs"]:
-            exceeded.append(f"{case}.{field} dP={delta:.4f}")
-        elif unit == "iou" and delta < TOLERANCE["bbox_iou"]:
-            exceeded.append(f"{case}.{field} IoU={delta:.4f}")
-    if exceeded:
-        print(f"OVER TOLERANCE ({len(exceeded)})")
-        for item in exceeded:
-            print("  " + item)
+    over = tolerance_failures(entries)
+    if over:
+        print(f"OVER TOLERANCE ({len(over)})")
+        for item in over:
+            print(f"  {item['case']}.{item['field']} [{item['unit']}] {item['detail']}")
 
     if args.json_out:
         json.dump({"left": args.left, "right": args.right,
                    "rows": [{"case": c, "field": f, "left": a, "right": b,
                              "delta": d, "unit": u} for c, f, a, b, d, u in entries],
                    "summary": stats, "unpaired": missing,
-                   "over_tolerance": exceeded, "tolerance": TOLERANCE},
+                   "over_tolerance": over, "tolerance": TOLERANCE},
                   open(args.json_out, "w"), ensure_ascii=False, indent=1)
         print(f"wrote {args.json_out}")
 
-    if args.fail_over and (exceeded or missing or stats.get("label_mismatches")):
+    if args.fail_over and (over or missing or stats.get("label_mismatches")):
         return 1
     return 0
 

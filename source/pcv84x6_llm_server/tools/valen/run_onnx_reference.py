@@ -44,30 +44,63 @@ def sha256_file(path, chunk=8 * 1024 * 1024):
     return digest.hexdigest()
 
 
-def load_requests(path, scene):
+class MissingMedia(Exception):
+    """A request names media the run cannot find; substitution would be a lie."""
+
+    def __init__(self, missing):
+        self.missing = missing
+        super().__init__("; ".join(f"{item['case']}: {item['path']}" for item in missing))
+
+
+def resolve_media(request, case_name, scene_dir, failures):
+    """Resolve every image the request names, in place, without substituting.
+
+    `requests.json` names media the way the developers wrote it ("scene.png"),
+    relative to the directory the images live in. A name that does not resolve
+    is an error: silently answering a *different* image would make the board
+    comparison meaningless, and it is exactly how a one-image predicate case
+    once "passed" on a picture that was never sent. Absolute paths are taken as
+    given; relative ones are tried against the scene directory, then the
+    working directory, so a caller can point at either.
+    """
+    images = []
+    for item in request.get("input") if isinstance(request.get("input"), list) else []:
+        for part in item.get("content", []):
+            if part.get("type") != "input_image":
+                continue
+            name = part["image_url"]
+            if os.path.isabs(name):
+                candidates = [name]
+            else:
+                candidates = [os.path.join(scene_dir, name), os.path.abspath(name)]
+            found = next((os.path.abspath(c) for c in candidates if os.path.isfile(c)), None)
+            if found is None:
+                failures.append({"case": case_name, "path": name,
+                                 "tried": candidates, "error": "image not found"})
+                continue
+            part["image_url"] = found
+            images.append({"path": found, "sha256": sha256_file(found)})
+    return images
+
+
+def load_requests(path, scene, on_missing=None):
     """Read the shared request list and resolve images to absolute paths.
 
-    `requests.json` is the file shipped with the MYS-3180 card, so it names
-    media the way the developers wrote it ("scene.png"). Everything below
-    compares by request, so the image has to resolve to the same bytes the
-    board replays; the hash is recorded for both sides to check.
+    Every image is resolved and hashed so both sides can check they fed the same
+    bytes. `on_missing` receives the list of unresolvable media and decides what
+    to do; the CLI turns it into a non-zero exit that names the case and path.
     """
+    scene_dir = os.path.dirname(os.path.abspath(scene))
     cases = json.load(open(path))
-    resolved = []
+    resolved, failures = [], []
     for case in cases:
         request = json.loads(json.dumps(case["request"]))
-        images = []
-        for item in request.get("input") if isinstance(request.get("input"), list) else []:
-            for part in item.get("content", []):
-                if part.get("type") != "input_image":
-                    continue
-                name = part["image_url"]
-                if not os.path.isabs(name):
-                    candidate = os.path.join(os.path.dirname(os.path.abspath(scene)), os.path.basename(name))
-                    name = candidate if os.path.isfile(candidate) else scene
-                part["image_url"] = os.path.abspath(name)
-                images.append({"path": part["image_url"], "sha256": sha256_file(part["image_url"])})
+        images = resolve_media(request, case["name"], scene_dir, failures)
         resolved.append({"name": case["name"], "request": request, "images": images})
+    if failures:
+        if on_missing is not None:
+            on_missing(failures)
+        raise MissingMedia(failures)
     return resolved
 
 
@@ -196,11 +229,23 @@ def main():
                         help="check every asset and graph against the published SHA256 before running")
     args = parser.parse_args()
 
-    cases = load_requests(args.cases, args.scene) if args.cases else [
-        {"name": case["name"], "request": corpus.to_request(case, {"assets/scene.png": args.scene}),
-         "images": [{"path": os.path.abspath(args.scene), "sha256": sha256_file(args.scene)}]}
-        for case in corpus.text_cases() + corpus.image_cases()
-    ]
+    if args.cases:
+        try:
+            cases = load_requests(args.cases, args.scene)
+        except MissingMedia as exc:
+            # Name the case and the path, and refuse to run: answering a
+            # different image would produce a reference the board can never match.
+            print("missing media in the request list:", file=sys.stderr)
+            for item in exc.missing:
+                print(f"  {item['case']}: {item['path']} (tried {', '.join(item['tried'])})",
+                      file=sys.stderr)
+            return 2
+    else:
+        cases = [
+            {"name": case["name"], "request": corpus.to_request(case, {"assets/scene.png": args.scene}),
+             "images": [{"path": os.path.abspath(args.scene), "sha256": sha256_file(args.scene)}]}
+            for case in corpus.text_cases() + corpus.image_cases()
+        ]
     results = run(args.model, cases, args.num_threads, args.verify_sha256)
     results["requests_source"] = os.path.abspath(args.cases) if args.cases else "tools/valen/corpus.py"
     if args.cases:
