@@ -68,6 +68,12 @@ class Engine {
   // session, so short sessions stay cheap on long-context models.
   size_t kv_bytes_per_token() const;
   size_t linear_state_bytes() const;
+  // FA slots a parked session's buffer is rounded up to (MYS-2785): parking
+  // allocates `round_up(tokens, this)` slots, not `tokens`, so a scheduler that
+  // budgets the raw token count under-reserves by up to one granule. Exposed so
+  // the Python accounting reads the engine's own constant instead of keeping a
+  // second copy of it.
+  int park_granule() const;
   // True once a launch or sync failed: the TPU is wedged until a reboot.
   bool fault() const;
   std::string last_error() const;

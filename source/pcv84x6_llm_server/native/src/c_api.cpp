@@ -73,6 +73,10 @@ unsigned long long llm_engine_linear_state_bytes(void* eng) {
   return static_cast<cv84x6::Engine*>(eng)->linear_state_bytes();
 }
 
+int llm_engine_park_granule(void* eng) {
+  return static_cast<cv84x6::Engine*>(eng)->park_granule();
+}
+
 // Embedding table size, so the engine can reject out-of-range token ids before
 // it hands them to the embedding graph (see Engine::set_vocab_size). The
 // bmodel does not carry it -- lm_head fuses argmax, so the vocabulary never

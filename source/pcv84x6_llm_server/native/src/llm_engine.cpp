@@ -888,6 +888,7 @@ size_t Engine::linear_state_bytes() const {
     if (!impl_->is_fa(i)) n += mem_size(impl_->state_a(i)) + mem_size(impl_->state_b(i));
   return n;
 }
+int Engine::park_granule() const { return kParkGranule; }
 std::string Engine::last_error() const { return impl_->last_error; }
 
 std::unique_ptr<Session> Engine::new_session() {
