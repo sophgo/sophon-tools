@@ -239,9 +239,6 @@ def _mutations(requests, good):
     first = requests[0]["name"]
     second = requests[1]["name"] if len(requests) > 1 else first
 
-    def copy():
-        return json.loads(json.dumps(good))
-
     def drop_case(document):
         document["cases"].pop(second, None)
 
