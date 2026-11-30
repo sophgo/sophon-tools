@@ -60,12 +60,14 @@ def rows(left, right):
                 if len(left_entries) != len(right_entries):
                     missing.append({"case": case_name, "side": "len", "field": key})
                     continue
-                labels_left = [(e.get("label"), e.get("value"), e.get("value") if "label" not in e else None)
-                               for e in value]
-                labels_right = [(e.get("label"), e.get("value"), e.get("value") if "label" not in e else None)
-                                for e in other]
+                # Choice candidates carry `value`, score levels carry `label` +
+                # `value`. Pair both so a reshuffled scale is not compared as if
+                # the same numbers meant the same thing.
+                labels_left = [(e.get("label"), e.get("value")) for e in value]
+                labels_right = [(e.get("label"), e.get("value")) for e in other]
                 if labels_left != labels_right:
                     missing.append({"case": case_name, "side": "label", "field": key})
+                    continue
                 for index, (a, b) in enumerate(zip(left_entries, right_entries)):
                     name = value[index].get("label") or value[index].get("value")
                     out.append((case_name, f"{key}[{name}]", a, b, abs(a - b), "probability"))
