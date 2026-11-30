@@ -161,11 +161,10 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
         # keeps the readouts inside the prefill where the real mask applies.
         pad = (-len(ids)) % 64
         ids = np.asarray(list(plan["input_ids"]) + [248056] * pad, dtype=np.int32)
-        # Pad rows join the shared glue block (segment 0): visible to suffix
-        # rows, outside the state prefix, and they carry the trailing answer
-        # rows (`Question N Decision:`) so every readout inside the block stays
-        # visible to every other.
-        segments = list(plan["segments"]) + [0] * pad
+        # Pad rows use PADDING (-2), not the glue block (0). Glue is visible to
+        # every suffix row, so padding with 0 would give every readout extra
+        # visible rows the official prompt does not have.
+        segments = list(plan["segments"]) + [-2] * pad
         graph_len = len(ids)
         visible = visibility(segments, plan["prefix"])
         flat = np.ascontiguousarray(visible.astype(np.uint8).reshape(-1))
