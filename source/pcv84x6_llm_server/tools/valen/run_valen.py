@@ -27,18 +27,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import valen_heads as vh  # noqa: E402
+import valen_mask as vm  # noqa: E402
 
 NEGATIVE = -1.0e9
+PAD_TOKEN = 248056        # <|image_pad|>
 
 
-def visibility(segments, prefix):
-    """Boolean [L, L] mask, same rule as tools/valen_mask.py / block_attention."""
-    segs = np.asarray(segments, dtype=np.int64)
-    order = np.arange(len(segs))
-    query_prefix = order[:, None] < prefix
-    key_prefix = order[None, :] < prefix
-    suffix = key_prefix | (segs[None, :] == 0) | (segs[None, :] == segs[:, None])
-    return np.where(query_prefix, key_prefix, suffix)
+def visibility(segments, prefix, bbox_segments=(), valid=None):
+    """Boolean [L, L] mask, exactly the official `bbox_blocks` structure.
+
+    This has to go through `valen_mask`, not a local copy of the trailing rule:
+    `bbox_blocks` rewrites the segment ids *before* `segment_mask` (every
+    non-bbox question collapses into one block), and a mask built from the raw
+    segment ids differs from the official one at thousands of positions in every
+    multi-question case. `valen_mask` is the module pinned against the official
+    `forward_kwargs -> segment_mask`, so the executor uses it rather than
+    re-deriving anything.
+    """
+    segs = vm.collapse_bbox_blocks(segments, bbox_segments)
+    return vm.segment_mask(segs, prefix, valid)
 
 
 def bind(lib_path):
@@ -116,20 +123,35 @@ def prepare_image(lib, path, vit_max_patches, patch=16, merge=2, temporal=2,
     pos_ids_np = np.ctypeslib.as_array(pos_ids).copy()
     pos_idx_np = np.ctypeslib.as_array(pos_idx).copy()
     pos_weight_np = np.ctypeslib.as_array(pos_weight).copy()
-    return {"pixels": pixels_np, "grid": (grid_t, grid_h, grid_w), "patches": patches,
-            "width": width, "pos_ids": pos_ids_np, "pos_idx": pos_idx_np,
-            "pos_weight": pos_weight_np, "n_pixels": total}
+    # The grounding head scores merged tokens, so the grid it needs is the patch
+    # grid divided by the merge size -- the same relation the official
+    # `_image_tokens` uses (`rows, cols = h // merge, w // merge`). And one
+    # <|image_pad|> per merged token is what the prompt carries for this image.
+    return {"pixels": pixels_np, "grid": (grid_t, grid_h, grid_w),
+            "merged": (grid_h // merge, grid_w // merge),
+            "pad": patches // (merge * merge),
+            "patches": patches, "width": width, "pos_ids": pos_ids_np,
+            "pos_idx": pos_idx_np, "pos_weight": pos_weight_np, "n_pixels": total}
 
 
-def rope_positions(lib, ids, grids):
-    """M-RoPE [3, n] for the prompt, given one {t,h,w} per image."""
+def rope_positions(lib, ids, grids, pad=0):
+    """M-RoPE [3, n+pad] for the prompt, given one {t,h,w} per image.
+
+    The three axes must cover the *submitted* token array, not the unpadded
+    prompt: prefill slices `pos3` by its own row count, so a shorter matrix
+    would be read past its end and the padded rows would get whatever followed.
+    Padding rows are ordinary text positions (the engine's own default for a
+    prompt without media), so the image blocks keep their absolute position and
+    the pad tail just continues the counter.
+    """
     n = len(ids)
-    ids_c = (ctypes.c_int * n)(*ids)
+    total = n + pad
+    ids_c = (ctypes.c_int * total)(*list(ids) + [PAD_TOKEN] * pad)
     grids_c = (ctypes.c_int * (len(grids) * 3))(*[v for g in grids for v in g])
-    pos3 = (ctypes.c_int * (3 * n))()
+    pos3 = (ctypes.c_int * (3 * total))()
     message = ctypes.c_char_p()
-    rc = lib.llm_vision_rope(ids_c, ctypes.c_int(n), grids_c, ctypes.c_int(len(grids)),
-                             ctypes.c_int(248053), ctypes.c_int(248056),
+    rc = lib.llm_vision_rope(ids_c, ctypes.c_int(total), grids_c, ctypes.c_int(len(grids)),
+                             ctypes.c_int(248053), ctypes.c_int(PAD_TOKEN),
                              ctypes.c_int(2), pos3, ctypes.byref(message))
     if rc != 0:
         raise RuntimeError("vision rope: " + err(message))
@@ -140,6 +162,39 @@ def err(msg):
     return msg.value.decode() if msg.value else "unknown error"
 
 
+def resolve_media(request, media_root):
+    """Resolve every media path in a public request; reject what we cannot run.
+
+    Returns the paths in the order the images appear in the prompt. Anything the
+    port does not support -- video, remote URLs, a missing file -- is reported
+    here as a request error rather than reaching the engine.
+    """
+    paths = []
+    source = request.get("input")
+    if isinstance(source, str):
+        return paths
+    for message in source or ():
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            kind = part.get("type")
+            if kind in ("input_video", "video_url"):
+                raise ValueError("video is not supported by this port; send an image or text")
+            if kind not in ("input_image", "image_url"):
+                continue
+            path = part.get("image_url") or part.get("image") or part.get("path")
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"image part without a usable path: {part!r}")
+            if "://" in path:
+                raise ValueError(f"remote media is not supported on the board: {path}")
+            path = path if os.path.isabs(path) else os.path.join(media_root, path)
+            if not os.path.isfile(path):
+                raise ValueError(f"media not found: {path}")
+            paths.append(path)
+    return paths
+
+
 def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0):
     """Prefill one compiled row with its own visibility mask; return hidden rows."""
     message = ctypes.c_char_p()
@@ -147,7 +202,6 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
     if not session:
         raise RuntimeError("session: " + err(message))
     try:
-        ids = np.asarray(plan["input_ids"], dtype=np.int32)
         # Pad the prompt up to a 64-row multiple so *every* token the model
         # reads goes through the prefill graph.
         #
@@ -159,14 +213,19 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
         # semantically free here (every readout is its own "Question N
         # Decision:" row, and the pad rows sit after the last readout), and it
         # keeps the readouts inside the prefill where the real mask applies.
-        pad = (-len(ids)) % 64
-        ids = np.asarray(list(plan["input_ids"]) + [248056] * pad, dtype=np.int32)
+        pad = (-len(plan["input_ids"])) % 64
+        ids = np.asarray(list(plan["input_ids"]) + [PAD_TOKEN] * pad, dtype=np.int32)
         # Pad rows use PADDING (-2), not the glue block (0). Glue is visible to
         # every suffix row, so padding with 0 would give every readout extra
         # visible rows the official prompt does not have.
-        segments = list(plan["segments"]) + [-2] * pad
+        segments = list(plan["segments"]) + [vm.PADDING] * pad
+        # The pad rows are not part of the prompt, so they are not valid keys
+        # for anyone: exactly what the official compiler's padding column says.
+        valid = np.zeros(len(segments), dtype=bool)
+        valid[:len(plan["input_ids"])] = True
         graph_len = len(ids)
-        visible = visibility(segments, plan["prefix"])
+        visible = visibility(segments, plan["prefix"], plan.get("bbox_segments") or (),
+                             valid)
         flat = np.ascontiguousarray(visible.astype(np.uint8).reshape(-1))
         rc = lib.llm_session_set_prefill_visibility(
             engine, session, flat.ctypes.data_as(ctypes.c_char_p),
@@ -176,7 +235,6 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
 
         begin = time.monotonic()
         int_p = ctypes.POINTER(ctypes.c_int)
-        null_ints = ctypes.cast(None, int_p)
         pos3 = None
         n_images = 0
         offsets = patches_c = None
@@ -185,27 +243,35 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
         null_ipp = ctypes.cast(None, ctypes.POINTER(ctypes.POINTER(ctypes.c_int)))
         pixels = pos_weight_c = null_fpp
         pos_ids_c = pos_idx_c = null_ipp
-        if image is not None:
-            # One image, spliced at its first <|image_pad|>; the engine runs the
-            # vit graph and copies the visual rows into the embedding matrix.
-            grids = [list(image["grid"])]
-            pos3 = rope_positions(lib, plan["input_ids"], grids)
-            first_pad = plan["input_ids"].index(248056)
-            offsets = (ctypes.c_int * 1)(first_pad)
-            patches_c = (ctypes.c_int * 1)(image["patches"])
-            # Arrays of one pointer each, matching `const T* const*`.
+        prepared = [im for im in (image or ()) if im is not None]
+        if prepared:
+            # Every image in the request is spliced at its own first
+            # <|image_pad|>; the engine runs the vit graph for each and copies
+            # its visual rows into the embedding matrix.
+            pos3 = rope_positions(lib, plan["input_ids"],
+                                  [list(im["grid"]) for im in prepared], pad)
             float_p = ctypes.POINTER(ctypes.c_float)
-            pix = image["pixels"].ctypes.data_as(float_p)
-            pixels = ctypes.cast(ctypes.byref(pix), ctypes.POINTER(float_p))
-            pids = image["pos_ids"].ctypes.data_as(int_p)
-            pos_ids_c = ctypes.cast(ctypes.byref(pids), ctypes.POINTER(int_p))
-            pidx = image["pos_idx"].ctypes.data_as(int_p)
-            pos_idx_c = ctypes.cast(ctypes.byref(pidx), ctypes.POINTER(int_p))
-            pw = image["pos_weight"].ctypes.data_as(float_p)
-            pos_weight_c = ctypes.cast(ctypes.byref(pw), ctypes.POINTER(float_p))
-            n_images = 1
-        print(f"  [plan] L={len(ids)} graph_len={graph_len} images={n_images} "
-              f"mask={visible.shape[0]}x{visible.shape[1]}", flush=True)
+            pad_id = PAD_TOKEN
+            starts, stops = [], []
+            for im in prepared:
+                first = plan["input_ids"].index(pad_id, stops[-1] if stops else 0)
+                starts.append(first)
+                stops.append(first + im["patches"] // 4)
+            n_images = len(prepared)
+            offsets = (ctypes.c_int * n_images)(*starts)
+            patches_c = (ctypes.c_int * n_images)(*[im["patches"] for im in prepared])
+            # Arrays of one pointer each, matching `const T* const*`.
+            def pointers(items, cast):
+                held = [im[key].ctypes.data_as(cast) for im, key in items]
+                array = (cast * len(held))(*held)
+                return ctypes.cast(array, ctypes.POINTER(cast)), array
+            pixels, _keep_px = pointers([(im, "pixels") for im in prepared], float_p)
+            pos_ids_c, _keep_ids = pointers([(im, "pos_ids") for im in prepared], int_p)
+            pos_idx_c, _keep_idx = pointers([(im, "pos_idx") for im in prepared], int_p)
+            pos_weight_c, _keep_w = pointers([(im, "pos_weight") for im in prepared], float_p)
+        print(f"  [plan] L={len(ids)} padded={len(ids)} prompt={len(plan['input_ids'])} "
+              f"images={n_images} mask={visible.shape[0]}x{visible.shape[1]} "
+              f"rope=3x{len(ids)}", flush=True)
         rc = lib.llm_session_prefill(
             engine, session, ids.ctypes.data_as(int_p),
             ctypes.c_int(len(ids)), pos3, ctypes.c_int(n_images),
@@ -239,8 +305,15 @@ def evaluate(plan, hidden_rows, heads):
                  "candidates": [tuple(s) for s in question["candidate_spans"]],
                  "decision": question["readout"]}
         if question["kind"] == "bbox":
-            positions = question["image_positions"]
-            grid = question["image_grid"]
+            positions = question.get("image_positions")
+            grid = question.get("image_grid")
+            if not positions or grid is None:
+                # The grounding head scores the image rows of the image this
+                # question points at. Without them there is no box to report;
+                # failing loudly beats a made-up grid or a None crash.
+                raise RuntimeError(f"{question['qid']}: bbox question has no image rows "
+                                   f"(positions={positions}, grid={grid}); the request's "
+                                   "media did not reach the compiler")
             logits, boxes = ground.forward(hidden_rows[question["readout"]],
                                            hidden_rows[positions], grid)
             decoded = ground.decode(logits, boxes, grid)
@@ -351,22 +424,16 @@ def main():
         for index, case in enumerate(cases):
             name = case.get("name") or f"request_{index}"
             body = case.get("request", case)
-            # Resolve media against --media-root so image_token_count can size it.
-            resolved = json.loads(json.dumps(body))
-            source = resolved.get("input")
-            if isinstance(source, list):
-                for message in source:
-                    content = message.get("content")
-                    if not isinstance(content, list):
-                        continue
-                    for part in content:
-                        if part.get("type") in ("input_image", "image_url"):
-                            path = part.get("image_url") or part.get("image")
-                            if isinstance(path, str) and not os.path.isabs(path):
-                                path = os.path.join(args.media_root, path)
-                            part["image_url"] = path
-            plans[name] = rq.compile_request(tokenizer, resolved)
-            plans[name]["answers"] = {}
+            # Resolve each media path against --media-root, then compile from it.
+            # A request the port cannot serve becomes that request's error, not
+            # the whole batch's: the caller gets every other answer plus a
+            # sentence saying exactly what was wrong with this one.
+            try:
+                resolved = json.loads(json.dumps(body))
+                plans[name] = {"request": resolved,
+                               "media_paths": resolve_media(resolved, args.media_root)}
+            except Exception as exc:                            # noqa: BLE001
+                plans[name] = {"error": str(exc)}
     else:
         plans = json.load(open(args.plans))
     lib = bind(args.lib)
@@ -380,6 +447,32 @@ def main():
     lib.llm_engine_set_vocab_size(engine, args.vocab)
     print(f"loaded in {load_seconds:.1f}s")
 
+    if args.request:
+        # Compile now: each image is preprocessed on *this* board by the same
+        # routine the vit will run, so the pad count, the merged grid and a bbox
+        # question's grid all come from that request's own media.
+        import request as rq
+        for name, entry in plans.items():
+            if entry.get("error"):
+                continue
+            try:
+                media = [prepare_image(lib, path, args.vit_patches,
+                                       min_pixels=args.min_pixels,
+                                       max_pixels=args.max_pixels)
+                         for path in entry["media_paths"]]
+                plan = rq.compile_request(tokenizer, entry["request"], media)
+                plan["media"] = media
+                plan["media_paths"] = entry["media_paths"]
+                plan["answers"] = {}
+                plans[name] = plan
+                if media:
+                    print(f"{name}: media grid={[list(m['grid']) for m in media]} "
+                          f"merged={[list(m['merged']) for m in media]}", flush=True)
+            except Exception as exc:                            # noqa: BLE001
+                import traceback
+                plans[name] = {"error": str(exc), "traceback": traceback.format_exc()}
+                print(f"{name}: COMPILE FAILED {exc}", flush=True)
+
     prepared = None
     if args.image:
         prepared = prepare_image(lib, args.image, args.vit_patches,
@@ -389,14 +482,20 @@ def main():
     out = {"bmodel": os.path.basename(args.bmodel), "load_seconds": load_seconds, "cases": {}}
     for name, entry in plans.items():
         try:
-            # Whether to run the vit depends on whether the *request* carries an
-            # image, not on whether some question happens to need a bbox readout.
-            # A predicate-only question about an image still has 576 image_pad
-            # tokens in the prompt, and those rows must be filled from the vit.
-            needs_image = bool(entry.get("has_image"))
+            if entry.get("error"):
+                raise RuntimeError(entry["error"])
+            # The images to encode are the ones this request carries, from this
+            # request's own preprocessing: pad count, merged grid and bbox grid
+            # all follow the image, not a global flag. `--image` remains only as
+            # a fallback for precompiled plans, which carry no media paths.
+            media = [im for im in (entry.get("media") or []) if im is not None]
+            if not media and prepared is not None and entry.get("has_image"):
+                media = [prepared]
+            if entry.get("has_image") and not media:
+                raise RuntimeError("this request carries an image but none was "
+                                   "preprocessed; check --media-root and the path")
             rows, elapsed = run_case(lib, engine, entry, heads, args.vocab, args.hidden,
-                                     image=prepared if needs_image else None,
-                                     vit_patches=args.vit_patches)
+                                     image=media, vit_patches=args.vit_patches)
             if rows is None or rows.shape[0] < entry["length"]:
                 raise RuntimeError(f"hidden rows too short: "
                                    f"{0 if rows is None else rows.shape[0]} < {entry['length']}")
@@ -404,8 +503,12 @@ def main():
             internal = evaluate(entry, hidden_rows, heads)
             answers = public(entry, internal)
             out["cases"][name] = {"answers": answers, "seconds": elapsed,
-                                  "usage": entry["usage"]}
-            print(f"{name}: {elapsed*1000:.0f} ms -> {json.dumps(answers, ensure_ascii=False)}")
+                                  "usage": entry["usage"], "images": len(media),
+                                  "media": [{"path": p, "grid": list(m["grid"]),
+                                             "merged": list(m["merged"])}
+                                            for p, m in zip(entry.get("media_paths") or (), media)]}
+            print(f"{name}: {elapsed*1000:.0f} ms images={len(media)} -> "
+                  f"{json.dumps(answers, ensure_ascii=False)}")
         except Exception as exc:                                # noqa: BLE001
             import traceback
             out["cases"][name] = {"error": str(exc), "traceback": traceback.format_exc()}

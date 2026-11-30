@@ -55,8 +55,25 @@ visible = segment_mask(segs, prefix)                   # 再算可见性
 漏掉折叠（按"每题各自一块"算）会让多问用例整体错位：`mixed_intents` 在 192×192 的
 graph head 上有 **16,004** 个位置与官方不同。
 
-`tools/valen/valen_mask.py` 的自测覆盖折叠规则、前缀双向、题间隔离；
-对 5 个用例与官方 `forward_kwargs → segment_mask` **逐位一致（差异 0）**。
+★ **折叠必须发生在执行器真正提交掩码的地方。** 曾经出现"helper 与官方逐位一致、
+但执行器自己另写了一份可见性函数"的情况：`run_case` 直接按原始段号算，
+`mixed_intents` / `chinese_ticket` / `scene_box_and_checks` 在补齐后的完整矩阵上
+分别差 **19,036 / 6,156 / 9,964** 个位置。`run_valen.visibility()` 现在只做转发：
+
+```python
+segs = vm.collapse_bbox_blocks(segments, bbox_segments)
+return vm.segment_mask(segs, prefix, valid)
+```
+
+`tests/test_valen_executor_mask.py` 按**执行器提交的形状**（64 对齐补齐、PADDING 段号、
+有效列）与官方逐位比对，6 个用例差异全为 0。
+
+补齐行用 **PADDING(-2)** 且不是有效键：它们只看到前缀和公共胶水，
+看不到任何题目、也看不到别的补齐行，所以不会改变真实读出的可见集合。
+
+★ **空行规则在列不在行**：官方是 `visible[:, :, 0] |= ~visible.any(-1)`
+（空 query 行保留 **key 列 0**）。写成 `visible[0] |= ...` 会加宽第一行、
+却让补齐行保持全空。这个 bug 只有在传入有效列之后才暴露。
 
 ## 3. ★ 读出行必须全部落在 prefill 图内
 
@@ -73,8 +90,13 @@ dynamic prefill 只跑 **64 对齐的头部**（`llm_engine.cpp`: `L = cur / 64 
 ```python
 pad = (-len(ids)) % 64
 ids += [IMAGE_PAD] * pad          # 读出行之后的位置，语义上无影响
-segments += [COMMON] * pad        # 归入公共胶水块
+segments += [PADDING] * pad       # 不是有效键，别人看不到
 ```
+
+★ **M-RoPE 三个轴的长度必须等于补齐后的行数**，不是原始 prompt 长度：
+引擎按下发的 `pos3` 行数切片，短矩阵会被读过末尾，补齐行拿到越界值。
+`rope_positions(lib, ids, grids, pad)` 把补齐行当普通文本位置续号，
+图像块保持绝对位置不变。
 
 效果（同一引擎，交错请求）：
 
@@ -95,6 +117,36 @@ segments += [COMMON] * pad        # 归入公共胶水块
 ```python
 needs_image = bool(entry.get("has_image"))
 ```
+
+### 4.1 每个请求用自己的图，不用全局 `--image`
+
+`--request` 入口现在**按请求**预处理媒体（`prepare_image` → `request.image_media`）：
+图像占位数量、grounding 头要打分的 merged 网格、bbox 读出用的图像行，全部来自
+该请求自己的那张图。一个全局 `--image` 曾让 `--request` 里的图全部失效
+（`images=0`，bbox 因 `image_grid=None` 崩），现在 `--image` 只在回放预编译计划时兜底。
+
+```python
+media = [prepare_image(lib, path, ...) for path in resolve_media(request, media_root)]
+plan = compile_request(tokenizer, request, media)   # pad / 网格 / bbox 网格都随之而来
+```
+
+`prepare_image` 返回的 `pad` 就是 `patches / merge²`，与官方 `_image_tokens`
+的 `rows, cols = h // merge, w // merge` 一致。不支持的媒体（视频、远程 URL、
+文件不存在）在入口处返回明确错误，且**只影响该条请求**，同批其他请求照常出结果。
+
+### 4.2 角色 span 必须按官方"重叠"规则取
+
+角色 span 决定 Mixer 池化哪些 hidden 行。官方 `_compile_shared` 用
+`return_offsets_mapping=True` 取**与字符区间重叠**的全部 token：
+
+```python
+indices = [i for i, (a, b) in enumerate(encoded["offset_mapping"]) if a < span[1] and b > span[0]]
+```
+
+按"重编码前缀"近似会在词首空格处差一个 token（`" Is"` 从空格**前**那个字符开始），
+例如 `instruction_span` 得到 `[598,605]` 而非官方的 `[597,605]`，predicate 概率因此偏
+0.010。`request.py` 现在直接复现重叠规则；`candidate_spans` 也只覆盖描述文本、
+不含 `key: ` 前缀（与官方 `(len(prefix), len(prefix)+len(description))` 一致）。
 
 ## 5. 引擎侧的三处修复
 

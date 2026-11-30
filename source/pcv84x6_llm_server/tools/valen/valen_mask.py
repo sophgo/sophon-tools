@@ -62,8 +62,12 @@ def segment_mask(segments, prefix_length, valid=None):
     suffix_rule = key_prefix | (segs[None, :] == COMMON) | (segs[None, :] == segs[:, None])
     visible = np.where(query_prefix, key_prefix, suffix_rule)
     visible = visible & valid_key
-    # Padded rows keep one visible key so the softmax stays finite.
-    visible[0] |= ~visible.any(-1)
+    # A row that hides everything would make the softmax divide by zero. The
+    # official rule is `visible[:, :, 0] |= ~visible.any(-1)` -- it keeps
+    # *key column 0* for every empty query row. Writing row 0 instead (which is
+    # what a plain `visible[0] |= ...` does) silently widens the first query
+    # row and leaves the padded rows empty, so it must be the column.
+    visible[:, 0] |= ~visible.any(-1)
     return visible
 
 
