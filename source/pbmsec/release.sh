@@ -2,7 +2,7 @@
 # pbmsec 统一构建接口 (M1 规范 v0.1)
 # 用法: bash release.sh [ARCH] [VERSION]
 #   ARCH:    all（默认，deb 为 Architecture: all 双架构合并包）
-#   VERSION: 显式版本号（默认 1.6.4）
+#   VERSION: 显式版本号（默认取下方的打包版本）
 #   env OUTPUT_DIR: 产物目录（默认 <repo>/output/pbmsec/）
 # 依赖: socbak.zip（打进 binTools/）。获取顺序: ① ../psocbak/output/ 的构建产物
 #       → ② 现场从 ../psocbak/socbak/ 打包 → ③ 本地已入库 socbak.zip（无则报错）。
@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$SCRIPT_DIR"   # 相对路径全部以本脚本目录为基准，与其余子项目对齐
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ARCH="${1:-all}"
-BMSEC_PACKAGE_VERSION="${2:-1.6.4}"
+BMSEC_PACKAGE_VERSION="${2:-1.6.5}"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/output/pbmsec}"
 
 export CMD_PANDOC=$(command -v pandoc)

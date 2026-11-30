@@ -3,41 +3,6 @@
 
 # 配置区域
 EMMC_SECTOR_B=512
-original_ifs=$IFS
-# LED灯报错方案
-led_env_str="
-setenv led_ota_flash_run 'led status off;led error on;sleep 2';
-setenv led_ota_flash_run_flash 'led status off;led error on;sleep 0.1;\
-led error off;sleep 0.1;led error on;sleep 0.1;led error off;sleep 0.1;\
-led error on;sleep 0.1;led error off;sleep 0.1;\
-led error on;sleep 0.1;led error off;sleep 0.1;led error on;'
-setenv led_ota_flash_ok 'led status on;led error off;sleep 2';
-setenv LED_OTA_ERROR_FLAG 0
-setenv led_ota_flash_error 'env default -a;env save;setenv ledei 0;\
-led status off;led error off;sleep 2;\
-led status on; sleep 0.5; led status off;sleep 0.5;\
-while test \$ledei -lt \$LED_OTA_ERROR_FLAG;do \
-led error on;sleep 0.5;led error off;sleep 0.5;setexpr ledei \$ledei + 1;done;\
-led status on; sleep 0.5; led status off;sleep 2';
-"
-# 刷机环境准备
-flash_pre_str='
-i2c dev 1; i2c mw 0x69 1 0
-run led_ota_flash_run
-'
-# 刷机完成后执行
-flash_post_str='
-echo OTA UPDATE DONE
-run led_ota_flash_ok
-if test -z $UBOOT_ENV_SUPPORT_OTA_ENABLE || test $UBOOT_ENV_SUPPORT_OTA_ENABLE != 1; then
-echo "UBOOT ENV SUPPORT OTA DISABLED!!!"
-else
-echo "UBOOT ENV SUPPORT OTA ENABLED!!!"
-env default -a
-saveenv
-fi
-reset
-'
 
 rm -rf /dev/shm/ota_success_flag
 rm -rf /dev/shm/ota_error_flag
@@ -75,7 +40,7 @@ fi
 
 # 检查的工具（pigz: SHELL_NEED_AUTOBOOT_ONCE 重打包路径实际调用）
 need_tools=("systemd" "systemd-run" "tee" "exec" "echo" "bc" "gdisk" "mkimage" "awk" "sed" "tr" \
-"gzip" "pigz" "dd" "sgdisk" "fdisk" "fuser" "wall" "head")
+"gzip" "pigz" "dd" "sgdisk" "fdisk" "fuser" "wall" "head" "cmp" "mktemp" "sync")
 for tool in "${need_tools[@]}"; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         panic "$tool: cannot find"
@@ -118,7 +83,7 @@ fi
 # 刷机用环境变量
 if [[ "${CPU_MODEL}" == "bm1684" ]]; then
     # v3.0.0 uboot
-otaenvsetup_str="setenv otaenvset 'if test -n \${unzip_addr};then echo \"new version uboot\"; \
+otaenvsetup_str="setenv otaenvset 'if test -n \"\${unzip_addr}\";then echo \"new version uboot\"; \
 else setenv ramdisk_addr_b 0x310400000; \
 setenv ramdisk_addr_r 0x310000000; \
 setenv scriptaddr 0x300040000; \
@@ -127,7 +92,7 @@ setenv unzip_addr 0x320000000; \
 fi'
 "
 else
-otaenvsetup_str="setenv otaenvset  ';'
+otaenvsetup_str="setenv otaenvset 'true'
 "
 fi
 
@@ -205,7 +170,7 @@ LOGFILE="$(readlink -f "${BASH_SOURCE[0]}").log"
 rm -f "${LOGFILE}"*
 exec > >(tee -a "$LOGFILE") 2>&1
 
-echo "[INFO] ota update tool, version: v1.5.8"
+echo "[INFO] ota update tool, version: v1.5.9"
 
 WORK_DIR=""
 if [ ! -d "${RUN_WORK_DIR}/sdcard" ]; then
@@ -257,6 +222,7 @@ md5sum -c "${md5file}" &>>"$LOGFILE" || panic "md5 check error!!!"
 echo "[INFO] md5 check success"
 
 ota_cleanup() {
+    local rc=$1
     wall "[OTA INFO] clean ..."
     echo "[INFO] clean ..."
 	if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
@@ -276,9 +242,28 @@ ota_cleanup() {
         fi
     fi
     mount -a
-	exit 0
+    exit "$rc"
 }
-trap ota_cleanup EXIT SIGHUP SIGINT SIGQUIT SIGTERM
+trap 'ota_cleanup $?' EXIT
+trap 'exit 1' SIGHUP SIGINT SIGQUIT SIGTERM
+
+# An already armed entry can still address the staging area. Do not overwrite its package.
+ota_check_pending_entry() {
+    local entry=$1 rc
+    if [[ -e "$entry" ]]; then
+        if grep -aFq 'echo OTA update boot start' "$entry"; then
+            panic "OTA entry already installed; staged package is still in use"
+        else
+            rc=$?
+            [[ $rc == 1 ]] || panic "cannot inspect $entry"
+        fi
+        if [[ -e "$entry.otabak" ]]; then
+            cmp -s -- "$entry" "$entry.otabak" || panic "existing backup differs from active entry: $entry.otabak"
+        fi
+    fi
+}
+OTA_BOOT_ENTRY=/boot/boot.scr.emmc
+ota_check_pending_entry "$OTA_BOOT_ENTRY"
 
 # 配置RW分区中的自动启动脚本
 if [[ "$SHELL_NEED_AUTOBOOT_ONCE" != "" ]]; then
@@ -540,6 +525,71 @@ elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]] \
 fi
 echo "[INFO] Check fip file and chip type success"
 
+# Parse the commands that the OTA generator consumes before touching the last filesystem.
+# Offsets and lengths in mmc/unzip command arguments are hexadecimal in U-Boot.
+ota_hex='^(0[xX])?[[:xdigit:]]+$'
+ota_zero='^(0[xX])?0+$'
+OTA_FIP_FLASH_OFFSET=()
+OTA_FIP_FLASH_SIZE=()
+case "$CPU_MODEL" in
+    bm1684|bm1684x)
+        # The packager can put sf update in both arms of an inline chip_type test.
+        spi_start='(^|;)[[:blank:]]*((then|else)[[:blank:]]+)?'
+        spi_arg='[[:blank:]]+[^;[:space:]]+'
+        grep -aEq "${spi_start}sf[[:blank:]]+update(${spi_arg}){3}[[:blank:]]*(;|$)" \
+            "$OTA_FIP_UPDATE_CMD_FILE" || panic "missing SPI update in $OTA_FIP_UPDATE_CMD_FILE"
+        ;;
+    *)
+        while read -r _ _ addr offset size extra; do
+            [[ -n "$addr" && -z "$extra" && $offset =~ $ota_hex && $size =~ $ota_hex && ! $size =~ $ota_zero ]] ||
+                panic "invalid boot0 write in $OTA_FIP_UPDATE_CMD_FILE"
+            OTA_FIP_FLASH_OFFSET+=("$offset")
+            OTA_FIP_FLASH_SIZE+=("$size")
+        done < <(grep -aE '^mmc[[:space:]]+write([[:space:]]|$)' "$OTA_FIP_UPDATE_CMD_FILE")
+        (( ${#OTA_FIP_FLASH_OFFSET[@]} )) || panic "missing boot0 write in $OTA_FIP_UPDATE_CMD_FILE"
+        ;;
+esac
+
+declare -A OTA_EMMC_FLASH_OFFSET OTA_EMMC_FLASH_SIZE OTA_EMMC_FLASH_UNZIP_SIZE
+OTA_EMMC_FILES=()
+for section in $OTA_EMMC_UPDATE_CMD_FILE; do
+    if [[ $LAST_PART_NOT_FLASH == 1 && ${section%.*} == *"$OTA_NEW_LAST_PACK_NAME"* ]]; then
+        echo "[INFO] preserving last partition: $section"
+        continue
+    fi
+    filename=
+    before=${#OTA_EMMC_FILES[@]}
+    while read -r -a fields; do
+        case "${fields[0]}" in
+            "$OTA_PACK_READ_FILE_CMD")
+                [[ -z "$filename" ]] || panic "missing write for $filename in $section"
+                filename=${fields[-1]##*/}
+                [[ $filename =~ ^[[:alnum:]_.+-]+$ && -s "$filename" && -z "${OTA_EMMC_FLASH_SIZE[$filename]:-}" ]] ||
+                    panic "missing, invalid or repeated image $filename in $section"
+                ;;
+            unzip)
+                size=${fields[3]:-}
+                [[ -n "$filename" && ${#fields[@]} == 4 && $size =~ $ota_hex && ! $size =~ $ota_zero &&
+                    -z "${OTA_EMMC_FLASH_UNZIP_SIZE[$filename]:-}" ]] || panic "invalid unzip in $section"
+                OTA_EMMC_FLASH_UNZIP_SIZE["$filename"]=$size
+                ;;
+            mmc)
+                offset=${fields[3]:-}
+                size=${fields[4]:-}
+                [[ -n "$filename" && -n "${OTA_EMMC_FLASH_UNZIP_SIZE[$filename]:-}" &&
+                    ${#fields[@]} == 5 && $offset =~ $ota_hex && $size =~ $ota_hex && ! $size =~ $ota_zero ]] ||
+                    panic "invalid image write in $section"
+                OTA_EMMC_FLASH_OFFSET["$filename"]=$offset
+                OTA_EMMC_FLASH_SIZE["$filename"]=$size
+                OTA_EMMC_FILES+=("$filename")
+                filename=
+                ;;
+        esac
+    done < <(grep -aE "^($OTA_PACK_READ_FILE_CMD|unzip|mmc[[:space:]]+write)([[:space:]]|$)" "$section")
+    [[ -z "$filename" && ${#OTA_EMMC_FILES[@]} -gt $before ]] || panic "incomplete partition section $section"
+done
+(( ${#OTA_EMMC_FILES[@]} )) || panic "empty partition write plan"
+
 # 缩小最后一个分区，空出刷机包大小的空间
 echo "[INFO] resize last part to write update pack start"
 set >>"$LOGFILE"
@@ -703,280 +753,232 @@ file new info ${OTA_GPT_TEMP_DISK_FILE} to gpt file ${OTA_GPT_TEMP_FILE} error"
     sync
 fi
 
-# 生成刷机文件emmc中存储位置表
-echo "[INFO] Generate Upgrade Package File Address Data Table start"
-set >>"$LOGFILE"
-OTA_FIP_FLASH_OFFSET=()
-OTA_FIP_FLASH_SIZE=()
-IFS=$'\n'
-for item in $(grep -a '^mmc' "$OTA_FIP_UPDATE_CMD_FILE" | grep write); do
-    if [[ -z "$item" ]]; then
-        continue
-    fi
-    OTA_FIP_FLASH_OFFSET+=("$(echo "$item" | awk -F' ' '{print $(NF-1)}')")
-    OTA_FIP_FLASH_SIZE+=("$(echo "$item" | awk -F' ' '{print $NF}')")
+# The preservation path may have recompressed gpt.gz. Size the staging records now.
+OTA_FIP_WRITE_OFFSET=$(printf '0x%X' "$OTA_PACK_WRITE_START_SECTOR")
+OTA_FIP_WRITE_SIZE=$(printf '0x%X' "$(( $(stat -c %s "$OTA_FIP_FILE") / EMMC_SECTOR_B + 1 ))")
+OTA_UPDATE_PACK_WRITE_OFFSET=$(( OTA_FIP_WRITE_OFFSET + OTA_FIP_WRITE_SIZE ))
+declare -A OTA_EMMC_WRITE_OFFSET OTA_EMMC_WRITE_SIZE
+for filename in "${OTA_EMMC_FILES[@]}"; do
+    size=$(( $(stat -c %s "$filename") / EMMC_SECTOR_B + 1 ))
+    OTA_EMMC_WRITE_OFFSET["$filename"]=$(printf '0x%X' "$OTA_UPDATE_PACK_WRITE_OFFSET")
+    OTA_EMMC_WRITE_SIZE["$filename"]=$(printf '0x%X' "$size")
+    OTA_UPDATE_PACK_WRITE_OFFSET=$(( OTA_UPDATE_PACK_WRITE_OFFSET + size ))
 done
-IFS=$original_ifs
-echo "[INFO] fip file: $OTA_FIP_FILE"
-for ((item = 0; item < ${#OTA_FIP_FLASH_OFFSET[@]}; item++)); do
-    echo "[INFO] fip file flash to emmcboot1 ${OTA_FIP_FLASH_OFFSET[$item]}, size: \
-${OTA_FIP_FLASH_SIZE[$item]}"
-done
-offset=$(echo "$OTA_PACK_WRITE_START_SECTOR + 0" | bc)
-size=$(echo "scale=0; $(stat -c %s "$OTA_FIP_FILE") / $EMMC_SECTOR_B + 1" | bc)
-OTA_FIP_WRITE_OFFSET=$(printf '0x%X' $offset)
-OTA_FIP_WRITE_SIZE=$(printf '0x%X' $size)
-OTA_UPDATE_PACK_WRITE_OFFSET=$(($OTA_FIP_WRITE_OFFSET + $OTA_FIP_WRITE_SIZE))
-echo "[INFO] fip file write to emmc offset: $OTA_FIP_WRITE_OFFSET, size: $OTA_FIP_WRITE_SIZE"
-unset OTA_EMMC_FLASH_OFFSET
-unset OTA_EMMC_FLASH_SIZE
-unset OTA_EMMC_FLASH_UNZIP_SIZE
-unset OTA_EMMC_WRITE_OFFSET
-unset OTA_EMMC_WRITE_SIZE
-unset OTA_EMMC_MD5SUM
-declare -A OTA_EMMC_FLASH_OFFSET
-declare -A OTA_EMMC_FLASH_SIZE
-declare -A OTA_EMMC_FLASH_UNZIP_SIZE
-declare -A OTA_EMMC_WRITE_OFFSET
-declare -A OTA_EMMC_WRITE_SIZE
-declare -A OTA_EMMC_MD5SUM
-OTA_EMMC_FILES=()
-IFS=$'\n'
-for emmc_boot_file in $(echo "${OTA_EMMC_UPDATE_CMD_FILE}"); do
-    if [[ -z "$emmc_boot_file" ]]; then
-        continue
-    fi
-    # 在保留最后分区时需要跳过最后一个分区的记录
-    if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
-        if [[ "$emmc_boot_file" == *"$OTA_NEW_LAST_PACK_NAME"* ]]; then
-            echo "[INFO] skip cmd file $emmc_boot_file because LAST_PART_NOT_FLASH mode"
-            continue
-        fi
-    fi
-    for item in $(grep -aE "^${OTA_PACK_READ_FILE_CMD} |^unzip |^mmc write" "$emmc_boot_file"); do
-        if [[ -z "$item" ]]; then
-            continue
-        fi
-        if [[ "$item" == "${OTA_PACK_READ_FILE_CMD} "* ]]; then
-            filename="$(echo "$item" | awk -F' ' '{print $NF}' | awk -F'/' '{print $NF}')"
-            size=$(echo "scale=0; $(stat -c %s "$filename") / $EMMC_SECTOR_B + 1" | bc)
-            OTA_EMMC_FILES+=($filename)
-            OTA_EMMC_WRITE_OFFSET["$filename"]=$(printf '0x%X' $OTA_UPDATE_PACK_WRITE_OFFSET)
-            OTA_EMMC_WRITE_SIZE["$filename"]=$(printf '0x%X' $size)
-            OTA_UPDATE_PACK_WRITE_OFFSET=$(($OTA_UPDATE_PACK_WRITE_OFFSET + $size))
-        elif [[ "$item" == "unzip "* ]]; then
-            OTA_EMMC_FLASH_UNZIP_SIZE["${OTA_EMMC_FILES[-1]}"]=$(echo "$item" | awk -F' ' '{print \
-$(NF)}')
-        elif [[ "$item" == "mmc write"* ]]; then
-            OTA_EMMC_FLASH_OFFSET["${OTA_EMMC_FILES[-1]}"]=$(echo "$item" | awk -F' ' '{print \
-$(NF-1)}')
-            OTA_EMMC_FLASH_SIZE["${OTA_EMMC_FILES[-1]}"]=$(echo "$item" | awk -F' ' '{print $(NF)}')
-        fi
-    done
-done
-IFS=$original_ifs
-for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
-    filename=${OTA_EMMC_FILES[$item]}
-    echo -e "[INFO] file $filename
-\t flash emmc offset: ${OTA_EMMC_FLASH_OFFSET["$filename"]},
-\t size: ${OTA_EMMC_FLASH_SIZE["$filename"]},
-\t unzip size: ${OTA_EMMC_FLASH_UNZIP_SIZE["$filename"]},
-\t write to emmc offset: ${OTA_EMMC_WRITE_OFFSET["$filename"]},
-\t size: ${OTA_EMMC_WRITE_SIZE["$filename"]}"
-done
-echo "[INFO] Generate Upgrade Package File Address Data Table success"
 
 # 生成刷机文件
-echo "[INFO] Generate Upgrade Script start"
-set >>"$LOGFILE"
 OTA_UPDATE_SCRIPT_FILE=$LOGFILE.update.cmd
-random_string=$(< /dev/urandom tr -dc 'A-Za-z0-9' | head -c 10)
-echo "$led_env_str" >>"$OTA_UPDATE_SCRIPT_FILE"
-flash_pre_str+="
-# random str: $random_string
-$otaenvsetup_str
-run otaenvset;
-setenv ota_uf_add 'setenv OTA_UPDATE_FLAG \${OTA_UPDATE_FLAG}.'
-setenv ota_uf_clear 'setenv OTA_UPDATE_FLAG .'
-if test -z \"\$OTA_UPDATE_FLAG\"; then
-run ota_uf_clear
-fi
-setenv ota_update_flag_add1 ';\
-run ota_uf_add;\
-if test \${UBOOT_ENV_SUPPORT_OTA_ENABLE} = 1; then \
-saveenv;fi;echo update flag: \${OTA_UPDATE_FLAG};\
-'
-echo \"OTA UPDATE START...[flag: \${OTA_UPDATE_FLAG}]\";
-"
-echo "$flash_pre_str" >>"$OTA_UPDATE_SCRIPT_FILE"
+OTA_UPDATE_BOOT_SCRIPT_FILE=$LOGFILE.boot.cmd
 
-echo "if test \${OTA_UPDATE_FLAG} = .; then" >>"$OTA_UPDATE_SCRIPT_FILE"
-if [[ "${CPU_MODEL}" == "bm1684x" ]] || [[ "${CPU_MODEL}" == "bm1684" ]]; then
-    echo "echo Program $OTA_FIP_FILE start
-mmc dev 0
-mmc read \${ramdisk_addr_r} ${OTA_FIP_WRITE_OFFSET} ${OTA_FIP_WRITE_SIZE}
-if test \$? -eq 0; then
-sf probe
-if test \$? -ne 0; then
-setenv LED_OTA_ERROR_FLAG 3
-run led_ota_flash_error
-run led_ota_flash_error
-run led_ota_flash_error
-reset
+# A failed step latches its code. Every later operation in this stage, including
+# its checkpoint, is conditional on that latch. The next stage needs the new flag.
+ota_step() {
+    local code=$1 command=$2
+    echo 'if test "$LED_OTA_ERROR_FLAG" = 0; then'
+    case "$command" in
+        "sf update "*|"mmc write "*) echo '    setenv ota_write_issued 1' ;;
+    esac
+    cat <<EOF
+    if $command; then true; else setenv LED_OTA_ERROR_FLAG $code; fi
 fi
-print chip_type
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-    if [[ " ${OTA_EMMC_FILES[@]} " == *"system."* ]]; then
-        flash_update_cmd="sf update \${ramdisk_addr_r} 0x0 0x120000"
+EOF
+}
+
+ota_finish_stage() {
+    echo 'if test "$LED_OTA_ERROR_FLAG" = 0; then'
+    echo 'run led_ota_flash_run_flash; run ota_advance'
+    if [[ -n "${1:-}" ]]; then
+        echo "if test \"\$LED_OTA_ERROR_FLAG\" = 0; then bm_savelog mmc 0:1 $1; fi"
+    fi
+    echo 'fi'
+    echo 'fi'
+}
+
+{
+    cat <<'UBOOT'
+i2c dev 1; i2c mw 0x69 1 0
+run led_ota_flash_run
+echo OTA UPDATE START flag=$OTA_UPDATE_FLAG
+setenv ota_advance 'setenv ota_prev "$OTA_UPDATE_FLAG"; setenv OTA_UPDATE_FLAG ${OTA_UPDATE_FLAG}.; if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then if saveenv; then true; else setenv OTA_UPDATE_FLAG "$ota_prev"; setenv LED_OTA_ERROR_FLAG 8; fi; fi'
+if test "$OTA_UPDATE_FLAG" = .; then
+UBOOT
+    echo "echo Program $OTA_FIP_FILE start"
+    if [[ "$CPU_MODEL" != bm1684 && "$CPU_MODEL" != bm1684x ]]; then
+        echo 'if cmp.b 0x05207f82 0x05207f83 1; then true; else setenv consoledev ttyS2; fi'
+    fi
+    ota_step 7 'run ota_user'
+    echo "setenv ota_read_cmd 'mmc read \${ramdisk_addr_r} $OTA_FIP_WRITE_OFFSET $OTA_FIP_WRITE_SIZE'"
+    echo 'setenv ota_read_code 7'
+    ota_step 7 'run ota_try_read'
+    if [[ "$CPU_MODEL" == bm1684 || "$CPU_MODEL" == bm1684x ]]; then
+        ota_step 3 'sf probe'
+        ota_step 8 'run ota_arm_fip'
+        if [[ " ${OTA_EMMC_FILES[*]} " == *"system."* ]]; then
+            ota_step 3 'sf update ${ramdisk_addr_r} 0x0 0x120000'
+        else
+            echo 'if test "$chip_type" = bm1684; then setenv ota_spi_addr "$ramdisk_addr_b"; else setenv ota_spi_addr "$ramdisk_addr_r"; fi'
+            ota_step 3 'sf update $ota_spi_addr 0x0 0x200000'
+            ota_step 3 'sf update $ota_spi_addr 0x200000 0x200000'
+        fi
     else
-        flash_update_cmd="if test \"\$chip_type\" = \"bm1684\"; then sf update \${ramdisk_addr_b} 0x0 \
-0x200000; else sf update \${ramdisk_addr_r} 0x0 0x200000; fi; \
-echo update section A done; \
-if test \"\$chip_type\" = \"bm1684\"; then sf update \${ramdisk_addr_b} 0x200000 \
-0x200000; else sf update \${ramdisk_addr_r} 0x200000 0x200000; fi;
-echo update section B done;"
+        ota_step 8 'run ota_arm_fip'
+        ota_step 3 'run ota_boot0'
+        for i in "${!OTA_FIP_FLASH_OFFSET[@]}"; do
+            ota_step 3 "mmc write \${ramdisk_addr_r} ${OTA_FIP_FLASH_OFFSET[i]} ${OTA_FIP_FLASH_SIZE[i]}"
+        done
+        ota_step 3 'run ota_user'
     fi
-    echo "$flash_update_cmd" >>"$OTA_UPDATE_SCRIPT_FILE"
-    echo "else
-echo skip SPI flash update.
-fi
-echo Program fip.bin done
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-elif [[ "${CPU_MODEL}" == "bm1688" ]] || [[ "${CPU_MODEL}" == "cv186ah" ]] \
-|| [[ "${CPU_MODEL}" == "cv84x6" ]]; then
-    echo "
-cmp.b 0x05207f82 0x05207f83 1; if test \$? -eq 1; then setenv consoledev ttyS2; fi
-echo Program $OTA_FIP_FILE start
-mmc dev 0
-mmc read \${ramdisk_addr_r} ${OTA_FIP_WRITE_OFFSET} ${OTA_FIP_WRITE_SIZE}
-if test \$? -eq 0; then
-mmc dev 0 1
-if test \$? -ne 0; then
-setenv LED_OTA_ERROR_FLAG 3
-run led_ota_flash_error
-run led_ota_flash_error
-run led_ota_flash_error
-reset
-fi
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-    for ((item = 0; item < ${#OTA_FIP_FLASH_OFFSET[@]}; item++)); do
-        echo "mmc write \${ramdisk_addr_r} ${OTA_FIP_FLASH_OFFSET[$item]} \
-${OTA_FIP_FLASH_SIZE[$item]}" >>"$OTA_UPDATE_SCRIPT_FILE"
+    ota_step 8 'setenv ota_fip_pending 0'
+    ota_finish_stage
+    flag=..
+    for i in "${!OTA_EMMC_FILES[@]}"; do
+        filename=${OTA_EMMC_FILES[i]}
+        echo "if test \"\$OTA_UPDATE_FLAG\" = $flag; then"
+        echo "echo Program $filename start"
+        ota_step 4 'run ota_user'
+        ota_step 4 "mmc read \${ramdisk_addr_r} ${OTA_EMMC_WRITE_OFFSET[$filename]} ${OTA_EMMC_WRITE_SIZE[$filename]}"
+        ota_step 5 "unzip \${ramdisk_addr_r} \${unzip_addr} ${OTA_EMMC_FLASH_UNZIP_SIZE[$filename]}"
+        ota_step 6 "mmc write \${unzip_addr} ${OTA_EMMC_FLASH_OFFSET[$filename]} ${OTA_EMMC_FLASH_SIZE[$filename]}"
+        if (( i % 10 == 0 )); then
+            ota_finish_stage "ota_update_$((i / 10)).log"
+        else
+            ota_finish_stage
+        fi
+        flag+=.
     done
-    echo "
-else
-echo skip fip flash.
-fi
-echo Program fip.bin done
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-fi
 
-echo "
-run led_ota_flash_run_flash;
-run ota_update_flag_add1;
-fi
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-
-for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
-    filename=${OTA_EMMC_FILES[$item]}
-    item2=$((item + 2))
-    echo "if test \${OTA_UPDATE_FLAG} = $(printf "%${item2}s" | tr ' ' '.'); then
-echo Program $filename start
-mmc dev 0
-mmc read \${ramdisk_addr_r} ${OTA_EMMC_WRITE_OFFSET["$filename"]} \
-${OTA_EMMC_WRITE_SIZE["$filename"]}
-if test \$? -ne 0; then
-setenv LED_OTA_ERROR_FLAG 4
-run led_ota_flash_error
-run led_ota_flash_error
-run led_ota_flash_error
-reset;fi;
-echo
-unzip \${ramdisk_addr_r} \${unzip_addr} ${OTA_EMMC_FLASH_UNZIP_SIZE["$filename"]}
-if test \$? -ne 0; then
-setenv LED_OTA_ERROR_FLAG 5
-run led_ota_flash_error
-run led_ota_flash_error
-run led_ota_flash_error
-reset; fi;
-echo
-mmc write \${unzip_addr} ${OTA_EMMC_FLASH_OFFSET["$filename"]} ${OTA_EMMC_FLASH_SIZE["$filename"]}
-if test \$? -ne 0; then
-setenv LED_OTA_ERROR_FLAG 6
-run led_ota_flash_error
-run led_ota_flash_error
-run led_ota_flash_error
-reset; fi;
-echo
-echo Program $filename done
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-
-    echo "
-run led_ota_flash_run_flash;
-run ota_update_flag_add1;
-fi
-" >>"$OTA_UPDATE_SCRIPT_FILE"
-
-    if [[ "$(($item % 10))" == "0" ]]; then
-        echo "
-bm_savelog mmc 0:1 ota_update_$(($item / 10)).log" >>"$OTA_UPDATE_SCRIPT_FILE"
+    # A stale/out-of-range flag must not fall through to the success indication.
+    ota_step 8 "test \"\$OTA_UPDATE_FLAG\" = $flag"
+    echo 'if test "$LED_OTA_ERROR_FLAG" = 0; then'
+    cat <<EOF
+if test "\$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then
+    setenv ota_restore_cmd 'if test -n "\$bootcmd_otabak"; then setenv bootcmd "\$bootcmd_otabak"; else false; fi'
+    setenv ota_clear_flag 'setenv OTA_UPDATE_FLAG'
+    setenv ota_save 'saveenv'
+    if run ota_restore_cmd ota_clear_flag ota_save; then true; else
+        setenv bootcmd "\$ota_bootcmd"
+        setenv OTA_UPDATE_FLAG $flag
+        setenv LED_OTA_ERROR_FLAG 8
     fi
-done
-
-echo "$flash_post_str" >>"$OTA_UPDATE_SCRIPT_FILE"
+fi
+if test "\$LED_OTA_ERROR_FLAG" = 0; then echo OTA UPDATE DONE; run led_ota_flash_ok; reset; fi
+fi
+EOF
+} >"$OTA_UPDATE_SCRIPT_FILE"
 
 mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d "$OTA_UPDATE_SCRIPT_FILE" \
-"$OTA_UPDATE_SCRIPT_FILE.scr"
-if [[ "$?" != "0" ]]; then
-    panic "mkimage error!!!"
-fi
-OTA_UPDATE_SCRIPT_FILE_MD5=$(md5sum "$OTA_UPDATE_SCRIPT_FILE.scr" | awk -F' ' '{print $1}' | tr -d '\n')
-OTA_UPDATE_SCRIPT_FILE_OFFSET=$(($OTA_UPDATE_PACK_WRITE_OFFSET))
-OTA_UPDATE_SCRIPT_FILE_SIZE=$(echo "scale=0; $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") / $EMMC_SECTOR_B + 1" | bc)
-OTA_UPDATE_PACK_WRITE_OFFSET=$(($OTA_UPDATE_SCRIPT_FILE_OFFSET + $OTA_UPDATE_SCRIPT_FILE_SIZE))
-echo "[INFO] Generate Upgrade Script success"
+    "$OTA_UPDATE_SCRIPT_FILE.scr" || panic "mkimage update script failed"
+OTA_UPDATE_SCRIPT_FILE_OFFSET=$OTA_UPDATE_PACK_WRITE_OFFSET
+OTA_UPDATE_SCRIPT_FILE_SIZE=$(( $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") / EMMC_SECTOR_B + 1 ))
+
+# Join clauses into one quoted environment command for the legacy hush parser.
+ota_env() {
+    local name=$1
+    shift
+    printf "setenv %s '%s'\n" "$name" "$*"
+}
 
 # 生成刷机启动文件
-echo "[INFO] Generate Upgrade boot Script start"
-set >>"$LOGFILE"
-OTA_UPDATE_BOOT_SCRIPT_FILE="$LOGFILE.boot.cmd"
-
-echo "$led_env_str" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
-
-echo "$otaenvsetup_str" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
-
-echo "
-setenv otacmd 'run otaenvset;mmc dev 0;\
-mmc read \${scriptaddr} $(printf '0x%X' $OTA_UPDATE_SCRIPT_FILE_OFFSET) \
-$(printf '0x%X' $OTA_UPDATE_SCRIPT_FILE_SIZE);\
-if test \$? -ne 0; then setenv LED_OTA_ERROR_FLAG 1;run led_ota_flash_error;\
-run led_ota_flash_error;run led_ota_flash_error;reset;fi;\
-source \${scriptaddr};\
-if test \$? -ne 0; then setenv LED_OTA_ERROR_FLAG 2;run led_ota_flash_error;\
-run led_ota_flash_error;run led_ota_flash_error;reset;fi;\
-'" >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
-
-echo '
+{
+    echo "$otaenvsetup_str"
+    cat <<'UBOOT'
+setenv led_ota_flash_run 'led status off; led error on; sleep 2'
+setenv led_ota_flash_run_flash 'led status off; led error on; sleep 0.1; led error off; sleep 0.1; led error on; sleep 0.1; led error off; sleep 0.1; led error on; sleep 0.1; led error off; sleep 0.1; led error on; sleep 0.1; led error off; sleep 0.1; led error on'
+setenv led_ota_flash_ok 'led status on; led error off; sleep 2'
+setenv ota_blink 'led error on; sleep 0.5; led error off; sleep 0.5'
+setenv ota_user 'setenv ota_user_ok 0; if mmc dev 0 0; then setenv ota_user_ok 1; else false; fi'
+setenv ota_boot0 'setenv ota_user_ok 0; mmc dev 0 1'
+setenv ota_hold 'echo OTA stopped. Inspect the error on serial before retrying.; while true; do sleep 1; done'
+UBOOT
+    for n in {1..8}; do
+        printf "setenv ota_blink_%s 'run" "$n"
+        for ((i=0; i<n; i++)); do printf ' ota_blink'; done
+        echo "'"
+    done
+    cat <<'UBOOT'
+setenv ota_report 'echo OTA UPDATE ERROR code=$LED_OTA_ERROR_FLAG flag=$OTA_UPDATE_FLAG write_issued=$ota_write_issued fip_pending=$ota_fip_pending; led status off; led error off; sleep 2; led status on; sleep 0.5; led status off; sleep 0.5; run ota_blink_${LED_OTA_ERROR_FLAG}; led status on; sleep 0.5; led status off; sleep 2'
+setenv ota_record_error 'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then if test "$ota_user_ok" = 1; then if test "$LED_OTA_ERROR_FLAG" != 8; then if saveenv; then echo OTA error saved; else echo OTA error save failed; fi; fi; fi; fi'
+UBOOT
+    printf "setenv ota_load 'mmc read \${scriptaddr} 0x%X 0x%X'\n" "$OTA_UPDATE_SCRIPT_FILE_OFFSET" "$OTA_UPDATE_SCRIPT_FILE_SIZE"
+    cat <<'UBOOT'
+setenv ota_source 'setenv ota_read_cmd "$ota_load"; setenv ota_read_code 1; if run ota_try_read; then source ${scriptaddr}; if test "$LED_OTA_ERROR_FLAG" = 0; then setenv LED_OTA_ERROR_FLAG 2; fi; else setenv LED_OTA_ERROR_FLAG 1; fi'
+setenv ota_checkpoint_start 'if test "$bootcmd" = "$ota_bootcmd"; then if test -n "$bootcmd_otabak"; then if test -n "$ota_first_read"; then true; else saveenv; fi; else false; fi; else false; fi'
+setenv ota_start 'setenv ota_write_issued 0; run otaenvset; if run ota_user; then if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then if run ota_checkpoint_start; then run ota_source; else setenv LED_OTA_ERROR_FLAG 8; fi; else run ota_source; fi; else setenv LED_OTA_ERROR_FLAG 1; fi'
+UBOOT
+    # Only a failed read on the selected user area in the initial FIP stage qualifies.
+    # Save the diagnostic and spend the single automatic reset in one checkpoint.
+    ota_env ota_before_write \
+        'if test "$OTA_UPDATE_FLAG" = .; then' \
+            'if test "$ota_fip_pending" = 0; then' \
+                'if test "$ota_write_issued" = 0; then test "$ota_user_ok" = 1; else false; fi;' \
+            'else false; fi;' \
+        'else false; fi'
+    ota_env ota_poll_read \
+        'while test "$LED_OTA_ERROR_FLAG" != 0; do sleep 5;' \
+            'if run ota_read_cmd; then setenv LED_OTA_ERROR_FLAG 0; fi;' \
+        'done; test "$LED_OTA_ERROR_FLAG" = 0'
+    ota_env ota_retry_read \
+        'run ota_report;' \
+        'if test -n "$ota_first_read"; then run ota_poll_read; else' \
+            'if setenv ota_first_read "${ota_read_code}@${OTA_UPDATE_FLAG}"; then' \
+                'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then' \
+                    'if saveenv; then echo OTA read retry armed "$ota_first_read"; reset; else echo OTA read retry save failed; fi;' \
+                    'run ota_hold; false;' \
+                'else run ota_poll_read; fi;' \
+            'else echo Cannot record first OTA read error; run ota_hold; false; fi;' \
+        'fi'
+    ota_env ota_try_read \
+        'if run ota_read_cmd; then true; else setenv LED_OTA_ERROR_FLAG "$ota_read_code";' \
+            'if run ota_before_write; then run ota_retry_read; else false; fi;' \
+        'fi'
+    # Commit intent on the user area before switching hardware partition or issuing sf update.
+    # A power loss or failed boot0 write can leave only this checkpoint readable.
+    ota_env ota_arm_fip \
+        'if setenv ota_fip_pending 1; then' \
+            'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then saveenv; else true; fi;' \
+        'else false; fi'
+    ota_env ota_resume_read \
+        'if test "$ota_first_read" = "${LED_OTA_ERROR_FLAG}@."; then' \
+            'if run ota_before_write; then' \
+                'if test "$LED_OTA_ERROR_FLAG" = 7; then setenv LED_OTA_ERROR_FLAG 0; else' \
+                    'if test "$LED_OTA_ERROR_FLAG" = 1; then setenv LED_OTA_ERROR_FLAG 0; fi;' \
+                'fi;' \
+            'fi;' \
+        'fi'
+    ota_env otacmd \
+        'run ota_resume_read;' \
+        'if test "$LED_OTA_ERROR_FLAG" = 0; then' \
+            'if test "$ota_fip_pending" = 1; then setenv LED_OTA_ERROR_FLAG 8; else' \
+                'run ota_start; if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_record_error; fi;' \
+            'fi;' \
+        'fi;' \
+        'if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_report; run ota_hold; fi'
+    cat <<'UBOOT'
+setenv ota_bootcmd 'if cvi_update; then true; else run otacmd; fi'
 echo OTA update boot start
-if test -z $UBOOT_ENV_SUPPORT_OTA_ENABLE || test $UBOOT_ENV_SUPPORT_OTA_ENABLE != 1; then
-echo "UBOOT ENV SUPPORT OTA DISABLED!!!"
-setenv UBOOT_ENV_SUPPORT_OTA_ENABLE 0
-else
-echo "UBOOT ENV SUPPORT OTA ENABLED!!!"
-setenv bootcmd_otabak "${bootcmd}"
-setenv bootcmd "cvi_update || run otacmd"
-run ota_uf_clear
-saveenv
+if test "$bootcmd" != "$ota_bootcmd"; then
+    setenv OTA_UPDATE_FLAG .
+    setenv ota_fip_pending 0
+    setenv ota_first_read
+    setenv ota_write_issued 0
+    setenv LED_OTA_ERROR_FLAG 0
+    if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then
+        if test -n "$bootcmd"; then
+            if setenv bootcmd_otabak "$bootcmd"; then
+                if setenv bootcmd "$ota_bootcmd"; then true; else setenv LED_OTA_ERROR_FLAG 8; fi
+            else
+                setenv LED_OTA_ERROR_FLAG 8
+            fi
+        else
+            setenv LED_OTA_ERROR_FLAG 8
+        fi
+    fi
 fi
 run otacmd
-reset
-' >>"$OTA_UPDATE_BOOT_SCRIPT_FILE"
+UBOOT
+} >"$OTA_UPDATE_BOOT_SCRIPT_FILE"
 
 mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d "$OTA_UPDATE_BOOT_SCRIPT_FILE" \
-"$OTA_UPDATE_BOOT_SCRIPT_FILE.scr"
-if [[ "$?" != "0" ]]; then
-    panic "mkimage error!!!"
-fi
+    "$OTA_UPDATE_BOOT_SCRIPT_FILE.scr" || panic "mkimage boot script failed"
 echo "[INFO] Generate Upgrade boot Script success"
 
 # 将包写入emmc
@@ -1001,68 +1003,62 @@ status=progress
     fi
 done
 dd if=/dev/zero of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
-seek=${OTA_UPDATE_SCRIPT_FILE_OFFSET} count=$(($OTA_UPDATE_SCRIPT_FILE_SIZE + 1)) status=progress
+seek=${OTA_UPDATE_SCRIPT_FILE_OFFSET} count=$(($OTA_UPDATE_SCRIPT_FILE_SIZE + 1)) status=progress || panic "clear script staging area failed"
 dd if="$OTA_UPDATE_SCRIPT_FILE.scr" of=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
 seek=${OTA_UPDATE_SCRIPT_FILE_OFFSET} count=${OTA_UPDATE_SCRIPT_FILE_SIZE} status=progress
 if [[ "$?" != "0" ]]; then
     panic "Write file $OTA_UPDATE_SCRIPT_FILE.scr to emmc error!!!"
 fi
-sync
+sync || panic "cannot sync staged package"
+echo 3 >/proc/sys/vm/drop_caches || panic "cannot invalidate cache before eMMC readback"
 echo "[INFO] Write packs to emmc success"
 
-echo "[INFO] Write update script to boot start"
-set >>"$LOGFILE"
-if [ ! -f boot.scr.emmc.otabak ]; then
-    cp /boot/boot.scr.emmc /boot/boot.scr.emmc.otabak
-    if [[ "$?" != "0" ]]; then
-        panic "cp /boot/boot.scr.emmc error!!!"
-    fi
-fi
-cp "$OTA_UPDATE_BOOT_SCRIPT_FILE.scr" /boot/boot.scr.emmc
-if [[ "$?" != "0" ]]; then
-    panic "cp $OTA_UPDATE_BOOT_SCRIPT_FILE.scr error!!!"
-fi
-echo "[INFO] Write update script to boot success"
+# Compare exactly the source file's bytes. A failed reader or checksum command
+# must fail the check even when the other pipeline command exits successfully.
+ota_verify_staged() {
+    local device=$1 offset=$2 file=$3 bytes expected actual
+    bytes=$(stat -c %s "$file") && (( bytes > 0 )) || panic "empty or unreadable $file"
+    expected=$(md5sum <"$file") || panic "cannot hash $file"
+    actual=$(set -o pipefail
+        dd if="$device" bs=1M iflag=skip_bytes,count_bytes,fullblock skip=$((offset * EMMC_SECTOR_B)) \
+            count="$bytes" status=none | md5sum) || panic "cannot read $file from $device"
+    [[ "$actual" == "$expected" ]] || panic "readback mismatch for $file at sector $offset"
+}
 
-echo "[INFO] wait sync ..."
-sync
-echo 1 >/proc/sys/vm/drop_caches
-echo 2 >/proc/sys/vm/drop_caches
-echo 3 >/proc/sys/vm/drop_caches
-sync
-
-echo "[INFO] chack pack md5sum on emmc start ..."
-set >>"$LOGFILE"
-OTA_FIP_MD5SUM_EMMC=$(dd if=/dev/mmcblk0 bs=${EMMC_SECTOR_B} \
-skip=$((${OTA_FIP_WRITE_OFFSET})) count=$((${OTA_FIP_WRITE_SIZE})) | \
-head -c $(stat -c %s "$OTA_FIP_FILE") | md5sum)
-OTA_FIP_MD5SUM_FILE=$(dd if="${OTA_FIP_FILE}" | md5sum)
-if [[ "$OTA_FIP_MD5SUM_EMMC" != "$OTA_FIP_MD5SUM_FILE" ]]; then
-    panic "check fip md5sum for emmc [$OTA_FIP_MD5SUM_EMMC] and file [$OTA_FIP_MD5SUM_FILE]"
-fi
-echo "[INFO] check fip md5sum: $OTA_FIP_MD5SUM_EMMC"
-for ((item = 0; item < ${#OTA_EMMC_FILES[@]}; item++)); do
-    filename=${OTA_EMMC_FILES[$item]}
-    OTA_EMMC_MD5SUM["$filename"]=$(dd if=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
-skip=$((${OTA_EMMC_WRITE_OFFSET["$filename"]})) \
-count=$((${OTA_EMMC_WRITE_SIZE["$filename"]})) | head -c $(stat -c %s "$filename") | md5sum)
-    OTA_EMMC_MD5SUM_FILE=$(dd if="$filename" | md5sum)
-    if [[ "${OTA_EMMC_MD5SUM["$filename"]}" != "$OTA_EMMC_MD5SUM_FILE" ]]; then
-        panic "check file $filename md5sum for emmc [${OTA_EMMC_MD5SUM["$filename"]}] \
-and file [$OTA_EMMC_MD5SUM_FILE]"
+# Use a sibling on the same filesystem. The destination always names a complete
+# file, including when cp, sync, comparison or rename fails.
+ota_publish_boot_file() {
+    local src=$1 dest=$2 temp
+    temp=$(mktemp -- "${dest}.XXXXXX") || panic "cannot stage $dest"
+    if ! cp -- "$src" "$temp" || ! sync -f "$temp" ||
+        ! dd if="$temp" iflag=nocache count=0 status=none || ! cmp -s -- "$src" "$temp" ||
+        ! mv -fT -- "$temp" "$dest"; then
+        rm -f -- "$temp"
+        panic "cannot publish $dest"
     fi
-    echo "[INFO] check file $filename md5sum: ${OTA_EMMC_MD5SUM["$filename"]}"
+}
+
+ota_install_boot_entry() {
+    local entry=$1 script=$2
+    if [[ -f "$entry" ]]; then
+        if [[ -e "$entry.otabak" ]]; then
+            cmp -s -- "$entry" "$entry.otabak" || panic "existing backup differs from active entry: $entry.otabak"
+        else
+            ota_publish_boot_file "$entry" "$entry.otabak"
+        fi
+    fi
+    ota_publish_boot_file "$script" "$entry"
+}
+
+ota_verify_staged /dev/mmcblk0 "$OTA_FIP_WRITE_OFFSET" "$OTA_FIP_FILE"
+for filename in "${OTA_EMMC_FILES[@]}"; do
+    ota_verify_staged /dev/mmcblk0 "${OTA_EMMC_WRITE_OFFSET[$filename]}" "$filename"
 done
-OTA_UPDATE_CMD_MD5=$(dd if=/dev/mmcblk0 bs=$EMMC_SECTOR_B \
-skip=${OTA_UPDATE_SCRIPT_FILE_OFFSET} \
-count=${OTA_UPDATE_SCRIPT_FILE_SIZE} \
-| head -c $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") | md5sum | awk -F' ' '{print $1}')
-if [[ "$OTA_UPDATE_SCRIPT_FILE_MD5" != "$OTA_UPDATE_CMD_MD5" ]]; then
-    panic "check file $OTA_UPDATE_SCRIPT_FILE.scr md5sum for emmc [${OTA_UPDATE_SCRIPT_FILE_MD5}] \
-and file [$OTA_UPDATE_CMD_MD5]"
-fi
-echo "[INFO] check file $OTA_UPDATE_SCRIPT_FILE.scr md5sum: ${OTA_UPDATE_CMD_MD5}"
-echo "[INFO] chack pack md5sum on emmc success"
+ota_verify_staged /dev/mmcblk0 "$OTA_UPDATE_SCRIPT_FILE_OFFSET" "$OTA_UPDATE_SCRIPT_FILE.scr"
+echo "[INFO] all staged files passed readback"
+ota_install_boot_entry "$OTA_BOOT_ENTRY" "$OTA_UPDATE_BOOT_SCRIPT_FILE.scr"
+echo "[INFO] installed verified OTA boot entry"
+
 
 set >>"$LOGFILE"
 if [[ "$LAST_PART_NOT_FLASH" == "1" ]]; then
@@ -1105,7 +1101,7 @@ offline resize on next boot may be refused"
     fi
 fi
 sync
-# You can uncomment the line below to automatically reboot after the OTA preparation is complete.
+# Comment out the next line to wait for a manual reboot after preparation.
 reboot -f
 while true; do
     wall "[OTA] Upgrade preparation is complete. Please restart the device to begin the upgrade."
