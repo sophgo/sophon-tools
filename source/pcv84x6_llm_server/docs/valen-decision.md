@@ -168,6 +168,31 @@ Mixer / Grounding 是普通 MLP/GELU/Softplus，几 k FLOP × 几十行，放 NP
 `tools/valen/valen_heads.py` 是 numpy 实现，与 checkpoint 自带 torch 头对比
 **max abs diff ≤ 1.5e-7**（Mixer 9.5e-8、Grounding logits 1.5e-7、boxes 1.0e-7）。
 
+## 6.5 对拍基准：官方 FP32 ONNX 与原生 PyTorch 两条路径
+
+官方同时发布原生权重（PyTorch）和 ONNX 导出，两者都是"官方实现"，
+所以板上对拍必须先说清基准是哪一条：
+
+| 参考 | 跑法 | 与板端的关系 |
+|---|---|---|
+| 原生 PyTorch FP32 | checkpoint 自带 `modeling_valen.py::predict`，CPU | 历史对拍基准 |
+| 官方 FP32 ONNX | `valen_onnx.json` 的 `fp32` 变体，ORT `CPUExecutionProvider` | 与板上 bmodel 同源（bmodel 也由同一份导出/权重转来） |
+
+`tools/valen/run_onnx_reference.py` 用官方 `valen-sdk[onnx]==0.5.1` 跑第二条，
+**不重写请求编译、掩码、视觉前处理或响应公式**——那些重写一遍就等于拿板上结果
+和第三份实现比。`reference_delta.py` 逐项列出两条官方路径之间的差，
+这个差是移植无法做得更好的下限：板端误差小于它，说明板端与参考的差异已经落在
+官方两条实现自身的分歧之内。
+
+`valen_sdk` 的 fp32 变体在 `valen_onnx.json` 里声明 `minimum_onnxruntime: 1.31.0`，
+低于此版本的 ORT 会在加载前被 SDK 拒绝；`decision` 图实际用到 6 个
+`com.microsoft` 算子，所以 ORT 版本是复跑的一部分，必须记录（见参考 JSON 的
+`runtime` 段）。
+
+两条参考都**按请求本身解析媒体**：请求点名的图片找不到时以非零退出并列出用例与路径，
+不会退回默认图。否则算出的参考对应的是另一张图，板端永远对不上——而"只问 predicate
+的图片请求"拿不到分数，本来就是图片没被送进引擎造成的。
+
 ## 7. 复跑
 
 ```bash
@@ -177,6 +202,8 @@ python3 tools/valen/repack_for_tpumlir.py <ckpt>/model.safetensors <model>
 python3 tools/valen/convert.py <model> <out> --seq 2048
 # 3) 官方参考计划（x86，需 transformers + torch）
 python3 tools/valen/run_reference.py ref.json
+python3 tools/valen/run_onnx_reference.py --model <onnx-fp32> --out onnx.json \
+    --cases requests.json --verify-sha256
 python3 tools/valen/dump_official_plan.py
 # 4) 板上执行
 python3 tools/valen/run_valen.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \

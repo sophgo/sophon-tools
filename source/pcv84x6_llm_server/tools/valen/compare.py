@@ -9,10 +9,14 @@ file of the same shape, then reports, per case and question type:
 * bbox       -> IoU against the reference box, plus coordinate error
 
 Exit code is non-zero when a tolerance fails, so this can gate a delivery.
+Non-finite numbers are failures rather than silent passes: `nan > tolerance` is
+False, so an unguarded `abs(a - b) > tol` would report a NaN result as within
+tolerance.
 """
 
 import argparse
 import json
+import math
 import sys
 
 # Tolerances are set from the vendors' own ONNX cross-backend gate
@@ -44,6 +48,29 @@ def compare(reference, actual):
     def fail(kind, case, name, detail):
         failures.append({"kind": kind, "case": case, "question": name, "detail": detail})
 
+    def numeric(value, kind, case, name):
+        """Reject non-finite values: every tolerance test is False for NaN."""
+        if isinstance(value, (int, float)) and not math.isfinite(value):
+            fail(kind, case, name, f"non-finite value {value!r}")
+            return False
+        return True
+
+    def numeric_or_null(value, kind, case, name):
+        """Required numeric fields must be present, numeric and finite.
+
+        `confidence` used to fall into the metadata branch, which recorded a row
+        and never failed: a NaN or null confidence passed. These fields are part
+        of the public contract, so a missing/non-finite value is a failure, while
+        a valid number keeps the existing (unchanged) comparison rule.
+        """
+        if value is None:
+            fail(kind, case, name, "required value is missing or null")
+            return False
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            fail(kind, case, name, f"expected a number, got {type(value).__name__}")
+            return False
+        return numeric(value, kind, case, name)
+
     for case_name, ref_case in reference["cases"].items():
         act_case = actual["cases"].get(case_name)
         if act_case is None:
@@ -51,18 +78,27 @@ def compare(reference, actual):
             continue
         for key, ref_value in ref_case["answers"].items():
             name, field = key.rsplit(".", 1)
-            act_value = act_case["answers"].get(key)
-            if act_value is None:
+            if key not in act_case["answers"]:
                 fail("missing_answer", case_name, name, f"{field} absent")
+                continue
+            act_value = act_case["answers"][key]
+            if act_value is None:
+                # Present but null is its own defect: `get()` collapsed it into
+                # "absent" and the field then went unchecked.
+                fail("null_answer", case_name, name, f"{field} present but null")
                 continue
             if field == "probability":
                 error = abs(ref_value - act_value)
                 rows.append(("predicate", case_name, name, ref_value, act_value, error))
+                if not numeric(act_value, "predicate", case_name, name):
+                    continue
                 if error > TOLERANCE["predicate_abs"]:
                     fail("predicate", case_name, name, f"|dP|={error:.4f}")
             elif field == "score":
                 error = abs(ref_value - act_value)
                 rows.append(("score", case_name, name, ref_value, act_value, error))
+                if not numeric(act_value, "score", case_name, name):
+                    continue
                 if error > TOLERANCE["score_abs"]:
                     fail("score", case_name, name, f"|dS|={error:.4f}")
             elif field == "choice":
@@ -71,6 +107,8 @@ def compare(reference, actual):
                 if ref_value != act_value:
                     fail("choice", case_name, name, f"{ref_value!r} -> {act_value!r}")
             elif field == "bbox":
+                if not all(numeric(v, "bbox", case_name, name) for v in act_value):
+                    continue
                 score = iou(ref_value, act_value)
                 worst = max(abs(a - b) for a, b in zip(ref_value, act_value))
                 rows.append(("bbox", case_name, name, ref_value, act_value, score))
@@ -96,14 +134,24 @@ def compare(reference, actual):
                         if ref_k != act_k:
                             fail(f"probabilities_{key}", case_name, name,
                                  f"{ref_k} != {act_k}")
+                    if not all(numeric(p, "choice_probs", case_name, name) for p in act_p):
+                        continue
                     worst = max(abs(a - b) for a, b in zip(ref_p, act_p))
                     rows.append(("choice_probs", case_name, name, ref_p, act_p, worst))
                     if worst > TOLERANCE["choice_prob_abs"]:
                         fail("choice_probs", case_name, name, f"max|dP|={worst:.4f}")
                 else:
+                    if not all(numeric(v, "point", case_name, name) for v in act_value):
+                        continue
                     worst = max(abs(a - b) for a, b in zip(ref_value, act_value))
                     rows.append(("point", case_name, name, ref_value, act_value, worst))
-            elif field in ("confidence", "value", "label", "type"):
+            elif field == "confidence":
+                # Required number on choice, score and bbox answers. The value
+                # itself is not gated (no tolerance was ever specified for it),
+                # but it must exist and be finite.
+                if numeric_or_null(act_value, "confidence", case_name, name):
+                    rows.append(("confidence", case_name, name, ref_value, act_value, 0.0))
+            elif field in ("value", "label", "type"):
                 rows.append(("meta", case_name, name, ref_value, act_value, 0.0))
 
     return rows, failures
