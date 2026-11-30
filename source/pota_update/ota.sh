@@ -806,9 +806,12 @@ UBOOT
         echo 'if cmp.b 0x05207f82 0x05207f83 1; then true; else setenv consoledev ttyS2; fi'
     fi
     ota_step 7 'run ota_user'
-    ota_step 7 "mmc read \${ramdisk_addr_r} $OTA_FIP_WRITE_OFFSET $OTA_FIP_WRITE_SIZE"
+    echo "setenv ota_read_cmd 'mmc read \${ramdisk_addr_r} $OTA_FIP_WRITE_OFFSET $OTA_FIP_WRITE_SIZE'"
+    echo 'setenv ota_read_code 7'
+    ota_step 7 'run ota_try_read'
     if [[ "$CPU_MODEL" == bm1684 || "$CPU_MODEL" == bm1684x ]]; then
         ota_step 3 'sf probe'
+        ota_step 8 'run ota_arm_fip'
         if [[ " ${OTA_EMMC_FILES[*]} " == *"system."* ]]; then
             ota_step 3 'sf update ${ramdisk_addr_r} 0x0 0x120000'
         else
@@ -817,12 +820,14 @@ UBOOT
             ota_step 3 'sf update $ota_spi_addr 0x200000 0x200000'
         fi
     else
+        ota_step 8 'run ota_arm_fip'
         ota_step 3 'run ota_boot0'
         for i in "${!OTA_FIP_FLASH_OFFSET[@]}"; do
             ota_step 3 "mmc write \${ramdisk_addr_r} ${OTA_FIP_FLASH_OFFSET[i]} ${OTA_FIP_FLASH_SIZE[i]}"
         done
         ota_step 3 'run ota_user'
     fi
+    ota_step 8 'setenv ota_fip_pending 0'
     ota_finish_stage
     flag=..
     for i in "${!OTA_EMMC_FILES[@]}"; do
@@ -865,6 +870,13 @@ mkimage -A arm64 -O linux -T script -C none -a 0 -e 0 -n "boot.scr" -d "$OTA_UPD
 OTA_UPDATE_SCRIPT_FILE_OFFSET=$OTA_UPDATE_PACK_WRITE_OFFSET
 OTA_UPDATE_SCRIPT_FILE_SIZE=$(( $(stat -c %s "$OTA_UPDATE_SCRIPT_FILE.scr") / EMMC_SECTOR_B + 1 ))
 
+# Join clauses into one quoted environment command for the legacy hush parser.
+ota_env() {
+    local name=$1
+    shift
+    printf "setenv %s '%s'\n" "$name" "$*"
+}
+
 # 生成刷机启动文件
 {
     echo "$otaenvsetup_str"
@@ -883,19 +895,70 @@ UBOOT
         echo "'"
     done
     cat <<'UBOOT'
-setenv ota_report 'echo OTA UPDATE ERROR code=$LED_OTA_ERROR_FLAG flag=$OTA_UPDATE_FLAG write_issued=$ota_write_issued; led status off; led error off; sleep 2; led status on; sleep 0.5; led status off; sleep 0.5; run ota_blink_${LED_OTA_ERROR_FLAG}; led status on; sleep 0.5; led status off; sleep 2'
+setenv ota_report 'echo OTA UPDATE ERROR code=$LED_OTA_ERROR_FLAG flag=$OTA_UPDATE_FLAG write_issued=$ota_write_issued fip_pending=$ota_fip_pending; led status off; led error off; sleep 2; led status on; sleep 0.5; led status off; sleep 0.5; run ota_blink_${LED_OTA_ERROR_FLAG}; led status on; sleep 0.5; led status off; sleep 2'
 setenv ota_record_error 'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then if test "$ota_user_ok" = 1; then if test "$LED_OTA_ERROR_FLAG" != 8; then if saveenv; then echo OTA error saved; else echo OTA error save failed; fi; fi; fi; fi'
 UBOOT
     printf "setenv ota_load 'mmc read \${scriptaddr} 0x%X 0x%X'\n" "$OTA_UPDATE_SCRIPT_FILE_OFFSET" "$OTA_UPDATE_SCRIPT_FILE_SIZE"
     cat <<'UBOOT'
-setenv ota_source 'if run ota_load; then source ${scriptaddr}; if test "$LED_OTA_ERROR_FLAG" = 0; then setenv LED_OTA_ERROR_FLAG 2; fi; else setenv LED_OTA_ERROR_FLAG 1; fi'
-setenv ota_checkpoint_start 'if test "$bootcmd" = "$ota_bootcmd"; then if test -n "$bootcmd_otabak"; then saveenv; else false; fi; else false; fi'
+setenv ota_source 'setenv ota_read_cmd "$ota_load"; setenv ota_read_code 1; if run ota_try_read; then source ${scriptaddr}; if test "$LED_OTA_ERROR_FLAG" = 0; then setenv LED_OTA_ERROR_FLAG 2; fi; else setenv LED_OTA_ERROR_FLAG 1; fi'
+setenv ota_checkpoint_start 'if test "$bootcmd" = "$ota_bootcmd"; then if test -n "$bootcmd_otabak"; then if test -n "$ota_first_read"; then true; else saveenv; fi; else false; fi; else false; fi'
 setenv ota_start 'setenv ota_write_issued 0; run otaenvset; if run ota_user; then if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then if run ota_checkpoint_start; then run ota_source; else setenv LED_OTA_ERROR_FLAG 8; fi; else run ota_source; fi; else setenv LED_OTA_ERROR_FLAG 1; fi'
-setenv otacmd 'if test "$LED_OTA_ERROR_FLAG" = 0; then run ota_start; if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_record_error; fi; fi; if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_report; run ota_hold; fi'
+UBOOT
+    # Only a failed read on the selected user area in the initial FIP stage qualifies.
+    # Save the diagnostic and spend the single automatic reset in one checkpoint.
+    ota_env ota_before_write \
+        'if test "$OTA_UPDATE_FLAG" = .; then' \
+            'if test "$ota_fip_pending" = 0; then' \
+                'if test "$ota_write_issued" = 0; then test "$ota_user_ok" = 1; else false; fi;' \
+            'else false; fi;' \
+        'else false; fi'
+    ota_env ota_poll_read \
+        'while test "$LED_OTA_ERROR_FLAG" != 0; do sleep 5;' \
+            'if run ota_read_cmd; then setenv LED_OTA_ERROR_FLAG 0; fi;' \
+        'done; test "$LED_OTA_ERROR_FLAG" = 0'
+    ota_env ota_retry_read \
+        'run ota_report;' \
+        'if test -n "$ota_first_read"; then run ota_poll_read; else' \
+            'if setenv ota_first_read "${ota_read_code}@${OTA_UPDATE_FLAG}"; then' \
+                'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then' \
+                    'if saveenv; then echo OTA read retry armed "$ota_first_read"; reset; else echo OTA read retry save failed; fi;' \
+                    'run ota_hold; false;' \
+                'else run ota_poll_read; fi;' \
+            'else echo Cannot record first OTA read error; run ota_hold; false; fi;' \
+        'fi'
+    ota_env ota_try_read \
+        'if run ota_read_cmd; then true; else setenv LED_OTA_ERROR_FLAG "$ota_read_code";' \
+            'if run ota_before_write; then run ota_retry_read; else false; fi;' \
+        'fi'
+    # Commit intent on the user area before switching hardware partition or issuing sf update.
+    # A power loss or failed boot0 write can leave only this checkpoint readable.
+    ota_env ota_arm_fip \
+        'if setenv ota_fip_pending 1; then' \
+            'if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then saveenv; else true; fi;' \
+        'else false; fi'
+    ota_env ota_resume_read \
+        'if test "$ota_first_read" = "${LED_OTA_ERROR_FLAG}@."; then' \
+            'if run ota_before_write; then' \
+                'if test "$LED_OTA_ERROR_FLAG" = 7; then setenv LED_OTA_ERROR_FLAG 0; else' \
+                    'if test "$LED_OTA_ERROR_FLAG" = 1; then setenv LED_OTA_ERROR_FLAG 0; fi;' \
+                'fi;' \
+            'fi;' \
+        'fi'
+    ota_env otacmd \
+        'run ota_resume_read;' \
+        'if test "$LED_OTA_ERROR_FLAG" = 0; then' \
+            'if test "$ota_fip_pending" = 1; then setenv LED_OTA_ERROR_FLAG 8; else' \
+                'run ota_start; if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_record_error; fi;' \
+            'fi;' \
+        'fi;' \
+        'if test "$LED_OTA_ERROR_FLAG" != 0; then run ota_report; run ota_hold; fi'
+    cat <<'UBOOT'
 setenv ota_bootcmd 'if cvi_update; then true; else run otacmd; fi'
 echo OTA update boot start
 if test "$bootcmd" != "$ota_bootcmd"; then
     setenv OTA_UPDATE_FLAG .
+    setenv ota_fip_pending 0
+    setenv ota_first_read
     setenv ota_write_issued 0
     setenv LED_OTA_ERROR_FLAG 0
     if test "$UBOOT_ENV_SUPPORT_OTA_ENABLE" = 1; then
@@ -1038,7 +1101,7 @@ offline resize on next boot may be refused"
     fi
 fi
 sync
-# You can uncomment the line below to automatically reboot after the OTA preparation is complete.
+# Comment out the next line to wait for a manual reboot after preparation.
 reboot -f
 while true; do
     wall "[OTA] Upgrade preparation is complete. Please restart the device to begin the upgrade."
