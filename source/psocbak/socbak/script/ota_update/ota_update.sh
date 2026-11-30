@@ -23,10 +23,10 @@ original_ifs=$IFS
 # 直接 return 1（=假），与「空串为真」的语义相反。所有变量比较一律加双引号。
 # ---------------------------------------------------------------------------
 
-# 「按错误码闪 n 次」：n=1..6 对应 readme 的错误码表。逐条写死，不用 setexpr/while。
+# 「按错误码闪 n 次」：n=1..7 对应 readme 的错误码表。逐条写死，不用 setexpr/while。
 _ota_led_blink_once='led error on;sleep 0.5;led error off;sleep 0.5;'
 ota_led_blink_chain=""
-for _ota_n in 1 2 3 4 5 6; do
+for _ota_n in 1 2 3 4 5 6 7; do
     _ota_seq=""
     for ((_ota_i = 0; _ota_i < _ota_n; _ota_i++)); do
         _ota_seq+="$_ota_led_blink_once"

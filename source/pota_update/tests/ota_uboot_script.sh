@@ -244,7 +244,7 @@ blink_body() { # <n>
         }
     }'
 }
-for n in 1 2 3 4 5 6; do
+for n in 1 2 3 4 5 6 7; do
     cnt=$(blink_body "${n}" | grep -o 'led error on' | wc -l)
     check_eq "B4 错误码 ${n} 的 error 灯闪烁次数 = ${n}" "${n}" "${cnt}"
 done
@@ -274,6 +274,22 @@ check_has "B14 放弃后 saveenv 落盘" "${giveup_line}" 'saveenv'
 check_has "B15 放弃后有明确串口提示" "${giveup_line}" 'OTA UPDATE ABORTED'
 # 未到上限必须复位重试（不能既不复位也不放弃）
 check_has "B16 未到上限时 reset 重试" "${aftererr_line}" 'run ota_give_up;fi;reset'
+
+# ---- 错误码与闪灯分支必须一一对应 ----
+# 生成脚本里每一个 setenv LED_OTA_ERROR_FLAG N 都必须在闪灯链里有 N 次的分支，
+# 否则那个错误码会「闪 0 次」—— 现场看起来像没报错。（v1.5.9 新增错误码 7 时踩过。）
+# 0 是初始化值（setenv LED_OTA_ERROR_FLAG 0），不是错误码，排除
+used_codes=$(printf '%s' "${gen_all}" | grep -oE 'setenv LED_OTA_ERROR_FLAG [0-9]+' \
+    | awk '$3 != 0 {print $3}' | sort -un)
+missing=""
+for c in ${used_codes}; do
+    blink_body "${c}" | grep -q 'led error on' || missing="${missing} ${c}"
+done
+if [ -z "${missing}" ]; then
+    ok "F0 每个用到的错误码都有对应闪灯分支（已覆盖: $(echo ${used_codes} | tr '\n' ' ')）"
+else
+    bad "F0 每个用到的错误码都有对应闪灯分支" "缺:${missing}"
+fi
 
 # ---- 环境变量定义的完整性 ----
 # led_env_str 是一段双引号多行字符串；里面若出现 # 开头的行，bash 不当注释，
