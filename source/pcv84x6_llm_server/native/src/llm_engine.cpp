@@ -202,6 +202,13 @@ struct Engine::Impl {
   const bm_net_info_t* net_lm = nullptr;
   const bm_net_info_t* net_greedy = nullptr;
   const bm_net_info_t* net_vit = nullptr;
+  // Set once any session installs its own prefill mask: from then on the FA
+  // buffers may hold slots that mask makes visible, so a fresh prefill must
+  // zero them (the shared buffers outlive any one session).
+  bool mask_override_used = false;
+  // Per-row visibility of the prefill in flight, so the tail rows replayed
+  // through the decode graphs use the same structure as the prefill graph.
+  std::vector<std::vector<unsigned char>> prefill_visible_rows;
   std::vector<const bm_net_info_t*> blocks;        // prefill block_<i>
   std::vector<const bm_net_info_t*> blocks_cache;  // decode block_cache_<i>
   // History bmodels only: block_kv_<i> (FA prefill with past KV) per layer,
@@ -282,6 +289,14 @@ struct Engine::Impl {
     return true;
   }
 
+  // Zero [offset, offset+len) of a device buffer.
+  void zero_tail(bm_device_mem_t& m, size_t offset, size_t len) {
+    if (len == 0 || fault) return;
+    int v = 0;
+    bm_device_mem_t tail = view(m, offset, len);
+    bm_memset_device_ext(handle, &v, 1, tail);
+  }
+
   void zero(bm_device_mem_t& m) {
     if (fault) return;  // see d2d: no NPU traffic after the first failure
     int v = 0;
@@ -315,8 +330,12 @@ struct Engine::Impl {
 
   bool s2d(bm_device_mem_t& dst, const void* src, size_t size) {
     if (size > mem_size(dst)) return fail("host->device copy larger than buffer");
-    return bm_memcpy_s2d_partial(handle, dst, const_cast<void*>(src),
-                                 static_cast<unsigned int>(size)) == BM_SUCCESS;
+    if (bm_memcpy_s2d_partial(handle, dst, const_cast<void*>(src),
+                              static_cast<unsigned int>(size)) != BM_SUCCESS) {
+      return fail("host->device copy failed: size=" + std::to_string(size) +
+                  " buffer=" + std::to_string(mem_size(dst)));
+    }
+    return true;
   }
 
   // Upload host fp32 as the graph's float dtype (the demo's astype()).
@@ -463,6 +482,13 @@ struct Session::Impl {
   // Rows at the end of the next prefill/extend call that go through the
   // decode graphs instead of the prefill graphs (Session::set_exact_tail).
   int exact_tail = 0;
+  // One-shot prefill mask override (Session::set_prefill_visibility). Empty
+  // means the default causal mask; otherwise L*L bytes, non-zero = visible.
+  std::vector<unsigned char> prefill_visible;
+  // Sticky: this session has used a mask override at least once, so the FA
+  // state must be zeroed on a fresh prefill (see activate()).
+  bool mask_override_session = false;   // per session: wants FA cleared
+
   std::vector<uint16_t> dbg_hidden;  // last lm_head input (LLM_DEBUG_HIDDEN)
   std::vector<uint16_t> dbg_rows;    // every prefilled row's last-layer output
   // Parked copy of the per-layer state while another session is resident.
@@ -569,6 +595,14 @@ struct Session::Impl {
         const size_t len = static_cast<size_t>(history) * e->kv_bytes;
         e->d2d(e->state_a(i), 0, park_a[i], 0, len);
         e->d2d(e->state_b(i), 0, park_b[i], 0, len);
+        // Slots past this session's history still hold whatever the previous
+        // resident wrote. The default causal mask hides them, but a session
+        // that installs its own mask (Valen's block mask makes the whole prefix
+        // visible) would read them, so clear the tail in that case.
+        if (mask_override_session && len < mem_size(e->state_a(i))) {
+          e->zero_tail(e->state_a(i), len, mem_size(e->state_a(i)) - len);
+          e->zero_tail(e->state_b(i), len, mem_size(e->state_b(i)) - len);
+        }
       } else {
         e->d2d(e->state_a(i), 0, park_a[i], 0, mem_size(e->state_a(i)));
         e->d2d(e->state_b(i), 0, park_b[i], 0, mem_size(e->state_b(i)));
@@ -618,7 +652,13 @@ struct Session::Impl {
     }
     if (what == Reset::kFreshPrefill || what == Reset::kRestore) {
       for (int i = 0; i < e->num_layers; i++) {
-        if (what == Reset::kFreshPrefill && e->is_fa(i)) continue;
+        // Skipping the FA zeroing is only sound while the prefill mask hides
+        // every stale slot. A caller that installs its own mask
+        // (Session::set_prefill_visibility) can make those slots visible, so
+        // the FA state is cleared too whenever a mask override is in play.
+        if (what == Reset::kFreshPrefill && e->is_fa(i) &&
+            !e->mask_override_used && !mask_override_session)
+          continue;
         e->zero(e->state_a(i));
         e->zero(e->state_b(i));
       }
@@ -848,7 +888,6 @@ size_t Engine::linear_state_bytes() const {
     if (!impl_->is_fa(i)) n += mem_size(impl_->state_a(i)) + mem_size(impl_->state_b(i));
   return n;
 }
-int Engine::park_granule() const { return kParkGranule; }
 std::string Engine::last_error() const { return impl_->last_error; }
 
 std::unique_ptr<Session> Engine::new_session() {
@@ -966,6 +1005,18 @@ bm_device_mem_t Engine::Impl::decode_layers(bm_device_mem_t in_mem,
   const int win = fa_c->stages[fs].input_shapes[3].dims[1];
   std::vector<uint16_t> mask(static_cast<size_t>(win) + 1, 0);
   for (int i = cur_pos; i < win; i++) mask[i] = mask_value;
+  // A custom prefill mask may make this row see keys *after* its own position
+  // (Valen's prefix is bidirectional), which the default causal mask above
+  // hides. Apply the caller's row when one is pending for this call.
+  if (!prefill_visible_rows.empty() && cur_pos < static_cast<int>(prefill_visible_rows.size())) {
+    const std::vector<unsigned char>& row = prefill_visible_rows[cur_pos];
+    const int covered = static_cast<int>(row.size());
+    for (int i = 0; i < win && i < covered; i++) mask[i] = row[i] ? 0 : mask_value;
+    // Slots past this prompt were left visible by the causal default above.
+    // Under a custom mask they belong to no one, so hide them explicitly;
+    // otherwise the graph reads a previous session's K/V.
+    for (int i = covered; i < win; i++) mask[i] = mask_value;
+  }
   if (!s2d(dec_mask, mask.data(), mask.size() * 2) ||
       !s2d(dec_pos, pos3, 3 * sizeof(int32_t))) {
     return in_mem;
@@ -1037,6 +1088,34 @@ Session::~Session() {
 int Session::token_len() const { return impl_->history; }
 
 void Session::set_exact_tail(int rows) { impl_->exact_tail = std::max(0, rows); }
+
+bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
+  if (rows == 0) {
+    impl_->prefill_visible.clear();
+    return true;
+  }
+  if (visible == nullptr || rows < 0) {
+    impl_->eng->last_error = "set_prefill_visibility: null matrix";
+    return false;
+  }
+  if (!impl_->eng->prefill_mask) {
+    impl_->eng->last_error =
+        "set_prefill_visibility: this bmodel's prefill graphs take no mask "
+        "(built with the baked-in causal mask)";
+    return false;
+  }
+  impl_->prefill_visible.assign(visible, visible + static_cast<size_t>(rows) * rows);
+  impl_->eng->prefill_visible_rows.assign(
+      static_cast<size_t>(rows), std::vector<unsigned char>(static_cast<size_t>(rows), 0));
+  for (int r = 0; r < rows; r++) {
+    for (int c = 0; c < rows; c++)
+      impl_->eng->prefill_visible_rows[r][c] =
+          impl_->prefill_visible[static_cast<size_t>(r) * rows + c];
+  }
+  impl_->mask_override_session = true;
+  impl_->eng->mask_override_used = true;
+  return true;
+}
 
 int Session::debug_rows(uint16_t* out, int n) {
   const int k = std::min(n, static_cast<int>(impl_->dbg_rows.size()));
@@ -1152,12 +1231,34 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     if (!e->vit_dynamic) {
       for (int i = 0; i < 4; i++) e->zero(e->vit_in[i]);
     }
-    if (!e->s2d_float(e->vit_in[0], g->input_dtypes[0], im.pixels, P * e->vit_dims) ||
-        !e->s2d(e->vit_in[1], im.pos_ids, P * 2 * sizeof(int32_t)) ||
-        !e->s2d(e->vit_in[2], im.pos_idx, P * 4 * sizeof(int32_t)) ||
-        !e->s2d_float(e->vit_in[3], g->input_dtypes[3], im.pos_weight, P * 4)) {
-      return false;
+    const size_t px = P * e->vit_dims;
+    // Stage the caller's buffers in C++ memory first. Transferring a large
+    // Python/ctypes buffer straight to the device fails on this board
+    // ("user buffer is not accessible" from bmdev_memcpy_s2d) while a C++ heap
+    // copy of the identical size succeeds, so the staging buffer is what makes
+    // the upload reliable rather than any property of the bmodel.
+    // Bounds check before the copies. A page-fault inside this lambda shows up
+    // as an unexplained SIGSEGV in the caller, so validate and report instead.
+    if (im.pixels == nullptr || im.pos_ids == nullptr || im.pos_idx == nullptr ||
+        im.pos_weight == nullptr) {
+      return e->fail("vit inputs: null pointer for image " + std::to_string(im.offset));
     }
+    std::vector<float> stage(px);
+    std::memcpy(stage.data(), im.pixels, px * sizeof(float));
+    std::vector<int32_t> stage_pos(static_cast<size_t>(P) * 2);
+    std::memcpy(stage_pos.data(), im.pos_ids, stage_pos.size() * sizeof(int32_t));
+    std::vector<int32_t> stage_idx(static_cast<size_t>(P) * 4);
+    std::memcpy(stage_idx.data(), im.pos_idx, stage_idx.size() * sizeof(int32_t));
+    // The graph declares pos_weight as [patches, 4, 1]; the host table is
+    // [patches, 4] with the same values, so copy element-wise rather than
+    // assuming the flat counts agree.
+    const size_t w_count = static_cast<size_t>(P) * 4;
+    std::vector<float> stage_w(w_count);
+    std::memcpy(stage_w.data(), im.pos_weight, w_count * sizeof(float));
+    if (!e->s2d_float(e->vit_in[0], g->input_dtypes[0], stage.data(), px)) return false;
+    if (!e->s2d(e->vit_in[1], stage_pos.data(), stage_pos.size() * sizeof(int32_t))) return false;
+    if (!e->s2d(e->vit_in[2], stage_idx.data(), stage_idx.size() * sizeof(int32_t))) return false;
+    if (!e->s2d_float(e->vit_in[3], g->input_dtypes[3], stage_w.data(), stage_w.size())) return false;
     std::vector<bm_tensor_t> in, out;
     for (int i = 0; i < 4; i++) {
       bm_shape_t shp = g->stages[0].input_shapes[i];
@@ -1203,6 +1304,18 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     if (e->is_dynamic && cur > align_above() && cur % al != 0) L = (cur / al) * al;
     if (c0 + L > exact_from) L = std::max(0, (exact_from - c0) / al * al);
 
+    if (L > 0 && e->prefill_mask && s->mask_override_session) {
+      // This session's mask can expose slots the chunk does not write, so the
+      // FA tail must not carry a previous session's K/V into the forward pass.
+      for (int i = 0; i < e->num_layers; i++) {
+        if (!e->is_fa(i)) continue;
+        const size_t from = static_cast<size_t>(old + L) * e->kv_bytes;
+        if (from < mem_size(e->state_a(i))) {
+          e->zero_tail(e->state_a(i), from, mem_size(e->state_a(i)) - from);
+          e->zero_tail(e->state_b(i), from, mem_size(e->state_b(i)) - from);
+        }
+      }
+    }
     if (L > 0) {  // L == 0: a chunk shorter than the alignment, all replayed
     std::vector<int32_t> pos_head(static_cast<size_t>(3) * L);
     for (int r = 0; r < 3; r++)
@@ -1211,9 +1324,21 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     std::vector<uint16_t> pmask;
     if (e->prefill_mask) {
       if (old > 0) return e->fail("masked prefill graphs cannot extend a session");
-      pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
-      for (int i = 0; i < L; i++)
-        for (int j = 0; j <= i; j++) pmask[static_cast<size_t>(i) * L + j] = 0;
+      if (!s->prefill_visible.empty()) {
+        // One-shot override (Session::set_prefill_visibility): the caller knows
+        // the structure its model trained with.
+        if (s->prefill_visible.size() != static_cast<size_t>(L) * L)
+          return e->fail("prefill mask override does not match this chunk length");
+        pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
+        for (size_t i = 0; i < s->prefill_visible.size(); i++)
+          if (s->prefill_visible[i]) pmask[i] = 0;
+        // Deliberately not cleared here: a multi-chunk prompt needs the same
+        // structure on every chunk. It is cleared where the call returns.
+      } else {
+        pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
+        for (int i = 0; i < L; i++)
+          for (int j = 0; j <= i; j++) pmask[static_cast<size_t>(i) * L + j] = 0;
+      }
     }
 
     for (int idx = 0; idx < e->num_layers; idx++) {
@@ -1319,6 +1444,8 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     s->history = old;  // keep in step so a failure later is not mistaken for KV
   }
 
+  s->prefill_visible.clear();
+  e->prefill_visible_rows.clear();
   e->capture(last, &s->dbg_hidden);
   const int token = e->sample_lm(last);
   if (token < 0) return false;
