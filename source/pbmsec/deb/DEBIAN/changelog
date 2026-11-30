@@ -1,5 +1,8 @@
 bmsec
 
+1.6.5:
+  * bundle socbak 1.6.1 with the OTA 1.5.9 firmware write and recovery fixes
+
 1.6.4:
   * update sysbak, support SE8-S1 / SE8-2U
   * review fixes
