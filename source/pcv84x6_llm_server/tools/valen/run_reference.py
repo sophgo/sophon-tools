@@ -8,8 +8,13 @@ is the same reference the ONNX export was validated against.
 Usage (inside the tpu-mlir container, which has torch and transformers 5.6.2):
 
     python3 valen_ref/run_reference.py out/reference.json
+    python3 valen_ref/run_reference.py out/reference.json --cases requests.json
+
+`--cases` replays the same request list the port and the ONNX reference use, so
+all three answer identical prompts; without it the built-in corpus is used.
 """
 
+import argparse
 import json
 import os
 import sys
@@ -24,7 +29,32 @@ MODEL_DIR = os.environ.get("VALEN_MODEL_DIR", "/w/model")
 ROOT = os.environ.get("VALEN_ROOT", "/w")
 
 
+def load_requests(path, scene):
+    """Read a shared request list and make its image paths absolute."""
+    cases = []
+    for case in json.load(open(path)):
+        request = json.loads(json.dumps(case["request"]))
+        for message in request.get("input") if isinstance(request.get("input"), list) else []:
+            for part in message.get("content", []):
+                if part.get("type") != "input_image":
+                    continue
+                name = part["image_url"]
+                if not os.path.isabs(name):
+                    beside = os.path.join(os.path.dirname(os.path.abspath(scene)), os.path.basename(name))
+                    name = beside if os.path.isfile(beside) else scene
+                part["image_url"] = os.path.abspath(name)
+        cases.append({"name": case["name"], "request": request})
+    return cases
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("destination", nargs="?", default="out/reference.json")
+    parser.add_argument("--cases", default=None,
+                        help="requests.json to replay; defaults to the built-in corpus")
+    parser.add_argument("--scene", default=os.path.join(ROOT, "assets", "scene.png"))
+    args = parser.parse_args()
+
     import torch
     from transformers import AutoModel, AutoProcessor
 
@@ -38,12 +68,16 @@ def main():
     processor = AutoProcessor.from_pretrained(MODEL_DIR, trust_remote_code=True)
     load_seconds = time.monotonic() - started
 
-    scenes = json.load(open(os.path.join(ROOT, "assets/scenes.json")))
-    image_paths = {"assets/scene.png": os.path.join(ROOT, "assets", "scene.png")}
+    image_paths = {"assets/scene.png": args.scene}
+    if args.cases:
+        cases = load_requests(args.cases, args.scene)
+    else:
+        cases = [{"name": case["name"], "request": corpus.to_request(case, image_paths)}
+                 for case in corpus.text_cases() + corpus.image_cases()]
 
     results = {"model": MODEL_DIR, "dtype": "float32", "load_seconds": load_seconds, "cases": {}}
-    for case in corpus.text_cases() + corpus.image_cases():
-        request = corpus.to_request(case, image_paths)
+    for case in cases:
+        request = case["request"]
         begin = time.monotonic()
         output = model.predict(request, media_root=ROOT, processor=processor)
         elapsed = time.monotonic() - begin
@@ -56,7 +90,7 @@ def main():
         }
         print(f"{case['name']}: {elapsed*1000:.0f} ms -> {json.dumps(results['cases'][case['name']]['answers'])}")
 
-    destination = sys.argv[1] if len(sys.argv) > 1 else "out/reference.json"
+    destination = args.destination
     os.makedirs(os.path.dirname(destination) or ".", exist_ok=True)
     json.dump(results, open(destination, "w"), ensure_ascii=False, indent=1)
     print("wrote", destination, "cases", len(results["cases"]), "load_s", round(load_seconds, 2))
