@@ -14,8 +14,10 @@ python3 repack_for_tpumlir.py <ckpt>/model.safetensors <model>
 # 2) 转换（唯一改动是 use_small_mask()，理由见 docs §1）
 python3 convert.py <model> <out> --seq 2048
 
-# 3) 官方参考：x86 FP32 的数字，和对拍用的编译计划
-python3 run_reference.py ref.json            # 需要 transformers + torch
+# 3) 官方参考：两条官方路径的数字，和对拍用的编译计划
+python3 run_reference.py ref.json            # 原生 PyTorch FP32（需 transformers + torch）
+python3 run_onnx_reference.py --model <onnx-fp32> --out onnx.json \
+    --cases requests.json --verify-sha256     # 官方 FP32 ONNX（CPUExecutionProvider）
 python3 dump_official_plan.py                # 落到 official_plans.json
 
 # 4) 板端执行（两种入口）
@@ -25,11 +27,41 @@ python3 run_valen.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
     --request request.json --tokenizer <tokenizer dir> --heads heads.npz --out board.json
 
 # 5) 对拍（概率绝对误差、choice 排序与选项、score 标度、bbox IoU、label 与顺序）
-python3 compare.py ref.json board.json
+python3 check_reference.py onnx.json --requests requests.json   # 先确认参考本身完整
+python3 compare.py onnx.json board.json                          # 再判板端是否在门槛内
+python3 reference_delta.py ref.json onnx.json                    # 两条官方路径之间的差（噪声底）
 ```
 
 `--plans` 回放官方编译器产出的行；`--request` 直接在板上编译公开请求
 （`request.py`，与官方 `Compiler` 逐字节一致，见 `tests/test_valen_mask.py`）。
+
+## 两条官方参考
+
+| 文件 | 路径 | 用途 |
+|---|---|---|
+| `run_reference.py` | checkpoint 自带 `modeling_valen.py`，FP32 CPU | 原生实现，历史上板端对拍用的就是它 |
+| `run_onnx_reference.py` | 官方 ONNX 导出，ORT `CPUExecutionProvider` FP32 | 卡上指定的对拍基准；与板上 bmodel 同源（都从官方导出而来） |
+
+两条都是官方路径，**它们之间的差就是移植无法做得更好的下限**。
+`reference_delta.py` 逐项列出这个差，`compare.py` 只负责判板端是否过门槛——
+两者分开，避免"参考差 0.03、板端差 0.04"这类情况被混成一句话。
+
+`run_onnx_reference.py` 用官方 `valen-sdk[onnx]` 跑，不重写请求编译、掩码、视觉前处理
+或响应公式：那些都是官方实现，重写一遍就变成"板端 vs 第三份实现"了。
+
+| 项 | 值 |
+|---|---|
+| SDK | `valen-sdk[onnx]==0.5.1` |
+| ONNX Runtime | `1.31.0`（`valen_onnx.json` 的 fp32 变体要求 ≥1.31） |
+| 图 | `embedding` / `vision` / `decision` / `grounding`，opset 22，6 个 com.microsoft 算子 |
+| provider | 仅 `CPUExecutionProvider` |
+| 资产 | 15 个文件，`--verify-sha256` 逐个比对 `valen_onnx.json` 的 SHA256 |
+
+`decision` 图带 18×`CausalConvWithState` / `GatedRMSNorm` / `LinearAttention` /
+`LinearAttentionGate`、12×`MRotaryEmbedding`、48×`SkipSimplifiedLayerNormalization`，
+以及 `block_mask` 与 `role_spans` 两个真实输入——即 Valen 的分块双向掩码在官方
+ONNX 里也是显式输入，不存在"转换时才丢"的问题。这与 bmodel 侧必须覆写
+`use_small_mask()` 是同一件事的两端。
 
 ## 状态隔离回归
 
@@ -51,9 +83,12 @@ python3 order_probe.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
 | `request.py` | 公开请求 → bmodel 的一行（token ids / 段号 / 读出位置） |
 | `run_valen.py` | 板端执行器（引擎 + numpy 决策头） |
 | `valen_heads.py` | Mixer / Grounding 头的 numpy 实现（与 torch 差 ≤1.5e-7） |
-| `run_reference.py`、`corpus.py` | 官方 x86 FP32 参考 |
+| `run_reference.py`、`corpus.py` | 官方原生 PyTorch FP32 参考（checkpoint 自带 `predict()`） |
+| `run_onnx_reference.py` | 官方 FP32 ONNX 参考（`valen-sdk[onnx]` + ORT `CPUExecutionProvider`） |
 | `dump_official_plan.py` | 用官方 `Compiler` 导出对拍计划 |
+| `check_reference.py` | 参考/板端结果文件的完整性检查（缺失用例、缺失字段、非有限数、顺序与标签、分布和、bbox 几何） |
 | `compare.py` | 对拍，含阈值与字段说明 |
+| `reference_delta.py` | 两条官方参考之间逐项差值（移植的噪声底） |
 | `order_probe.py` | 交错请求的状态隔离回归 |
 | `export_heads.py` | 导出决策头权重为 `.npz` |
 | `make_scenes.py` | 生成带已知 bbox 的测试图 |
@@ -62,5 +97,20 @@ python3 order_probe.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
 
 - 转换需 `tpu-mlir` 镜像（1.30.2-38）；
 - `run_reference.py` / `dump_official_plan.py` 需 `transformers` + `torch`（x86，FP32）；
+- `run_onnx_reference.py` 需 `valen-sdk[onnx]==0.5.1` + `onnxruntime==1.31.0`，不需要 torch；
 - 板端只需 numpy，图像请求另需 tokenizer（`--tokenizer`）与 PIL；
-- `compare.py` 与 `valen_mask.py` 无额外依赖。
+- `compare.py`、`check_reference.py`、`reference_delta.py` 与 `valen_mask.py` 无额外依赖。
+
+## 检查器自证
+
+`check_reference.py` 是交付门槛的一部分，所以它必须能证明自己会拒：
+
+```bash
+python3 check_reference.py --self-test --requests requests.json
+```
+
+它伪造一份应通过的文件，再逐项破坏（缺用例、缺字段、NaN、Inf、未声明选项、
+打乱标签顺序、分布和不为 1、bbox 反向、概率越界、空文档），断言每种破坏都被报出。
+`tests/test_valen_reference_tools.py` 把同一批破坏固化成 pytest 用例，
+并额外覆盖 `compare.py` 的 NaN/Inf 判负（`nan > tol` 恒为 False，不显式判就会误判通过）。
+
