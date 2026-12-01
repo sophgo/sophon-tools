@@ -27,6 +27,7 @@ the completeness check, the catalogue row -- is the production code.
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from pathlib import Path
 
@@ -391,3 +392,49 @@ def test_discovery_takes_the_kind_from_the_directory_when_the_file_says_nothing(
     (other / "ppocrv6-medium-det_f16_736_bm1684x2_static.bmodel").write_bytes(b"\x00" * 64)
     kinds = {m.model_id: m.kind for m in discover_models(tmp_path / "models")}
     assert kinds["operator-copy"] == "ocr"
+
+@pytest.mark.parametrize("rel", [BMODEL, "heads.npz", "config/tokenizer.json"])
+def test_existing_install_detects_same_size_damage_and_repairs_from_catalog(
+        client, app, tmp_path, entry, monkeypatch, rel):
+    patched, payloads = entry
+    root = tmp_path / "models" / MODEL_ID
+    (root / "config").mkdir(parents=True)
+    for name in (BMODEL, "heads.npz", "config/tokenizer.json"):
+        (root / name).write_bytes(payloads[Path(name).name])
+    app.state.models.refresh()
+
+    reads = []
+    md5_file = dl._md5_file
+
+    def counted(path, *args):
+        reads.append(path)
+        return md5_file(path, *args)
+
+    monkeypatch.setattr(dl, "_md5_file", counted)
+
+    def row():
+        return next(r for r in client.get("/api/catalog").json()["models"] if r["id"] == MODEL_ID)
+
+    for _ in range(3):
+        assert row()["installed"]
+    assert len(reads) == 3
+    path = root / rel
+    before = path.stat()
+    with path.open("r+b") as handle:
+        byte = handle.read(1)[0]
+        handle.seek(0)
+        handle.write(bytes([byte ^ 1]))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    for _ in range(3):
+        result = row()
+        assert not result["installed"] and result["invalid_files"] == [rel]
+    assert reads[3:] == [path]
+
+    # A fresh service also detects the damage, with no download history.
+    restarted = dl.DownloadManager(root.parent)
+    assert restarted.check_catalog_bundle(patched, root) == ([], [rel])
+    _fake_transport(monkeypatch, payloads)
+    _download(client, patched)
+    result = row()
+    assert result["installed"] and not result["invalid_files"]
+    assert path.read_bytes() == payloads[path.name]

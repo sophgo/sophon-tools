@@ -143,6 +143,7 @@ export type CatalogModel = {
   /** Pieces of a multi-file model that are not on disk yet (MYS-3181).
    *  `installed` is false while this is non-empty: a directory holding the
    *  bmodel but not the heads or the tokenizer cannot be loaded. */
+  invalid_files?: string[] | null
   missing_files?: string[] | null
   /** A download job is writing this model right now (it is not installed). */
   downloading?: boolean

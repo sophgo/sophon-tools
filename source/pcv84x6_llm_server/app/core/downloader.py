@@ -32,8 +32,10 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1018,6 +1020,10 @@ def update_status(entry: dict, model_dir: Path | None,
     }
 
 
+def _file_stamp(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def _md5_file(path: Path, chunk: int = 1 << 20) -> str:
     """The MD5 of a file, read in chunks (a bmodel is hundreds of MB).
 
@@ -1838,6 +1844,8 @@ class DownloadManager:
         # the manager's lifetime and its dfss interpreter; the catalogue route
         # reads it, and the update route refreshes it.
         self.flags = DfssFlags()
+        self._catalog_lock = threading.Lock()
+        self._catalog_digests: dict[Path, tuple[tuple[int, ...], str]] = {}
         #: Called with the model id once a job has changed what is in
         #: ``models/<id>/``. The model manager uses it to re-scan, because an
         #: update renames the file: without it a load in the window between the
@@ -1850,6 +1858,37 @@ class DownloadManager:
         # under a name nothing loads.
         self._recover_backups()
         self._clear_stale_staging()
+
+    def check_catalog_bundle(self, entry: dict, directory: Path) -> tuple[list[str], list[str]]:
+        """Check the pinned bundle on disk. Call from a worker thread."""
+        missing = []
+        invalid = []
+        # Concurrent polls share the first hash. Later polls only stat the files.
+        with self._catalog_lock:
+            for item in catalog_file_set(entry):
+                name = item["install_as"] or item["name"]
+                path = directory / name
+                try:
+                    st = path.stat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != item["size_bytes"]:
+                        invalid.append(name)
+                        continue
+                    stamp = _file_stamp(st)
+                    cached = self._catalog_digests.get(path)
+                    if cached is None or cached[0] != stamp:
+                        digest = _md5_file(path)
+                        if _file_stamp(path.stat()) != stamp:
+                            invalid.append(name)
+                            continue
+                        cached = (stamp, digest)
+                        self._catalog_digests[path] = cached
+                    if cached[1] != item["md5"]:
+                        invalid.append(name)
+                except FileNotFoundError:
+                    missing.append(name)
+                except OSError:
+                    invalid.append(name)
+        return missing, invalid
 
     def _recover_backups(self) -> None:
         """Restore every ``.bak`` whose destination is missing.

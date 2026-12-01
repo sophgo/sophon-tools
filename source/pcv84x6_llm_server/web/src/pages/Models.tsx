@@ -387,6 +387,12 @@ export default function Models() {
                         缺 {c.missing_files.join('、')}
                       </span>
                     ) : null}
+                    {!c.downloading && !dlActive.has(c.id) && c.invalid_files?.length ? (
+                      <span className="note" data-testid={`catalog-invalid-${c.id}`}
+                            style={{ display: 'block', marginBottom: 'var(--s-1)' }}>
+                        校验失败：{c.invalid_files.join('、')}
+                      </span>
+                    ) : null}
                     {/* Acquiring a model is a different task from running one,
                         so its per-row action is secondary: the only filled
                         button on this page belongs to a model's own card
