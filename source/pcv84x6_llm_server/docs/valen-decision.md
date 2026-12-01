@@ -243,40 +243,11 @@ R4 的负向验证：把 `last_error()` 退回读原始字段，新增用例报 
 
 ### 5.4 二轮复验：内存持续不足时 C 接口必须仍返回 -1（MYS-3195）
 
-5.3 的 R3 只把 `assign` 包进了 try/catch，**失败之后**的处理仍然会分配内存：
+掩码 setter 在空矩阵、图不支持掩码、尺寸越界和矩阵拷贝失败时返回 `-1`，保留已挂起的矩阵。这些诊断仅含固定 ASCII 文本与整数，直接写入预留空间。普通接口仍保留完整诊断，包括长 UTF-8 文件路径。
 
-| 环节 | 为什么会分配 |
-|---|---|
-| `llm_engine.cpp` 的 OOM 诊断 | `"out of memory holding a " + std::to_string(rows) + "x" + ...` 每次都新建 `std::string` |
-| `Engine::last_error()` | 返回 `std::string` 副本，C 入口一读就复制一次 |
-| `c_api.cpp` 的 `set_error` | `g_last_error = msg` 是 `std::string` 赋值；容量不够时重新分配 |
+`*err` 和 `llm_last_error()` 指向调用线程保存的同一份文本。该指针有效至本线程下一次记录 C 接口错误或线程退出。需要更久时应提前复制。传入 `err == NULL` 时仍返回 `-1`，可通过 `llm_last_error()` 读取原因。
 
-三条都在 `extern "C"` 入口的失败路径上。一旦分配持续失败，本该"已处理"的
-`std::bad_alloc` 会从 `extern "C"` 函数抛出 —— 那是 `std::terminate`，不是 `-1`。
-所以"分配失败被捕获了"和"分配失败时接口还能用"是两件事。
-
-现在这三处都不再分配：
-
-- `Impl::last_error` / `fault_reason` 改成固定 `char[512]`；`fail_literal()` 用只做字符与
-  整数运算的写入器拼消息（`"%dx%d"`），`fail_text()` 拼接两个字面量；
-- `Engine::last_error_c_str()` 返回指向该缓冲区的指针，C 入口的失败路径只读它，
-  不构造 `std::string`；`Engine::last_error()` 保留给已经能正常分配内存的调用方；
-- `c_api.cpp` 的 `g_last_error` 改成 `thread_local char[1024]`，`set_error` 做有界 memcpy。
-
-**契约**：`*err` 指向本线程的固定缓冲区，有效期到本线程下一次 `c_api` 调用；
-超出容量时截断并补 `...`，不切在半个字符上。前两个指针参数（`err` 为 `NULL`）同样适用。
-
-**负向验证**（`tests/native/test_mask_c_api.cpp`，替换全局 `operator new` 来计数并注入失败）：
-
-| 回退的改动 | 结果 |
-|---|---|
-| OOM 诊断改回 `std::string` 拼接 | `terminate called after throwing an instance of 'std::bad_alloc'` |
-| C 入口读回 `last_error()`（`std::string` 副本） | 同上 |
-| `g_last_error` 改回 `std::string` | 同上 |
-| 三处全部按 5.3 的原样 | 同上（`287 checks` 通过后 abort） |
-
-即三处**各自独立**都会让整条路径抛异常，只修一处不够。改动后主机用例 38 项全过。
-
+若引擎已有设备故障，接口优先报告最初的故障原因。仅当该原因超出 setter 的预留空间且完整复制也因内存不足失败时，才在 UTF-8 字符边界截断并追加 `...`。
 
 ## 6. 决策头在 CPU
 

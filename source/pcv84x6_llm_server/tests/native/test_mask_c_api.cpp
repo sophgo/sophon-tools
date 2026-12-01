@@ -101,6 +101,7 @@ void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); 
 // it, so the declarations live here -- spelled exactly as c_api.cpp defines
 // them. A signature drift breaks the link, which is the point.
 extern "C" {
+void* llm_tokenizer_load(const char* path, const char** err);
 void* llm_session_new(void* eng, const char** err);
 void llm_session_free(void* sess);
 int llm_session_set_prefill_visibility(void* eng, void* sess,
@@ -326,10 +327,8 @@ void test_a_failed_install_keeps_the_matrix_that_was_already_pending() {
 }
 
 // --- 25: the returned message outlives the engine's own buffer
-// "*err is valid until the next call on this thread" is the documented lifetime.
-// That only holds if c_api copies the text, so this test overwrites the engine's
-// buffer through a later failure and requires the earlier pointer to be intact.
-// Pointing *err straight at the engine's buffer would be cheaper and wrong.
+// A direct C++ session refusal changes the engine diagnostic without publishing
+// a new C error. The original C pointer must still describe the first failure.
 void test_the_error_text_a_caller_holds_is_not_the_engines_buffer() {
   Fixture f;
   if (!load_masked(&f)) { check(false, "masked model loads"); return; }
@@ -345,25 +344,48 @@ void test_the_error_text_a_caller_holds_is_not_the_engines_buffer() {
   alloc_probe::disarm();
   check(err != nullptr, "the out-of-memory call handed back a message");
   if (!err) { llm_session_free(sess); return; }
-  const std::string held = err;  // what the caller has in hand
+  const char* held = err;
+  const std::string expected = held;
 
-  // Make the engine write a different error. A refused oversize matrix is a
-  // pure caller error: no allocation, no fault, new text.
+  // Change only the engine diagnostic. No new C error has been published.
   const unsigned char dummy = 0;
-  const int rc = llm_session_set_prefill_visibility(&f.eng, sess, &dummy, 2000000, &err);
-  check(rc == -1, "a 2,000,000-row matrix is refused");
-
-  // The caller's copy is untouched by that later call...
-  check(std::string(held).find("out of memory") != std::string::npos,
-        "the message the caller already holds is unchanged: " + held);
-  // ...which is exactly why it must not alias the engine's buffer.
-  const std::string now = f.eng.last_error();
-  check(now.find("2000000") != std::string::npos,
-        "meanwhile the engine reports its current error: " + now);
-  check(held != now,
-        "the held message and the engine's current one are different strings");
+  auto* session = static_cast<cv84x6::Session*>(sess);
+  check(!session->set_prefill_visibility(&dummy, 2000000), "oversize refused");
+  check(f.eng.last_error().find("2000000") != std::string::npos, "engine error changed");
+  check(expected == held && held == llm_last_error(), "C error pointer still holds its text");
 
   llm_session_free(sess);
+}
+
+void test_long_tokenizer_diagnostic() {
+  std::string path = "/unused-mys3195/";
+  for (int i = 0; i < 12; ++i) path += std::string(97, 'a') + u8"模/";
+  path += "tokenizer.json";
+  const char* err = nullptr;
+  check(!llm_tokenizer_load(path.c_str(), &err), "missing tokenizer refused");
+  check(err && "cannot open " + path == err, "complete long UTF-8 tokenizer diagnostic");
+}
+
+void test_validation_without_memory(bool masked) {
+  Fixture f;
+  fake_bm::build("q", true, 16, 256, masked);
+  if (!f.eng.load(g_model, 0)) { check(false, "model loads"); return; }
+  auto session = f.eng.new_session();
+  if (!session) { check(false, "session created"); return; }
+  const unsigned char dummy = 0;
+  auto refuse = [&](const unsigned char* matrix, int rows, const char* reason) {
+    const char* err = nullptr;
+    alloc_probe::arm(0);
+    int rc = llm_session_set_prefill_visibility(&f.eng, session.get(), matrix, rows, &err);
+    alloc_probe::disarm();
+    check(rc == -1 && err && std::strstr(err, reason), reason);
+  };
+  if (masked) {
+    refuse(nullptr, 1, "null matrix");
+    refuse(&dummy, 256, "256x256, but a masked prefill is a single chunk of at most 255");
+  } else {
+    refuse(&dummy, 1, "prefill graphs take no mask");
+  }
 }
 
 }  // namespace
@@ -372,6 +394,9 @@ int main(int argc, char** argv) {
   if (argc > 1) g_model = argv[1];
   fake_bm::reset();
 
+  test_long_tokenizer_diagnostic();
+  test_validation_without_memory(true);
+  test_validation_without_memory(false);
   test_the_c_entry_answers_when_no_allocation_can_succeed();
   test_the_failure_is_handled_at_every_allocation_in_the_copy();
   test_a_failed_install_keeps_the_matrix_that_was_already_pending();
