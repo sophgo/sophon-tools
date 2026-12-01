@@ -1,6 +1,17 @@
 # 原生引擎库的构建记录
 
-## Valen 执行器使用的共享库
+## 0.6.40 Valen 掩码错误返回
+
+源码提交 `f6e19f374eb30b9488b202d3b5ba55c0ed0023ad`。在 10184 的独立目录运行以下命令构建完整库。
+
+```sh
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j3
+```
+
+库 SHA256 为 `87a6679b7c0f42b34b5608588ad89cb45de39266f79688dfca07dbb2523bfad9`。与 0.6.39 相同的 81 个 C 入口全部保留。GCC 在 llm_engine.cpp 的 snprintf 模板实例报告一处 -Wformat-security 警告。
+
+## 0.6.39 正式版共享库
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库提交
 `ad93151a0d4d854e1fd20223f3faec93ad5f9fbc` 的完整 `native/` 目录，
@@ -18,6 +29,61 @@ cmake --build build-native --target cv84x6_llm -j4
 板端导出表保留 v0.6.38 的全部 80 个 C 入口，新增 `llm_session_set_prefill_visibility`。
 11 个文本和图文请求对官方 CPU FP32 ONNX 的 38 项比较通过。关闭自定义掩码时，
 两个不同提示各解码 12 个 token，串行、交错和新建会话均与 v0.6.38 逐 token 一致。
+
+## 0.6.40 开发期间的候选库（da82f298）
+
+该轮候选库来自本仓库**源码提交 A**
+`da82f2985779879cf130e74288277ae70c8a5e77` 的完整 `native/` 目录，
+子树为 `8d17bc9a50815e5582d9e99f2d9a4cd22a18b25f`。在 CV84X6（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 构建。库的 SHA256 为
+`682b1ff32214ca09198e240f352e5b8c4398b773b6fb9377480caae3d3f7fff9`（938,360 字节）。
+
+按 `build/README.md` 的约定，源码与产物分两次提交：**A** 是引擎源码，**B** 在其上加入 `libcv84x6_llm.so` 与 `SHA256SUMS`。
+构建前已逐文件核对：板上解包出来的 `native/` 与 `git archive A:source/pcv84x6_llm_server/native`
+**完全相同**，所以本记录描述的是这份源码真实产出的库，而不是另一次构建。
+
+在子项目根目录执行：
+
+```sh
+cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release -DLIBSOPHON=/opt/sophon/libsophon-current
+cmake --build build-native --target cv84x6_llm -j4
+```
+
+**这一版改了什么**：MYS-3193 的 R1–R5 —— 掩码契约从"记着谁的矩阵"补成"这个矩阵这台硬件
+能不能跑"。旧库在无法表达的可见关系上会**静默改回因果掩码并返回成功**，还会在 C 接口上抛
+`std::bad_alloc`、在清 KV 尾部失败后继续推理、并在同一会话后续 prefill 上重复付 2.50 GiB
+的清零。逐项说明见 `docs/valen-decision.md` §5.2。
+
+**首轮复验后的三处补齐**（R1 掩码物理落点、R3 上限一致性、R4 首因留存）见
+`docs/valen-decision.md` §5.3。核心一条：真实 decode 图的掩码是
+`[2048 个历史位置 | 1 个当前 token]`，当前 token 在**最后一格**，不是第 `cur_pos` 格。
+
+**导出表**：完整保留 v0.6.38 的全部 80 个 C 入口，`llm_session_set_prefill_visibility` 仍在。
+逐项比对 80 个 C 符号，与已验收版本**完全一致**；符号表整体差异只有两个 libstdc++
+模板实例（per-row 拷贝由 `assign(n, inner)` 改为 `resize` + 区间 `assign` 引起），不是 API。
+`readelf -d` 的 `NEEDED`/`RUNPATH` 与上一版逐项相同：
+
+```
+NEEDED  libbmrt.so.1.0 libbmlib.so.0 libjpeg.so.8 libz.so.1
+        libstdc++.so.6 libm.so.6 libgcc_s.so.1 libc.so.6 ld-linux-aarch64.so.1
+RUNPATH /opt/sophon/libsophon-current/lib
+```
+
+**板端验证（10184，CV84X6 ASIC，libsophon 0.4.15）**：原生 287 + 292 + 761 项检查全通过。
+用负责人复验时的同一批输入（`input/requests.json`，11 个有效请求）：
+
+- 11 个答案与负责人已接受的那一轮**逐位完全相同** —— R1 的物理布局修正没有改变任何板上数值；
+- 对官方 FP32 ONNX 参考 61 项字段比较，60 项在容差内，三个定位框 IoU 为
+  0.98639 / 0.98121 / 0.99257。唯一超差项 `shelf_bbox` 的 `scene_type.confidence`
+  （0.07556 > 0.05）同样与已接受运行逐位相同，是 bf16 精度属性，不是本次改动引入的；
+- 双提示因果基线：两个提示各 12 token，与新库和 **v0.6.38 旧库**产生的 token 流
+  **完全相同**（串行 / 逐步交错 / 新建会话三项均一致）；
+- 两条错误路径（视频、缺图）按预期拒绝。
+
+既有服务全程 `active`、PID 5547、`/health` 200 未变。
+
+`shelf_only` / `small_bbox` / `shelf_bbox` 用的是另外两张图（shelf.png / small512.png），
+参考里有对应条目，已一并比较。
 
 ## v0.6.38 历史构建
 

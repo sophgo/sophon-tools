@@ -16,7 +16,6 @@ Usage (on the board):
 import argparse
 import ctypes
 import json
-import math
 import os
 import sys
 import time
@@ -215,10 +214,13 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
         # tail through the decode graphs, which see K/V slot by slot in causal
         # order. Valen's block mask is bidirectional *within a block*, so a
         # readout row must see later tokens of its own block -- tokens a
-        # replay has not written yet. Padding with image-pad tokens is
-        # semantically free here (every readout is its own "Question N
-        # Decision:" row, and the pad rows sit after the last readout), and it
-        # keeps the readouts inside the prefill where the real mask applies.
+        # replay has not written yet. The engine refuses that rather than
+        # silently running a causal mask (set_prefill_visibility's contract), so
+        # the padding is what makes the request legal, not an optimisation.
+        # Padding with image-pad tokens is semantically free here (every readout
+        # is its own "Question N Decision:" row, and the pad rows sit after the
+        # last readout), and it keeps the readouts inside the prefill where the
+        # real mask applies.
         pad = (-len(plan["input_ids"])) % 64
         ids = np.asarray(list(plan["input_ids"]) + [PAD_TOKEN] * pad, dtype=np.int32)
         # Pad rows use PADDING (-2), not the glue block (0). Glue is visible to
@@ -229,7 +231,8 @@ def run_case(lib, engine, plan, heads, vocab, hidden, image=None, vit_patches=0)
         # for anyone: exactly what the official compiler's padding column says.
         valid = np.zeros(len(segments), dtype=bool)
         valid[:len(plan["input_ids"])] = True
-        graph_len = len(ids)
+        # One square matrix over the *whole* prompt the engine is about to
+        # prefill (padded length included), which is what the API takes.
         visible = visibility(segments, plan["prefix"], plan.get("bbox_segments") or (),
                              valid)
         flat = np.ascontiguousarray(visible.astype(np.uint8).reshape(-1))

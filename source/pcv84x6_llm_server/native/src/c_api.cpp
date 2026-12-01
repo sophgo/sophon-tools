@@ -22,10 +22,35 @@
 namespace {
 
 thread_local std::string g_last_error;
+thread_local char g_mask_error[256];
+thread_local const char* g_error_text = "";
 
 void set_error(const char** err, const std::string& msg) {
   g_last_error = msg;
-  if (err) *err = g_last_error.c_str();
+  g_error_text = g_last_error.c_str();
+  if (err) *err = g_error_text;
+}
+
+// Setter diagnostics fit here, even when allocating their C copy is impossible.
+// A pre-existing device fault can have an arbitrary-length diagnostic.
+void set_mask_error(const char** err, const char* msg) {
+  size_t n = std::strlen(msg);
+  if (n >= sizeof(g_mask_error)) {
+    try {
+      set_error(err, msg);
+      return;
+    } catch (const std::bad_alloc&) {
+      // Keep a complete UTF-8 prefix if a long fault cannot be copied.
+      n = sizeof(g_mask_error) - 4;
+      while (n && (static_cast<unsigned char>(msg[n]) & 0xc0) == 0x80) --n;
+      std::memcpy(g_mask_error + n, "...", 4);
+    }
+  } else {
+    g_mask_error[n] = 0;
+  }
+  std::memcpy(g_mask_error, msg, n);
+  g_error_text = g_mask_error;
+  if (err) *err = g_error_text;
 }
 
 }  // namespace
@@ -188,7 +213,7 @@ int llm_session_set_prefill_visibility(void* eng, void* sess,
                                        const char** err) {
   auto* s = static_cast<cv84x6::Session*>(sess);
   if (!s->set_prefill_visibility(visible, rows)) {
-    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+    set_mask_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
     return -1;
   }
   return 0;
@@ -209,7 +234,7 @@ int llm_session_decode(void* eng, void* sess, const char** err) {
   return id;
 }
 
-const char* llm_last_error() { return g_last_error.c_str(); }
+const char* llm_last_error() { return g_error_text; }
 
 // -- tokenizer --------------------------------------------------------------
 //
