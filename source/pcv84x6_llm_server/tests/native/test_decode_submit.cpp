@@ -73,6 +73,19 @@ bool load_masked(Fixture* f, bool linear_inplace = true) {
   return f->loaded;
 }
 
+// Same masked model, but with a context wider than one prefill chunk. The
+// default fixture has seq=256 against max_input=512, so `min(max_input,
+// seq_len-1)` collapses to the context bound and a test cannot tell which of
+// the two limits a refusal came from. seq=1024 separates them: max_input=512 is
+// the per-chunk bound, seq_len-1=1023 the context bound.
+bool load_masked_wide(Fixture* f) {
+  fake_bm::build("q", /*linear_inplace=*/true, /*hidden=*/16, /*seq=*/1024,
+                 /*prefill_mask=*/true);
+  f->loaded = f->eng.load(g_model, 0);
+  if (!f->loaded) std::fprintf(stderr, "load failed: %s\n", f->eng.last_error().c_str());
+  return f->loaded;
+}
+
 // A caller-supplied visibility matrix: `n` x `n`, row-major, non-zero =
 // visible. `wide` marks every row visible to every key, which no causal mask
 // can produce -- so a test can tell "the engine applied the override" from
@@ -1221,19 +1234,19 @@ void test_a_representable_matrix_reaches_the_replay_tail() {
           "the caller's widened row reached the prefill graph");
   }
 
-  // Every replayed row (64..99) must get the caller's own row for its own
-  // slot. A decode launch at slot s sees keys [0, s] once the caller's row is
-  // applied (the graph's own lane is a legitimate key), so the visible count
-  // inside the window is s + 1 -- not s, which is what the default causal mask
-  // gives. The lane past the window is outside the question (the engine leaves
-  // it visible), which is why the count is taken over the window only.
+  // Every replayed row (64..99) must get the caller's row, mapped onto the
+  // decode graph's OWN layout: lanes [0, s) are the past-KV history this row
+  // may attend and the LAST lane is the current token itself -- not lane s. A
+  // causal caller row therefore shows history [0, s) plus its own lane, so the
+  // visible count over the whole mask is s + 1.
   std::vector<int> visible_per_row;
+  std::vector<bool> self_lane;
   for (const auto& l : fake_bm::launches) {
     if (l.net != "block_cache_3" || !l.has_mask || l.mask_visible.empty()) continue;
-    const int win = static_cast<int>(l.mask_visible[0].size()) - 1;
     int visible = 0;
-    for (int c = 0; c < win; c++) visible += l.mask_visible[0][static_cast<size_t>(c)] ? 1 : 0;
+    for (auto v : l.mask_visible[0]) visible += v ? 1 : 0;
     visible_per_row.push_back(visible);
+    self_lane.push_back(l.mask_visible[0].back() != 0);
   }
   check(static_cast<int>(visible_per_row.size()) == n - 64,
         "one masked decode per replayed row (" + std::to_string(visible_per_row.size()) +
@@ -1242,8 +1255,62 @@ void test_a_representable_matrix_reaches_the_replay_tail() {
   for (size_t i = 0; i < visible_per_row.size(); i++)
     if (visible_per_row[i] != 64 + static_cast<int>(i) + 1) tail_used_caller_rows = false;
   check(tail_used_caller_rows,
-        "each replayed row submitted the caller's (causal) row, so row s sees its "
-        "own slot as the caller's matrix says");
+        "each replayed row shows exactly its causal history plus its own lane");
+  bool self_seen = true;
+  for (size_t i = 0; i < self_lane.size(); i++)
+    if (!self_lane[i]) self_seen = false;
+  check(self_seen, "a causal caller row makes the current token visible in the last lane");
+}
+
+// --- 16b: R1 -- the current token lives in the LAST lane, not lane cur_pos
+// The decode graph's mask is [history positions | current token]: `win` lanes
+// for the past KV it takes as history_k/history_v and one extra lane at the end
+// for the token this call embeds. The engine used to map logical key c to lane
+// c, so the caller's decision about the current token landed on history slot
+// `cur_pos` instead -- a row that hid itself still saw itself, and a row that
+// showed itself exposed a history position it never asked for.
+//
+// This is the reviewer's probe kept as a regression: flip ONLY row 64's own
+// entry over a legitimate 100-token prompt and require the last lane to follow
+// it while history lane 64 stays hidden both times.
+void test_the_replayed_rows_own_slot_is_the_last_mask_lane() {
+  constexpr int n = 100;
+  constexpr int first_replay = 64;
+  std::vector<int> tokens(static_cast<size_t>(n), 4);
+
+  for (int self : {0, 1}) {
+    fake_bm::reset();
+    Fixture fixture;
+    if (!load_masked(&fixture)) { check(false, "masked model loads"); return; }
+    auto session = fixture.eng.new_session();
+    auto matrix = causal_matrix(n);
+    matrix[static_cast<size_t>(first_replay) * n + first_replay] =
+        static_cast<unsigned char>(self);
+    check(session->set_prefill_visibility(matrix.data(), n),
+          "the caller installs a prompt-sized matrix");
+    fake_bm::launches.clear();
+    check(session->prefill(tokens.data(), n, nullptr, nullptr, 0),
+          "a legitimate 100-token prompt prefills");
+
+    const fake_bm::Launch* call = nullptr;
+    for (const auto& l : fake_bm::launches) {
+      if (l.net == "block_cache_3" && l.has_mask && !l.mask_visible.empty()) {
+        call = &l;
+        break;
+      }
+    }
+    check(call != nullptr, "the first replayed row launched the decode FA graph");
+    if (!call) continue;
+    const std::vector<unsigned char>& lanes = call->mask_visible[0];
+    const bool history = lanes[static_cast<size_t>(first_replay)] != 0;
+    const bool current = lanes.back() != 0;
+    check(!history, std::string("history lane ") + std::to_string(first_replay) +
+                        " stays hidden (logical_self=" + std::to_string(self) + ")");
+    check(static_cast<int>(current) == self,
+          std::string("the LAST lane carries the caller's current-token choice: "
+                      "logical_self=") + std::to_string(self) + ", last lane=" +
+              std::to_string(static_cast<int>(current)));
+  }
 }
 
 // --- 17: R2 -- the matrix is sized to the PROMPT, and a mismatch says so
@@ -1386,6 +1453,119 @@ void test_a_failed_tail_clear_stops_the_inference() {
         "and so is another prefill");
 }
 
+// --- 19b: R4 -- the FIRST device error survives later refusals
+// The first failure says what broke ("memset of the KV tail failed"). Every
+// call after it short-circuits on `fault`, and those refusals used to overwrite
+// `last_error` with the generic "NPU fault earlier in this process", so the
+// cause was gone by the time anyone looked. A worker that retried, or a
+// diagnostic that polled, saw only the generic message.
+void test_the_first_device_error_survives_later_refusals() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+
+  // Locate the KV-tail clear the same way 19 does: the memset that starts
+  // inside an FA state buffer rather than at its base.
+  auto probe = f.eng.new_session();
+  auto wide = wide_matrix(n);
+  const StateAddrs a = state_addrs(f.eng);
+  check(probe->set_prefill_visibility(wide.data(), n), "a session installs an override");
+  fake_bm::memsets.clear();
+  check(probe->prefill(prompt.data(), n, nullptr, nullptr, 0), "control prefill runs");
+  int tail_at = -1;
+  for (size_t i = 0; i < fake_bm::memsets.size(); i++) {
+    const auto& m = fake_bm::memsets[i];
+    if ((m.addr > a.fa_k && m.addr < a.fa_k + a.fa_k_size) ||
+        (m.addr > a.fa_v && m.addr < a.fa_v + a.fa_v_size)) {
+      tail_at = static_cast<int>(i);
+    }
+  }
+  check(tail_at >= 0, "the control run cleared a KV tail");
+
+  Fixture g;
+  if (!load_masked(&g)) { check(false, "masked model loads (failure run)"); return; }
+  auto bad = g.eng.new_session();
+  check(bad->set_prefill_visibility(wide.data(), n),
+        "the failing session installs an override");
+  fake_bm::fail_memset_after = tail_at;
+  check(!bad->prefill(prompt.data(), n, nullptr, nullptr, 0), "the prefill fails");
+  check(g.eng.fault(), "and the engine is faulted");
+
+  const std::string first = g.eng.last_error();
+  check(first.find("memset") != std::string::npos,
+        "the first failure names the KV-tail memset: " + first);
+
+  // Drive several more refusals through the public surface.
+  check(bad->decode() < 0, "decode is refused");
+  check(g.eng.last_error() == first,
+        "a refused decode still reports the first cause, got: " + g.eng.last_error());
+  check(!bad->prefill(prompt.data(), n, nullptr, nullptr, 0), "prefill is refused");
+  check(g.eng.last_error() == first,
+        "a refused prefill still reports the first cause, got: " + g.eng.last_error());
+  check(bad->token_len() == 0, "and the session still reports its real length");
+  check(g.eng.last_error() == first,
+        "reading session state does not disturb the cause, got: " + g.eng.last_error());
+  check(g.eng.last_error().find("NPU fault") != std::string::npos,
+        "the message still identifies itself as an NPU fault: " + g.eng.last_error());
+}
+
+// --- 19c: R3 -- a matrix the next prefill could never use costs no allocation
+// set_prefill_visibility() bounded `rows` by seq_len alone, but a masked
+// prefill also has to fit one graph chunk (max_input). A caller could therefore
+// allocate a large matrix that prefill() then refused -- and that allocation is
+// exactly the step that can throw std::bad_alloc out of the extern "C" entry.
+// Both limits now apply before a byte is reserved, and a refused installation
+// leaves whatever was already pending untouched.
+void test_a_matrix_larger_than_one_chunk_is_refused_before_allocating() {
+  Fixture f;
+  if (!load_masked_wide(&f)) { check(false, "wide masked model loads"); return; }
+  const int chunk = f.eng.max_input_length();
+  const int ctx = f.eng.context_length() - 1;
+  check(chunk < ctx, "the wide fixture separates the two bounds: chunk=" +
+                         std::to_string(chunk) + " ctx=" + std::to_string(ctx));
+  const int max_rows = std::min(chunk, ctx);
+  check(max_rows == chunk,
+        "the tighter bound is the per-chunk width (" + std::to_string(max_rows) + ")");
+
+  // A pointer that must never be dereferenced: the bound is checked first.
+  const unsigned char dummy = 0;
+  auto s = f.eng.new_session();
+  bool threw = false;
+  bool accepted = true;
+  try {
+    accepted = s->set_prefill_visibility(&dummy, max_rows + 1);
+  } catch (...) {
+    threw = true;
+  }
+  check(!threw, "a matrix past one chunk does not throw");
+  check(!accepted, "it is refused");
+  check(f.eng.last_error().find(std::to_string(max_rows)) != std::string::npos,
+        "the error names the real per-chunk limit: " + f.eng.last_error());
+
+  // Same answer for an absurd size, still without touching the pointer.
+  check(!s->set_prefill_visibility(&dummy, 2000000), "a 2,000,000-row matrix is refused");
+  check(f.eng.last_error().find("2000000") != std::string::npos,
+        "and is named back: " + f.eng.last_error());
+
+  // A refused installation must not disturb a matrix that was already pending:
+  // the next prefill still runs the caller's structure.
+  auto good = causal_matrix(max_rows);
+  good[3 * static_cast<size_t>(max_rows) + 10] = 1;  // a widened row
+  check(s->set_prefill_visibility(good.data(), max_rows), "a usable matrix installs");
+  check(!s->set_prefill_visibility(&dummy, 2000000), "then a refused one");
+  std::vector<int> prompt(static_cast<size_t>(max_rows), 4);
+  fake_bm::launches.clear();
+  check(s->prefill(prompt.data(), max_rows, nullptr, nullptr, 0),
+        "the prefill still runs with the matrix that was pending");
+  auto masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "the prefill graph took the mask");
+  if (!masked.empty() && !masked.back()->mask_visible.empty())
+    check(masked.back()->mask_visible[3][10],
+          "the pending matrix -- not a cleared one -- reached the graph");
+}
+
 // --- 20: R5 -- the FA clear is for the next prefill, not for the session
 // `mask_override_session` was set once and never cleared, so a session that
 // used an override even once paid a full 2.50 GiB FA memset (44 ms on the
@@ -1490,9 +1670,12 @@ int main(int argc, char** argv) {
   // MYS-3193 R1-R5: what the mask contract can promise, and what it costs.
   test_a_tail_row_that_cannot_see_its_block_is_refused();
   test_a_representable_matrix_reaches_the_replay_tail();
+  test_the_replayed_rows_own_slot_is_the_last_mask_lane();
   test_a_matrix_is_sized_to_the_prompt_not_to_a_chunk();
   test_a_huge_matrix_is_refused_without_throwing();
   test_a_failed_tail_clear_stops_the_inference();
+  test_the_first_device_error_survives_later_refusals();
+  test_a_matrix_larger_than_one_chunk_is_refused_before_allocating();
   test_the_fa_clear_follows_the_override_not_the_session();
   test_a_restore_still_clears_state_a_session_holds();
 

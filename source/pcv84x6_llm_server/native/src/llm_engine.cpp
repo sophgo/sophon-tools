@@ -264,11 +264,54 @@ struct Engine::Impl {
     return 0;
   }
 
+  // The longest matrix a caller can install. One expression, used by both
+  // set_prefill_visibility() and prefill_impl(), so "the setter only accepts
+  // what the next prefill could use" is a property of the code rather than of
+  // two limits that happen to agree today.
+  //
+  // Two bounds apply, and the caller does not know either of them:
+  //   * a masked prefill graph has no past-KV form, so the prompt must fit one
+  //     chunk (max_input) and a wider matrix can never be used;
+  //   * no prompt may reach seq_len (the last slot samples the next token).
+  // Checking them here means a refused installation costs no allocation -- the
+  // allocation is the step that can throw std::bad_alloc out of an extern "C"
+  // entry.
+  int prefill_mask_rows() const {
+    return std::min(max_input, seq_len - 1);
+  }
+
   bool fail(const std::string& msg) {
     last_error = msg;
     std::fprintf(stderr, "[engine] %s\n", msg.c_str());
     return false;
   }
+
+  // The reason the device was lost, kept for as long as the engine lives.
+  //
+  // `fault` latches on the first device error and every later call refuses
+  // immediately -- correct, but they refuse through `last_error`, which each
+  // refusal overwrites. So the one message that says *what actually broke*
+  // survived only until the next call, and a caller that retried, or polled,
+  // or simply asked again from the worker thread got "NPU fault earlier in
+  // this process" with the cause gone. Diagnostics after a fault are worth
+  // nothing without the first cause, and the cost of keeping it is one string
+  // per engine.
+  //
+  // `record_fault` is the only setter, so nothing can latch a fault without
+  // its reason attached.
+  std::string fault_reason;
+
+  // Latch the fault and record why. Called from every site that sets `fault`.
+  bool fault_out(const std::string& msg) {
+    if (fault_reason.empty()) fault_reason = msg;
+    fault = true;
+    return fail(msg);
+  }
+
+  // `last_error` as the caller should see it: the recorded cause while the
+  // engine is faulted, so a refusal after the first failure still explains
+  // itself.
+  const std::string& error() const { return fault ? fault_reason : last_error; }
 
   bool alloc(bm_device_mem_t* m, size_t bytes, const char* what) {
     if (bytes == 0) bytes = 4;
@@ -301,10 +344,7 @@ struct Engine::Impl {
     cmd_trace().line("see", "memset size=%zu tail=%zu", len, offset);
     const int rc = bm_memset_device_ext(handle, &v, 1, tail);
     cmd_trace().line("done", "memset rc=%d", rc);
-    if (rc != BM_SUCCESS) {
-      fault = true;
-      return fail("NPU fault: memset of the KV tail failed");
-    }
+    if (rc != BM_SUCCESS) return fault_out("NPU fault: memset of the KV tail failed");
     return true;
   }
 
@@ -318,8 +358,7 @@ struct Engine::Impl {
       // Was unchecked. A memset that fails leaves the buffer holding whatever
       // the previous session wrote, and the TPU then runs on garbage; the first
       // launch to notice is far from the cause. Record it where it happens.
-      fault = true;
-      fail("NPU fault: memset failed");
+      fault_out("NPU fault: memset failed");
     }
   }
 
@@ -334,8 +373,7 @@ struct Engine::Impl {
       // Also was unchecked. d2d moves session state and KV; a silent failure
       // here corrupts one session and shows up much later as a wrong token or a
       // parked-state mismatch, never as the copy that failed.
-      fault = true;
-      fail("NPU fault: device-to-device copy failed");
+      fault_out("NPU fault: device-to-device copy failed");
     }
   }
 
@@ -390,8 +428,8 @@ struct Engine::Impl {
                                          static_cast<int>(out.size()), true, true);
     cmd_trace().line("done", "launch %s rc=%d", net->name, rc);
     if (!rc) {
-      fault = true;
-      return fail(std::string("NPU fault: launch failed: ") + net->name + "; reboot the board");
+      return fault_out(std::string("NPU fault: launch failed: ") + net->name +
+                       "; reboot the board");
     }
     if (wait && !sync_launches()) return false;
     if (trace_on()) {
@@ -417,10 +455,7 @@ struct Engine::Impl {
     cmd_trace().line("see", "sync");
     const int rc = bm_thread_sync(handle);
     cmd_trace().line("done", "sync rc=%d", rc);
-    if (rc != BM_SUCCESS) {
-      fault = true;
-      return fail("NPU fault: sync timed out; reboot the board");
-    }
+    if (rc != BM_SUCCESS) return fault_out("NPU fault: sync timed out; reboot the board");
     return true;
   }
 
@@ -931,7 +966,11 @@ size_t Engine::linear_state_bytes() const {
   return n;
 }
 int Engine::park_granule() const { return kParkGranule; }
-std::string Engine::last_error() const { return impl_->last_error; }
+// While the engine is faulted this is the recorded cause, not the last
+// refusal: every call after the first failure short-circuits through the same
+// "NPU fault earlier in this process" message, and a caller that retried would
+// otherwise have lost what actually broke. See Impl::error().
+std::string Engine::last_error() const { return impl_->error(); }
 
 std::unique_ptr<Session> Engine::new_session() {
   std::unique_ptr<Session> s(new Session());
@@ -1046,6 +1085,18 @@ bm_device_mem_t Engine::Impl::decode_layers(
     }
   }
   const int win = fa_c->stages[fs].input_shapes[3].dims[1];
+  // The decode graph's mask is NOT one lane per KV slot. Its layout is
+  // [history positions | current token]: `win` lanes address the past KV the
+  // graph takes as `history_k`/`history_v` (2048 of them on the 128k Valen
+  // bmodel), and ONE more lane at the end addresses the token this call
+  // embeds. `mask` below is sized win+1 for exactly that reason, and the last
+  // element is the current token's own visibility -- not a lane past the
+  // window. Mapping logical key c to lane c (which this code used to do) put
+  // the caller's current-token visibility at history slot `cur_pos` instead,
+  // so the replayed row attended to a different relation than the one asked
+  // for: a self-hidden row still saw itself, and a self-visible row's visibil-
+  // ity leaked onto a history position.
+  const int cur_lane = win;  // the current token's lane
   std::vector<uint16_t> mask(static_cast<size_t>(win) + 1, 0);
   for (int i = cur_pos; i < win; i++) mask[i] = mask_value;
   // A custom prefill mask may make this row see keys *after* its own position
@@ -1055,15 +1106,20 @@ bm_device_mem_t Engine::Impl::decode_layers(
   // argument, never shared engine state -- so a plain decode() (tail_rows ==
   // nullptr) can only ever submit the causal mask above.
   //
-  // Lane `cur_pos` is this launch's own output, so it is written by the graph
-  // before attention reads it and the caller may legitimately show or hide it
-  // -- prefill_impl has already refused any key past that. Lanes past the
-  // caller's row belong to no one and stay hidden (the causal default).
+  // Logical key c < cur_pos is history slot c; logical key c == cur_pos is the
+  // current token, which lives in `cur_lane`. prefill_impl has already refused
+  // any logical key past cur_pos, so nothing beyond those two cases is
+  // reachable; the current-token lane is set from the row's own last entry
+  // rather than left at the causal default, because whether the row may see
+  // itself is the caller's decision, not the engine's.
   if (tail_rows && !tail_rows->empty() &&
       cur_pos < static_cast<int>(tail_rows->size())) {
     const std::vector<unsigned char>& row = (*tail_rows)[cur_pos];
-    const int covered = std::min(static_cast<int>(row.size()), cur_pos + 1);
-    for (int i = 0; i < win && i < covered; i++) mask[i] = row[i] ? 0 : mask_value;
+    const int hist = std::min(static_cast<int>(row.size()), cur_pos);
+    for (int i = 0; i < win && i < hist; i++) mask[i] = row[i] ? 0 : mask_value;
+    const bool self_visible =
+        static_cast<int>(row.size()) > cur_pos && row[static_cast<size_t>(cur_pos)];
+    mask[cur_lane] = self_visible ? 0 : mask_value;
   }
   if (!s2d(dec_mask, mask.data(), mask.size() * 2) ||
       !s2d(dec_pos, pos3, 3 * sizeof(int32_t))) {
@@ -1157,41 +1213,46 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
         "(built with the baked-in causal mask)";
     return false;
   }
-  // Bound the matrix before allocating anything. `rows * rows` is caller input
-  // and the engine holds two copies of it (flat + per-row), so an unchecked
-  // value is both an overflow risk (int * int in the byte count) and a plain
-  // std::bad_alloc -- which, thrown out of this extern "C" entry, would abort
-  // the ctypes caller instead of returning -1 with a message. The ceiling is
-  // the prompt limit the session could ever prefill: a matrix wider than that
-  // cannot describe a legal prompt anyway, so refusing it loses nothing.
-  const long long limit = static_cast<long long>(impl_->eng->seq_len) - 1;
-  if (static_cast<long long>(rows) > limit) {
+  // Bound the matrix before allocating anything, and bound it by exactly what
+  // prefill_impl() will later accept (Impl::prefill_mask_rows). That is what
+  // makes a refusal cost no allocation at all: a caller asking for a matrix the
+  // next prefill could never use gets its answer at set time, before a byte is
+  // reserved, and the override it already had pending is left intact.
+  const int max_rows = impl_->eng->prefill_mask_rows();
+  if (rows > max_rows) {
     impl_->eng->last_error =
         "set_prefill_visibility: matrix is " + std::to_string(rows) + "x" +
-        std::to_string(rows) + " but this bmodel's longest prompt is " +
-        std::to_string(static_cast<int>(limit)) + " tokens";
+        std::to_string(rows) + ", but a masked prefill is a single chunk of at "
+        "most " + std::to_string(max_rows) + " tokens on this bmodel";
     return false;
   }
   // Both forms live on the session, not the engine: a matrix installed here is
   // readable only by this session's own next prefill, and the rows the decode
   // tail needs are this session's too. A failed allocation must leave the
-  // session exactly as it was, so build into locals and swap on success.
+  // session exactly as it was -- including a previously installed pending
+  // matrix, which is why this builds into locals and swaps only on success.
   std::vector<unsigned char> flat;
   std::vector<std::vector<unsigned char>> per_row;
-  try {
-    flat.assign(visible, visible + static_cast<size_t>(rows) * rows);
-    per_row.assign(static_cast<size_t>(rows),
-                   std::vector<unsigned char>(static_cast<size_t>(rows), 0));
-    for (int r = 0; r < rows; r++) {
-      for (int c = 0; c < rows; c++)
-        per_row[static_cast<size_t>(r)][static_cast<size_t>(c)] =
-            flat[static_cast<size_t>(r) * rows + c];
-    }
-  } catch (const std::bad_alloc&) {
+  auto out_of_memory = [&]() {
     impl_->eng->last_error =
         "set_prefill_visibility: out of memory holding a " + std::to_string(rows) +
         "x" + std::to_string(rows) + " matrix";
     return false;
+  };
+  // The per-row copy is a vector of vectors: `assign(n, inner)` copies the same
+  // inner vector n times, so it needs n*rows bytes on top of the flat copy and
+  // can fail in the middle of the outer assign. Both levels are inside the
+  // guard for that reason.
+  try {
+    flat.assign(visible, visible + static_cast<size_t>(rows) * rows);
+    per_row.resize(static_cast<size_t>(rows));
+    for (int r = 0; r < rows; r++) {
+      per_row[static_cast<size_t>(r)].assign(
+          flat.begin() + static_cast<size_t>(r) * rows,
+          flat.begin() + static_cast<size_t>(r) * rows + rows);
+    }
+  } catch (const std::bad_alloc&) {
+    return out_of_memory();
   }
   impl_->prefill_visible.swap(flat);
   impl_->prefill_visible_rows.swap(per_row);
@@ -1322,13 +1383,13 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
                      " tokens; pass one square matrix sized to the prompt");
     }
     // The masked prefill graph has no past-KV form, so the matrix can only
-    // describe a prompt that fits one graph call. Saying so here keeps the
-    // caller's error about the prompt it submitted, not about a chunk index it
-    // cannot see.
-    if (n > e->max_input) {
+    // describe a prompt that fits one graph call. Same bound the setter
+    // enforced (Impl::prefill_mask_rows), so a matrix that installed cleanly
+    // cannot be refused for its size here -- only for its content, below.
+    if (n > e->prefill_mask_rows()) {
       return e->fail("prefill mask override applies to a single prefill chunk, but the "
-                     "prompt is " + std::to_string(n) + " tokens and this bmodel prefills " +
-                     std::to_string(e->max_input) + " rows per chunk");
+                     "prompt is " + std::to_string(n) + " tokens and this bmodel masks at "
+                     "most " + std::to_string(e->prefill_mask_rows()) + " rows");
     }
     // Reproduce the chunk split below without executing it. `covered` is the
     // number of leading rows the prefill graphs run; a row from there on is

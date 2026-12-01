@@ -76,6 +76,11 @@ class Engine {
   int park_granule() const;
   // True once a launch or sync failed: the TPU is wedged until a reboot.
   bool fault() const;
+  // Why the last call failed. While `fault()` is true this is the FIRST device
+  // error that latched it, not the generic refusal the current call would
+  // otherwise produce: every later call short-circuits on the fault, and losing
+  // the cause to that shortcut leaves a faulted engine with no diagnosable
+  // reason. The reason is stable for the engine's lifetime once set.
   std::string last_error() const;
 
   // Returns nullptr only on allocation failure. Sessions must not outlive the
@@ -160,6 +165,13 @@ class Session {
   // naming what it got and what the prompt needs -- when `rows` and the
   // submitted prompt length disagree.
   //
+  // The setter rejects any `rows` its next prefill could never use, and does so
+  // BEFORE allocating: a masked prefill graph has no past-KV form, so the
+  // prompt must fit one chunk, i.e. `rows <= min(max_input_length(),
+  // context_length() - 1)`. A refusal returns false with `last_error` set and
+  // leaves a previously installed matrix pending, so a caller cannot lose a
+  // usable override to a rejected one.
+  //
   // The engine only applies requested visibility that its execution can honour:
   //
   //   * A prompt of at most the alignment (`rows <= 64` today) runs entirely
@@ -174,6 +186,10 @@ class Session {
   //     error naming the first offending position rather than silently
   //     running a causal mask and changing the model's structure.
   //     `exact_tail` forces that replay; it is subject to the same rule.
+  //     Within that limit the row is applied exactly: its key c < cur_pos goes
+  //     to the decode graph's history lane c, and its own key cur_pos goes to
+  //     the graph's separate current-token lane (the last one), so no
+  //     visibility decision is shifted onto a different position.
   //
   // A caller whose model needs a genuinely non-causal relationship over more
   // than the alignment must keep the whole prompt inside the prefill graphs
