@@ -280,7 +280,17 @@ struct Engine::Impl {
     return std::min(max_input, seq_len - 1);
   }
 
+  // The setter formats only fixed ASCII text and int dimensions here.
+  char mask_error[256] = {};
+
+  template <typename... Args>
+  bool fail_mask(const char* format, Args... args) noexcept {
+    std::snprintf(mask_error, sizeof(mask_error), format, args...);
+    return false;
+  }
+
   bool fail(const std::string& msg) {
+    mask_error[0] = 0;
     last_error = msg;
     std::fprintf(stderr, "[engine] %s\n", msg.c_str());
     return false;
@@ -311,7 +321,10 @@ struct Engine::Impl {
   // `last_error` as the caller should see it: the recorded cause while the
   // engine is faulted, so a refusal after the first failure still explains
   // itself.
-  const std::string& error() const { return fault ? fault_reason : last_error; }
+  const char* error_text() const {
+    if (fault) return fault_reason.c_str();
+    return mask_error[0] ? mask_error : last_error.c_str();
+  }
 
   bool alloc(bm_device_mem_t* m, size_t bytes, const char* what) {
     if (bytes == 0) bytes = 4;
@@ -969,8 +982,10 @@ int Engine::park_granule() const { return kParkGranule; }
 // While the engine is faulted this is the recorded cause, not the last
 // refusal: every call after the first failure short-circuits through the same
 // "NPU fault earlier in this process" message, and a caller that retried would
-// otherwise have lost what actually broke. See Impl::error().
-std::string Engine::last_error() const { return impl_->error(); }
+// otherwise have lost what actually broke. See Impl::error_text().
+std::string Engine::last_error() const { return impl_->error_text(); }
+
+const char* Engine::last_error_c_str() const { return impl_->error_text(); }
 
 std::unique_ptr<Session> Engine::new_session() {
   std::unique_ptr<Session> s(new Session());
@@ -1204,14 +1219,12 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
     return true;
   }
   if (visible == nullptr || rows < 0) {
-    impl_->eng->last_error = "set_prefill_visibility: null matrix";
-    return false;
+    return impl_->eng->fail_mask("set_prefill_visibility: null matrix");
   }
   if (!impl_->eng->prefill_mask) {
-    impl_->eng->last_error =
+    return impl_->eng->fail_mask(
         "set_prefill_visibility: this bmodel's prefill graphs take no mask "
-        "(built with the baked-in causal mask)";
-    return false;
+        "(built with the baked-in causal mask)");
   }
   // Bound the matrix before allocating anything, and bound it by exactly what
   // prefill_impl() will later accept (Impl::prefill_mask_rows). That is what
@@ -1220,11 +1233,9 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
   // reserved, and the override it already had pending is left intact.
   const int max_rows = impl_->eng->prefill_mask_rows();
   if (rows > max_rows) {
-    impl_->eng->last_error =
-        "set_prefill_visibility: matrix is " + std::to_string(rows) + "x" +
-        std::to_string(rows) + ", but a masked prefill is a single chunk of at "
-        "most " + std::to_string(max_rows) + " tokens on this bmodel";
-    return false;
+    return impl_->eng->fail_mask(
+        "set_prefill_visibility: matrix is %dx%d, but a masked prefill is a "
+        "single chunk of at most %d tokens on this bmodel", rows, rows, max_rows);
   }
   // Both forms live on the session, not the engine: a matrix installed here is
   // readable only by this session's own next prefill, and the rows the decode
@@ -1233,12 +1244,6 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
   // matrix, which is why this builds into locals and swaps only on success.
   std::vector<unsigned char> flat;
   std::vector<std::vector<unsigned char>> per_row;
-  auto out_of_memory = [&]() {
-    impl_->eng->last_error =
-        "set_prefill_visibility: out of memory holding a " + std::to_string(rows) +
-        "x" + std::to_string(rows) + " matrix";
-    return false;
-  };
   // The per-row copy is a vector of vectors: `assign(n, inner)` copies the same
   // inner vector n times, so it needs n*rows bytes on top of the flat copy and
   // can fail in the middle of the outer assign. Both levels are inside the
@@ -1251,8 +1256,13 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
           flat.begin() + static_cast<size_t>(r) * rows,
           flat.begin() + static_cast<size_t>(r) * rows + rows);
     }
-  } catch (const std::bad_alloc&) {
-    return out_of_memory();
+  } catch (...) {
+    // `flat`/`per_row` are untouched by the caller's view either way: the
+    // pending matrix is swapped in only after every allocation succeeded.
+    return impl_->eng->fail_mask(
+        "set_prefill_visibility: out of memory holding a %dx%d matrix; the "
+        "previously installed matrix is unchanged",
+        rows, rows);
   }
   impl_->prefill_visible.swap(flat);
   impl_->prefill_visible_rows.swap(per_row);

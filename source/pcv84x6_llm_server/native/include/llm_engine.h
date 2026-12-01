@@ -82,6 +82,9 @@ class Engine {
   // the cause to that shortcut leaves a faulted engine with no diagnosable
   // reason. The reason is stable for the engine's lifetime once set.
   std::string last_error() const;
+  // Borrowed until the engine records another error or is destroyed. Lets the
+  // C mask setter publish a diagnostic without allocating a string copy.
+  const char* last_error_c_str() const;
 
   // Returns nullptr only on allocation failure. Sessions must not outlive the
   // engine.

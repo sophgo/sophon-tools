@@ -49,6 +49,26 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
 
 "$out/test_decode_submit" /dev/null
 
+# The C ABI under simulated memory exhaustion (MYS-3195). A separate binary for
+# two reasons: it replaces the global operator new to count and fail allocations,
+# which would leak into the other fixtures, and it must link c_api.cpp -- the
+# entry point under test -- where the engine tests deliberately link only the
+# engine. c_api.cpp pulls in the OCR/VL engines for its other exports, so the
+# whole library is linked and --gc-sections drops what nothing calls; the JPEG
+# and zlib symbols vision.cpp needs come along with it.
+g++ -std=c++17 -O1 -g -Wall -Wextra -ffunction-sections -fdata-sections \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/llm_engine.cpp" "$repo/native/src/c_api.cpp" \
+  "$repo/native/src/tokenizer.cpp" "$repo/native/src/vision.cpp" \
+  "$repo/native/src/embed_engine.cpp" "$repo/native/src/rerank_engine.cpp" \
+  "$repo/native/src/asr_engine.cpp" "$repo/native/src/net_engine.cpp" \
+  "$repo/native/src/vl_engine.cpp" "$repo/native/src/vl_embed_engine.cpp" \
+  "$repo/native/src/vl_embed_c_api.cpp" \
+  "$here/fake_bm.cpp" "$here/test_mask_c_api.cpp" \
+  -o "$out/test_mask_c_api" -lpthread "$jpeg" -lz -Wl,--gc-sections
+
+"$out/test_mask_c_api" /dev/null
+
 # The generic single-graph runner (OCR det/rec). Separate binary: it shares the
 # fake bmrt but not the chat fixture, and one build failure must not hide the
 # other's results.
