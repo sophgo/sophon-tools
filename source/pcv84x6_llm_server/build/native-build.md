@@ -11,16 +11,34 @@ cmake --build build -j3
 
 库 SHA256 为 `87a6679b7c0f42b34b5608588ad89cb45de39266f79688dfca07dbb2523bfad9`。与 0.6.39 相同的 81 个 C 入口全部保留。GCC 在 llm_engine.cpp 的 snprintf 模板实例报告一处 -Wformat-security 警告。
 
-## Valen 执行器使用的共享库（v0.6.39）
+## 0.6.39 正式版共享库
 
-固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库提交
+`ad93151a0d4d854e1fd20223f3faec93ad5f9fbc` 的完整 `native/` 目录，
+子树为 `873d5d9e1e062335bb458e7fb1b33c8722870680`。在 CV84X6（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 构建。库的 SHA256 为
+`23443c4ffd63a158f1e3c6e2745aedc4286cfaec274bcfa60e4d94e9feccf8fe`。
+
+在子项目根目录执行：
+
+```sh
+cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release -DLIBSOPHON=/opt/sophon/libsophon-current
+cmake --build build-native --target cv84x6_llm -j4
+```
+
+板端导出表保留 v0.6.38 的全部 80 个 C 入口，新增 `llm_session_set_prefill_visibility`。
+11 个文本和图文请求对官方 CPU FP32 ONNX 的 38 项比较通过。关闭自定义掩码时，
+两个不同提示各解码 12 个 token，串行、交错和新建会话均与 v0.6.38 逐 token 一致。
+
+## 0.6.40 开发期间的候选库（da82f298）
+
+该轮候选库来自本仓库**源码提交 A**
 `da82f2985779879cf130e74288277ae70c8a5e77` 的完整 `native/` 目录，
 子树为 `8d17bc9a50815e5582d9e99f2d9a4cd22a18b25f`。在 CV84X6（aarch64）使用
 GCC 11.4.0、CMake 3.22.1 构建。库的 SHA256 为
 `682b1ff32214ca09198e240f352e5b8c4398b773b6fb9377480caae3d3f7fff9`（938,360 字节）。
 
-按 `build/README.md` 的约定，源码与产物分两次提交：**A** 是引擎源码（本文件与
-`source-commit.txt` 指向它），**B** 在其上加入 `libcv84x6_llm.so` 与 `SHA256SUMS`。
+按 `build/README.md` 的约定，源码与产物分两次提交：**A** 是引擎源码，**B** 在其上加入 `libcv84x6_llm.so` 与 `SHA256SUMS`。
 构建前已逐文件核对：板上解包出来的 `native/` 与 `git archive A:source/pcv84x6_llm_server/native`
 **完全相同**，所以本记录描述的是这份源码真实产出的库，而不是另一次构建。
 
