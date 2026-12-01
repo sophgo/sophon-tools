@@ -27,7 +27,7 @@
 | [`ocr-structure.md`](ocr-structure.md) | 表格与复杂版面识别：PP-DocLayout-S/-M + SLANet_plus 的编译、切图/展开的根因、板上对齐数字、整页原型的耗时构成，以及是否接入 `/v1/ocr` 的建议 |
 | [`ocr-vl.md`](ocr-vl.md) | PaddleOCR-VL-1.5：解码段（A3 段错误的真正根因、C++ KV cache 方案与三个静默 bug、与 x86 参考的逐 token 对齐、表格 OTSL、整页耗时与内存）**+ 服务接口**（`/v1/chat/completions`、`ocr_vl` 类型、常驻引擎、与 MYS-2660 的逐 token 复核、官方客户端兼容、真机数字）**+ 整页模式**（`/v1/ocr` 的 `mode: "vl"`：两 worker 编排、OTSL→HTML 与 PaddleX 对拍、区域合并、与原设计的偏差） |
 | [`qwen35-small.md`](qwen35-small.md) | 稠密 Qwen3.5-9B / 4B（w4 与 bf16）：128k + 视觉的编译配方与两处容器补丁、w4 权重为什么必须用预量化包、逐 token 精度与首个分歧点、板上加载/占用/decode/TTFT/双会话、与四个辅助模型的共存算术、目录条目与 dfss 发布信息 |
-| [`valen-decision.md`](valen-decision.md) | Valen-Decision-1.5-0.8B 决策模型：默认转换为什么产出数值错误的 bmodel（烤死的因果掩码）、`bbox_blocks` 的段号折叠规则（以及必须在执行器提交处生效）、读出行为什么必须全部留在 prefill 图内、每条请求用自己的图与角色 span 的重叠取法、三处引擎修复、原生 PyTorch 与 FP32 ONNX 参考的对拍方法 |
+| [`valen-decision.md`](valen-decision.md) | Valen-Decision-1.5-0.8B 决策模型：默认转换为什么产出数值错误的 bmodel（烤死的因果掩码）、`bbox_blocks` 的段号折叠规则（以及必须在执行器提交处生效）、读出行为什么必须全部留在 prefill 图内、每条请求用自己的图与角色 span 的重叠取法、三处引擎修复、原生 PyTorch 与 FP32 ONNX 参考的对拍方法；§7.5 是服务接入：`decisions` 类型与文件命名、为什么不能复用对话模型的 tokenizer、`/v1/decisions` 的请求契约与媒体规则、响应形状、控制台面板 |
 
 ## 研究专题
 

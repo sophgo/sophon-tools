@@ -1730,3 +1730,18 @@ async def console_chat_completions(body: ChatCompletionRequest, request: Request
     from . import openai_api
 
     return await openai_api.chat_completions(body, request, key_id="")
+
+
+@router.post("/test/decisions")
+async def console_decisions(request: Request, _=Depends(require_admin)):
+    """Valen's ``/v1/decisions``, driven by the console's own cookie.
+
+    Read from the request rather than typed as a pydantic body, exactly like
+    ``/api/test/ocr``: the body's contract is the *official* Valen one and its
+    validator is ``app.api.decisions`` (it reproduces ``valen_sdk.protocol``),
+    so a pydantic model here would be a second definition that could disagree
+    with the one the client's own error messages come from.
+    """
+    from . import openai_api
+
+    return await openai_api.decisions(request, key_id="")

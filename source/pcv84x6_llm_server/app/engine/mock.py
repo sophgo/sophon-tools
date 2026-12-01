@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import struct
 import time
@@ -932,3 +933,193 @@ def _mock_image_size(image: bytes) -> tuple[int, int]:
 
     raise AuxRequestError(
         "无法解码这张图片；支持 PNG/JPEG/BMP/WebP 等 OpenCV 能读的格式")
+
+
+class MockValenBackend:
+    """Valen's *contract* without its weights: typed answers per question.
+
+    A decision request has no streaming, no sampling and no tokens, so what a
+    mock has to reproduce is the response shape and the three refusals the real
+    port makes: a video part, a media file it cannot find, and a question type
+    it does not have. Everything else is invented numbers -- deterministic in
+    the request's own bytes, so a console developer sees the same answer twice
+    and a test can assert on it.
+
+    The probabilities are a distribution over each question's candidates (they
+    sum to 1, which the real ones do too and a client may rely on), ``choice``
+    is the argmax, ``score`` is the expectation over the levels, and a bbox is a
+    box inside the unit square. None of that is the model's answer; it exists so
+    the API, the record log and the console can be built and tested on a laptop.
+    """
+
+    kind = "decisions"
+    supports_vision = True
+
+    def __init__(self, model_id: str, context_length: int = 2048) -> None:
+        self._model_id = model_id
+        self._context_length = context_length
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def context_length(self) -> int:
+        return self._context_length
+
+    @property
+    def max_prompt_length(self) -> int:
+        return self._context_length
+
+    @property
+    def hidden_size(self) -> int:
+        return 1024
+
+    @property
+    def fault(self) -> bool:
+        return False
+
+    async def decisions(self, request) -> dict:
+        from .aux_backend import AuxRequestError
+
+        answers, images = _mock_decisions(request)
+        # The same refusals the real port makes, so a console that handles the
+        # mock's errors also handles the board's.
+        for part, image in images:
+            if not image:
+                raise AuxRequestError(
+                    f"media not found: {part.get('image_url') or part.get('image')}")
+        tokens = _mock_decision_tokens(request, sum(1 for _p, _i in images))
+        return {
+            "answers": answers,
+            "usage": {"input_tokens": tokens, "output_tokens": 0},
+            "internal_usage": {"compute_tokens": tokens},
+            "seconds": 0.01 * max(1, len(answers)),
+            "images": len(images),
+            "media": [{"name": p.get("image_url") or "image", "pad": 576,
+                       "merged": [24, 24], "grid": [1, 48, 48],
+                       "bytes": len(i)} for p, i in images],
+        }
+
+    async def close(self) -> None:
+        return None
+
+
+def _mock_media_parts(request):
+    """Every content part in ``request['input']`` that is media, in order."""
+    out = []
+    source = request.get("input")
+    if isinstance(source, str):
+        return out
+    for message in source or ():
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if part.get("type") in ("input_image", "image_url",
+                                    "input_video", "video_url"):
+                out.append(part)
+    return out
+
+
+def _mock_decision_tokens(request, images: int) -> int:
+    """A plausible prompt length: text bytes / 3, plus 576 rows per image."""
+    source = request.get("input")
+    text = source if isinstance(source, str) else "".join(
+        (part.get("text") or "") for part in _mock_media_parts(request)
+        if part.get("type") in ("input_text", "text"))
+    if not isinstance(source, str):
+        for message in source or ():
+            content = message.get("content")
+            if isinstance(content, str):
+                text += content
+            elif isinstance(content, list):
+                text += "".join(p.get("text") or "" for p in content
+                                if p.get("type") in ("input_text", "text"))
+    return max(1, len(text.encode("utf-8")) // 3) + 576 * images + 40 * len(
+        request.get("questions") or ())
+
+
+def _mock_distribution(seed: bytes, count: int) -> list[float]:
+    """Deterministic positive weights summing to 1, one per candidate."""
+    raw = []
+    for index in range(count):
+        digest = hashlib.sha256(seed + b":" + str(index).encode()).digest()
+        raw.append(1.0 + int.from_bytes(digest[:4], "big") / 0xFFFFFFFF)
+    total = sum(raw)
+    # Rounded after normalising, then the largest absorbs the rounding error so
+    # the distribution a client sees sums to 1 within a float's own precision.
+    values = [round(value / total, 6) for value in raw]
+    values[-1] = round(1.0 - sum(values[:-1]), 6) if len(values) > 1 else 1.0
+    return values
+
+
+def _mock_decisions(request):
+    """Typed answers plus the media parts, for :class:`MockValenBackend`."""
+    questions = request.get("questions")
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("questions must contain 1–256 questions")
+    media = []
+    for part in _mock_media_parts(request):
+        if part.get("type") in ("input_video", "video_url"):
+            raise ValueError(
+                "video is not supported by this port; send an image or text")
+        raw = part.get("_image_bytes") or b""
+        media.append((part, raw))
+    seed_base = json.dumps(request, sort_keys=True, ensure_ascii=False,
+                           default=str).encode("utf-8")
+    answers = []
+    image_boxes = {}
+    for index, question in enumerate(questions):
+        kind = question.get("type")
+        name = question.get("name", str(index))
+        seed = seed_base + b":" + name.encode("utf-8")
+        if kind == "predicate":
+            probabilities = _mock_distribution(seed, 2)
+            answers.append({"name": name, "type": "predicate",
+                            "probability": probabilities[0]})
+        elif kind == "choice":
+            candidates = question.get("choices") or []
+            probabilities = _mock_distribution(seed, max(1, len(candidates)))
+            best = max(range(len(probabilities)), key=probabilities.__getitem__)
+            answers.append({
+                "name": name, "type": "choice",
+                "probabilities": [{"value": entry.get("value"), "probability": p}
+                                  for entry, p in zip(candidates, probabilities)],
+                "choice": candidates[best].get("value") if candidates else "",
+                "confidence": round(probabilities[best], 6),
+            })
+        elif kind == "score":
+            levels = question.get("levels") or []
+            probabilities = _mock_distribution(seed, max(2, len(levels)))
+            answers.append({
+                "name": name, "type": "score",
+                "probabilities": [{"label": entry.get("label"), "value": position,
+                                   "probability": p}
+                                  for position, (entry, p)
+                                  in enumerate(zip(levels, probabilities))],
+                "score": round(sum(position * p for position, p
+                                   in enumerate(probabilities)), 6),
+                "confidence": round(max(probabilities), 6),
+            })
+        elif kind == "bbox":
+            which = int(question.get("image", 0) or 0)
+            box = image_boxes.get(which)
+            if box is None:
+                digest = hashlib.sha256(seed_base + str(which).encode()).digest()
+                x = 0.1 + digest[0] / 2550.0
+                y = 0.1 + digest[1] / 2550.0
+                box = [round(x, 4), round(y, 4),
+                       round(min(0.95, x + 0.25), 4),
+                       round(min(0.95, y + 0.25), 4)]
+                image_boxes[which] = box
+            answers.append({
+                "name": name, "type": "bbox", "bbox": box,
+                "point": [round((box[0] + box[2]) / 2, 4),
+                          round((box[1] + box[3]) / 2, 4)],
+                "confidence": 0.9,
+            })
+        else:
+            raise ValueError(
+                "question type must be predicate, choice, score or bbox")
+    return answers, media

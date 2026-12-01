@@ -343,3 +343,92 @@ class OcrResponse(BaseModel):
     #: Layout mode only: the page's regions in reading order. Absent (``null``)
     #: for ``lines`` mode, which is what keeps that response byte-identical.
     blocks: list[OcrBlock] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Decisions (Valen): POST /v1/decisions
+# ---------------------------------------------------------------------------
+# The request body is deliberately untyped here. It is the *official* Valen
+# contract -- `{input, questions}` where `input` is a string or an OpenAI-style
+# message list and each question is one of four typed objects -- and the
+# authoritative validator for it is the SDK's `protocol.to_internal`, which
+# `app/api/decisions.py` reproduces. Typing it a second time in pydantic would
+# be two definitions of one contract, and the first thing to drift would be the
+# error message a client sees.
+#
+# Only the *response* is modelled, because it is what this service publishes in
+# its own OpenAPI document and what the console reads.
+class DecisionChoiceProbability(BaseModel):
+    value: str | bool
+    probability: float = Field(ge=0, le=1)
+
+
+class DecisionLevelProbability(BaseModel):
+    label: str
+    value: int
+    probability: float = Field(ge=0, le=1)
+
+
+class DecisionPredicateAnswer(BaseModel):
+    name: str
+    type: Literal["predicate"]
+    probability: float = Field(ge=0, le=1)
+
+
+class DecisionChoiceAnswer(BaseModel):
+    name: str
+    type: Literal["choice"]
+    choice: str | bool
+    probabilities: list[DecisionChoiceProbability]
+    confidence: float = Field(ge=0, le=1)
+
+
+class DecisionScoreAnswer(BaseModel):
+    name: str
+    type: Literal["score"]
+    score: float
+    probabilities: list[DecisionLevelProbability]
+    confidence: float = Field(ge=0, le=1)
+
+
+class DecisionBboxAnswer(BaseModel):
+    name: str
+    type: Literal["bbox"]
+    bbox: list[float] = Field(min_length=4, max_length=4)
+    point: list[float] = Field(min_length=2, max_length=2)
+    confidence: float = Field(ge=0, le=1)
+
+
+class DecisionUsage(BaseModel):
+    """Valen consumes tokens and produces none: it is not a generative model.
+
+    ``output_tokens`` is stated as 0 rather than omitted because the official
+    response carries the field, and a client that sums it should add nothing.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+
+class DecisionResponse(BaseModel):
+    """One answer per question, in the order the request asked them.
+
+    The official answer block (``model`` / ``answers`` / ``usage`` /
+    ``internal_usage``) plus the two fields every other route in this service
+    carries -- an ``id`` an operator can quote and a ``created`` stamp. Declared
+    rather than left to an "extra fields" allowance: this model is what
+    ``/v1/openapi.json`` publishes, so a field that is not here is a field the
+    document would not show a client.
+    """
+
+    id: str = ""
+    object: str = "decisions"
+    created: int = 0
+    model: str
+    answers: list[DecisionPredicateAnswer | DecisionChoiceAnswer
+                   | DecisionScoreAnswer | DecisionBboxAnswer]
+    usage: DecisionUsage
+    #: The port's own timing for this request, and how many images it decoded.
+    #: Not part of the official shape; carried under a name no official client
+    #: reads so one that ignores unknown fields is unaffected.
+    internal_usage: dict[str, Any] | None = None

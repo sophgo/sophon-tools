@@ -248,6 +248,235 @@ python3 tools/valen/compare.py ref.json board.json
 `tools/valen/order_probe.py` 是状态隔离回归：固定交错顺序跑两遍同一计划，
 打印分数漂移（应为 0）。
 
+## 7.5 服务接入：`decisions` 类型、`/v1/decisions` 与控制台（MYS-3181）
+
+上面七节是**模型怎么跑对**。本节是**服务怎么把它提供出去**：一个模型类型、一个
+HTTP 路由、一个控制台面板。执行器本身没有改动 —— `app/engine/valen.py` 直接调用
+`tools/valen/run_valen.py` 的 `prepare_image` / `compile_request` / `run_case` /
+`evaluate`，也就是 10184 对拍跑过的那几个文件，所以两个入口不会给出两种答案。
+
+### 7.5.1 为什么要一个独立的模型类型
+
+Valen 不是生成模型：一次前向回答整个请求，`output_tokens` 恒为 0。如果它落在
+`chat` 类型里，就会出现在 agent 的模型菜单里，并对每一轮对话回一个空串 —— 一个
+能加载、能调用、永远答非所问的模型。所以它有：
+
+| 项 | 值 | 位置 |
+| --- | --- | --- |
+| 类型名 | `decisions` | `core.models.KINDS` |
+| 识别前缀 | bmodel 文件名以 `valen` 开头 | `core.models.KIND_PREFIXES` |
+| 兜底配置目录 | `model-config/valen_decision` | `core.models.KIND_CONFIG_DIRS` |
+| 空闲卸载范围 | 属于 `AUX_KINDS`（无跨请求 KV） | `core.models.AUX_KINDS` |
+| 内存额度 | 192 MiB 工作缓冲，不是会话 KV | `mem_limit.AUX_WORKING_BYTES` |
+| 路由 | `POST /v1/decisions` | `api/openai_api.py` |
+
+★ **编译器产出的文件名不带这个前缀**：`model_bf16_seq2048_…_20261130_132748.bmodel`
+匹配不到任何前缀，会**静默落成 `chat`**。所以模型目录必须按下面的方式组装，
+`tools/valen/package_model.py` 就是干这件事的（改名 + 放 `heads.npz` + 放
+`config/tokenizer.json`），并且打印每个文件的 SHA256：
+
+```bash
+python3 tools/valen/package_model.py \
+    --bmodel /data/valen_test/model_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel \
+    --heads  /data/valen_test/heads.npz \
+    --config /path/to/Valen-Decision-1.5-0.8B \
+    --out    /data/cv84x6_llm_server/models
+# -> /data/cv84x6_llm_server/models/valen-decision-1.5-0.8b/
+#      valen-bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel
+#      heads.npz
+#      config/tokenizer.json …
+```
+
+已经装成 `chat` 的目录不需要重装：`GET /api/models` 会按新规则重扫，改完文件名
+之后刷新页面即可；正在服务的同名进程不会被接管（`--kind` 不同，见
+`ModelManager._match_survivor`），先点「卸载」再加载。
+
+### 7.5.2 tokenizer 必须是这个模型自己的
+
+`model-config/valen_decision/tokenizer.json` 与 `qwen3_5-config/tokenizer.json`
+**词表相同、切分不同**：Qwen3.5 那份的 Split 正则包含 `\p{M}`，Valen 那份不含。
+拉丁文和中文逐 token 一致（8 个参考请求全部相同），所以这个差别很容易被当成
+"可以复用"；但含组合记号的文字会切出不同的 id（`कि` 在 Valen 下是
+`[62516, 37565]`，在 qwen3_5 下是 `[153895]`），而用错 tokenizer **不会报错**，
+只会让板和参考回答不同的题面。
+
+`app/engine/valen.py` 因此在配置目录缺 `tokenizer.json` 时**直接拒绝加载**，不退回
+对话模型的配置。来源与摘要见 `model-config/valen_decision/SOURCE.md`；
+`tests/test_decisions_contract.py` 同时钉住摘要和"两者确实不同"这个事实。
+
+### 7.5.3 请求契约与媒体
+
+请求体是官方 Valen 契约 `{input, questions[, temperature[, model]]}`，
+`app/api/decisions.py` 的 `validate()` 是 `valen_sdk.protocol.to_internal`（0.5.1）
+的逐条复现 —— 包括"无名题按序号命名"、"choice 的值可以是布尔"、"布尔不是
+temperature"这些看起来琐碎的规则。不直接依赖 SDK：它需要 torch，板上没有，
+而这段代码要跑在**没有 NPU 库的 API 进程**里，在请求到达 worker 之前就拒掉。
+
+**图片只收内联 `data:` URL**，不收路径、不抓远程：
+
+| 输入 | 结果 |
+| --- | --- |
+| `data:image/png;base64,…` | 解码后随 RPC 发给 worker |
+| `https://…/a.png` | 400：这块板离线，让**服务**去取一个调用方指定的 URL 是 SSRF 面 |
+| `/data/scene.png` | 400：带一句"改发 data URL" |
+
+单张上限 24 MiB（官方 SDK 自己的上限），整请求 48 MiB。图片以 base64 走
+worker 的 socket 而不是共享路径：写文件再让 worker 去读，等于在两个进程之间
+开了一条"任何能写那个路径的东西都能改"的通道。
+
+★ **图片在请求里的位置决定它配哪道题**。API 把每张图的字节按内容顺序解出来，
+worker 用同一个函数（`decisions.image_parts`）走一遍请求把它们贴回去，所以
+一道指向图 0 的 bbox 题不会拿到图 1 的像素。
+
+`temperature` 接受并校验（有限、> 0），但**不参与计算**：移植固定按模型自己的标度
+给分布，偷偷套一个不同的温度会让数字和已验收的对拍证据不可比。这是本端口相对官方
+的一个已知差异，写在这里而不是藏起来。
+
+### 7.5.4 响应
+
+一题一条，顺序与提问顺序一致，只带该类型有的字段 —— 与官方 `to_public` 相同：
+
+```json
+{
+  "id": "decisions-…", "object": "decisions", "model": "valen-decision-1.5-0.8b",
+  "answers": [
+    {"name": "refund",  "type": "predicate", "probability": 0.916244},
+    {"name": "intent",  "type": "choice", "choice": "billing",
+     "probabilities": [{"value": "billing", "probability": 0.9967}, …],
+     "confidence": 0.9951},
+    {"name": "urgency", "type": "score", "score": 2.721165,
+     "probabilities": [{"label": "none", "value": 0, "probability": 0.0327}, …],
+     "confidence": 0.7193},
+    {"name": "mug",     "type": "bbox", "bbox": [0.5612, 0.3938, 0.7542, 0.6521],
+     "point": [0.6577, 0.5230], "confidence": 0.98}
+  ],
+  "usage": {"input_tokens": 206, "output_tokens": 0}
+}
+```
+
+`usage.output_tokens` 恒为 0 而不是省略：官方响应带这个字段，客户端相加时应该加 0。
+
+**错误码**沿用 `/v1` 的约定：请求不合契约 400（说明写清是哪一题、哪个字段），
+队列满 429，模型未加载 409，worker 故障 503。
+
+### 7.5.5 可运行的 curl 示例
+
+下面两条都在 10184 上实际跑过（服务 `0.6.38` + `build/inputs/lib/libcv84x6_llm.so`），
+输出就是 §7.5.4 里那两组数字。`KEY` 从控制台「API Key」页新建一个 inference key 取。
+
+**文本多问**（两道判断题 + 一道选择题）：
+
+```bash
+curl -sS http://127.0.0.1:8000/v1/decisions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d @- <<'JSON' | python3 -m json.tool
+{
+  "model": "valen-decision-1.5-0.8b",
+  "input": "I was charged twice for order 88213 and I want a refund, but keep the subscription active.",
+  "questions": [
+    {"name": "refund", "type": "predicate",
+     "instructions": "Is the customer asking for a refund?"},
+    {"name": "cancel", "type": "predicate",
+     "instructions": "Is the customer cancelling the subscription?"},
+    {"name": "intent", "type": "choice",
+     "instructions": "What is the customer's primary intent?",
+     "choices": [
+       {"value": "billing",  "description": "Payment, invoice or refund issues."},
+       {"value": "delivery", "description": "Shipping, tracking or address issues."},
+       {"value": "account",  "description": "Login, profile or subscription changes."}]}
+  ]
+}
+JSON
+```
+
+板端实测（与官方 FP32 ONNX 的差见 §6.5）：
+
+```
+refund  probability = 0.916244      （ONNX 0.915057，差 0.00119）
+cancel  probability = 0.009028      （ONNX 0.008336，差 0.00069）
+intent  choice = billing  confidence = 0.994939
+```
+
+**图片定位 + 判断**：同一张图，一道定位题（`type: "bbox"`）一道判断题。图片必须是
+内联 `data:` URL，所以先用 `base64` 拼好 JSON 再发：
+
+```bash
+IMG=$(base64 -w0 /data/valen_test/scene.png)
+python3 -c '
+import json, sys
+print(json.dumps({
+  "model": "valen-decision-1.5-0.8b",
+  "input": [{"role": "user", "content": [
+    {"type": "input_text", "text": "The mug on the table."},
+    {"type": "input_image", "image_url": "data:image/png;base64," + sys.argv[1]}]}],
+  "questions": [
+    {"name": "mug", "type": "bbox", "instructions": "The red mug.", "image": 0},
+    {"name": "has_mug", "type": "predicate",
+     "instructions": "Is there a mug on the table?"}]},
+  ensure_ascii=False))' "$IMG" > /tmp/decisions.json
+
+curl -sS http://127.0.0.1:8000/v1/decisions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  --data-binary @/tmp/decisions.json | python3 -m json.tool
+```
+
+板端实测：
+
+```
+mug      bbox = [0.5612, 0.3938, 0.7542, 0.6521]  confidence = 0.8736
+has_mug  probability = 0.932143
+```
+
+**两条拒绝**（都是 400，说明在 `error.message`）：
+
+```bash
+# 视频：这个端口不支持
+curl -sS http://127.0.0.1:8000/v1/decisions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"valen-decision-1.5-0.8b",
+       "input":[{"role":"user","content":[{"type":"input_video","video_url":"data:video/mp4;base64,AA"}]}],
+       "questions":[{"name":"a","type":"predicate","instructions":"x"}]}'
+# -> 400 video is not supported by this port; send an image or text
+
+# 远程图片：不抓
+curl -sS http://127.0.0.1:8000/v1/decisions \
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"valen-decision-1.5-0.8b",
+       "input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}],
+       "questions":[{"name":"a","type":"predicate","instructions":"x"}]}'
+# -> 400 remote media is not supported: https://example.com/a.png. Send the image inline as a data URL
+```
+
+### 7.5.6 与其它类型的边界
+
+| 场景 | 结果 |
+| --- | --- |
+| 拿对话模型调 `/v1/decisions` | 400，指名该去 `/v1/chat/completions` |
+| 拿 decisions 模型调 `/v1/chat/completions` | 400，指名该去 `/v1/decisions` |
+| agent 的模型菜单 | 不出现（`AGENT_MODEL_KINDS` 只有 `chat`） |
+| 知识库回答 | 不作为候选（同上） |
+| 空闲自动卸载 / 按需自动加载 | 适用（属于 `AUX_KINDS`，默认仍是关闭，逐模型可开） |
+
+### 7.5.7 控制台
+
+「对话测试」页按模型类型出面板：选一个 `decisions` 模型，得到的是文本输入、可增删的
+问题列表（四种类型各自带候选编辑）、可选一张图，结果区按题显示概率条 / 结论 / 期望分 /
+定位框（框画在原图上，鼠标移到某条答案会高亮对应框）。
+
+面板全部走 `/api/test/decisions`，它直接调用 `/v1/decisions` 的处理函数 ——
+和 `/api/test/ocr`、`/api/test/embeddings` 同一个做法，所以面板看到的校验、错误码和
+响应形状就是 API 客户端拿到的，不存在第二份实现。
+
+### 7.5.8 包内容
+
+`scripts/package.sh` 现在随包带上 `tools/valen/{run_valen,request,valen_mask,valen_heads,package_model}.py`
+与 `model-config/valen_decision/tokenizer.json`，并把后者加进必需文件清单：
+少了它，decisions 类型的 worker 启动时就会拒绝加载（见 7.5.2），而这一点必须在出包时
+就失败，不能等到板上。
+
+bmodel 与 `heads.npz` **不进包**（1.6 GB 的板端编译产物 + 导出权重）：
+模型目录由 `package_model.py` 组装，来源与摘要记录在该脚本的输出里。
+
 ## 8. 版本
 
 - tpu-mlir `1.30.2-38`（镜像内有 `num_split_fused_moe=2` 的手工改动，Valen 是稠密模型不受影响；

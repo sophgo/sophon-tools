@@ -299,6 +299,13 @@ DOCS: dict[tuple[str, str], dict] = {
         "直接调用 `/v1/chat/completions` 的处理函数，因此拿到与官方客户端完全相同的"
         "类型规则与响应。请求体见 `app/schemas.py` 的 `ChatCompletionRequest`。",
         content="application/json", errors=(400, 409, 429, 503)),
+    ("POST", "/api/test/decisions"): _entry(
+        "console", "控制台测试面板：Valen 决策",
+        "直接调用 `/v1/decisions` 的处理函数：请求体是官方 Valen 的 "
+        "`{\"model\", \"input\", \"questions\"}` 契约，图片用 `data:` URL 内联；"
+        "响应是一题一条的类型化答案。字段与错误码见 `/v1/openapi.json` 的 "
+        "`POST /v1/decisions`。",
+        content="application/json", errors=(400, 409, 429, 503)),
     # -- logs / audit ----------------------------------------------------
     ("GET", "/api/logs/sources"): _entry(
         "logs", "列出可读的日志源",

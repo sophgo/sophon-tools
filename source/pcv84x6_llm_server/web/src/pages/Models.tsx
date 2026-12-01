@@ -35,6 +35,10 @@ function specRows(m: Model): [string, string][] {
       return [['网络文件', `${m.bmodel_files?.length ?? 1} 个（检测 + 识别）`]]
     case 'ocr_vl':
       return [['上下文', ctx ? `${ctx} token` : '未知']]
+    case 'decisions':
+      // One forward answers the whole request: `context` is the prompt window,
+      // not a conversation length, and there is no output to cap.
+      return [['单次请求', ctx ? `≤ ${ctx} token` : '未知']]
   }
 }
 
