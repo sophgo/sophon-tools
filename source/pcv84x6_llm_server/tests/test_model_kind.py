@@ -122,7 +122,19 @@ def test_every_catalogue_entry_declares_the_kind_its_name_implies():
                    else [entry["dfss"]])
         for target in targets:
             name = url_filename(target)
+            # Only the artifacts the *kind* is read from have to agree: a model
+            # made of more than bmodels ships pieces whose names say nothing
+            # about the kind (Valen's `heads.npz` and its `tokenizer.json`,
+            # MYS-3181). What must hold is that the directory they install into
+            # gives the kind, which is what the second assertion below states
+            # for those entries.
+            if not name.endswith(".bmodel"):
+                continue
             assert entry["kind"] == kind_of_bmodel(name), (entry["id"], name)
+        if entry["kind"] == "decisions":
+            # The bmodel keeps the compiler's name, so the *directory* is what
+            # the scanner reads (core.models.discover_models).
+            assert kind_of_bmodel(entry["id"]) == "decisions", entry["id"]
 
 
 def test_public_exposes_the_kind(tmp_path):

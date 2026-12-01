@@ -1,7 +1,7 @@
 # 管理 API 文档
 
 本文件由 `tools/gen_admin_api_doc.py` 从服务的 OpenAPI 文档生成（当前服务版本
-`0.6.38`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
+`0.6.39`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
 两者是否一致。手写的几节（本节的约定、错误码、分页与时间格式、`/v1` 的文档）写在生成
 脚本里，其余全部来自 `app/api/*.py` 的注解与 `app/api/admin_schemas.py` 的模型。
 
@@ -218,6 +218,7 @@ API key 的增删查与吊销。key 分 `inference`（只能调 `/v1`）和 `adm
 | POST | `/api/chat/stream` | 控制台的对话（SSE 流式） |
 | POST | `/api/test/audio/transcriptions` | 控制台测试面板：语音转写 |
 | POST | `/api/test/chat/completions` | 控制台测试面板：OpenAI 对话（含视觉） |
+| POST | `/api/test/decisions` | 控制台测试面板：Valen 决策 |
 | POST | `/api/test/embeddings` | 控制台测试面板：embedding |
 | POST | `/api/test/ocr` | 控制台测试面板：OCR |
 | POST | `/api/test/rerank` | 控制台测试面板：rerank |
@@ -1176,6 +1177,23 @@ curl -s -X POST http://<板子>:8000/api/test/audio/transcriptions \
 
 ```bash
 curl -s -X POST http://<板子>:8000/api/test/chat/completions \
+  -H "Authorization: Bearer $CV84X6_KEY"
+```
+
+#### `POST /api/test/decisions`
+
+**控制台测试面板：Valen 决策**
+
+直接调用 `/v1/decisions` 的处理函数：请求体是官方 Valen 的 `{"model", "input", "questions"}` 契约，图片用 `data:` URL 内联；响应是一题一条的类型化答案。字段与错误码见 `/v1/openapi.json` 的 `POST /v1/decisions`。
+
+响应 `200 application/json`：
+
+（无字段）
+
+可能的状态码：`400`, `401`, `403`, `409`, `429`, `503`（错误体见「错误格式」）
+
+```bash
+curl -s -X POST http://<板子>:8000/api/test/decisions \
   -H "Authorization: Bearer $CV84X6_KEY"
 ```
 
@@ -2268,6 +2286,92 @@ One API key as the console and a script see it. Never the key itself.
 | `completion_tokens` | int | 可选 | 累计输出 token |
 | `cached_tokens` | int | 可选 | 累计命中前缀缓存的 token |
 | `requests` | int | 可选 | 累计请求数 |
+
+#### `DecisionBboxAnswer`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `name` | string | 必填 |  |
+| `type` | string | 必填 |  |
+| `bbox` | float[] | 必填 |  |
+| `point` | float[] | 必填 |  |
+| `confidence` | float | 必填 |  |
+
+#### `DecisionChoiceAnswer`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `name` | string | 必填 |  |
+| `type` | string | 必填 |  |
+| `choice` | string | 必填 |  |
+| `probabilities` | object[] | 必填 |  |
+| `confidence` | float | 必填 |  |
+
+#### `DecisionChoiceProbability`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `value` | string | 必填 |  |
+| `probability` | float | 必填 |  |
+
+#### `DecisionLevelProbability`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `label` | string | 必填 |  |
+| `value` | int | 必填 |  |
+| `probability` | float | 必填 |  |
+
+#### `DecisionPredicateAnswer`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `name` | string | 必填 |  |
+| `type` | string | 必填 |  |
+| `probability` | float | 必填 |  |
+
+#### `DecisionResponse`
+
+One answer per question, in the order the request asked them.
+
+The official answer block (``model`` / ``answers`` / ``usage`` /
+``internal_usage``) plus the two fields every other route in this service
+carries -- an ``id`` an operator can quote and a ``created`` stamp. Declared
+rather than left to an "extra fields" allowance: this model is what
+``/v1/openapi.json`` publishes, so a field that is not here is a field the
+document would not show a client.
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `id` | string | 可选 |  |
+| `object` | string | 可选 |  |
+| `created` | int | 可选 |  |
+| `model` | string | 必填 |  |
+| `answers` | object[] | 必填 |  |
+| `usage` | object | 必填 |  |
+| `internal_usage` | object | 可选 |  |
+
+#### `DecisionUsage`
+
+Valen consumes tokens and produces none: it is not a generative model.
+
+``output_tokens`` is stated as 0 rather than omitted because the official
+response carries the field, and a client that sums it should add nothing.
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `input_tokens` | int | 可选 |  |
+| `output_tokens` | int | 可选 |  |
+
+#### `DecisionScoreAnswer`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `name` | string | 必填 |  |
+| `type` | string | 必填 |  |
+| `score` | float | 必填 |  |
+| `probabilities` | object[] | 必填 |  |
+| `confidence` | float | 必填 |  |
 
 #### `DeviceHeapOut`
 

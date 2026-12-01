@@ -92,8 +92,14 @@ def bind(lib_path):
 
 def prepare_image(lib, path, vit_max_patches, patch=16, merge=2, temporal=2,
                   min_pixels=4 * 32 * 32, max_pixels=0):
-    """Preprocess one image on the board; returns (pixels, grid, pos tables)."""
-    data = open(path, "rb").read()
+    """Preprocess one image on the board; returns (pixels, grid, pos tables).
+
+    ``path`` may be a filesystem path or the image's own bytes. The in-process
+    service (``app/engine/valen.py``) hands over bytes: a request's images
+    arrive base64 in the RPC message and nothing on the board needs a temporary
+    file for them, which would also be one more path to clean up on failure.
+    """
+    data = path if isinstance(path, (bytes, bytearray)) else open(path, "rb").read()
     out = (ctypes.c_int * 5)()
     message = ctypes.c_char_p()
     total = lib.llm_image_preprocess(data, ctypes.c_int(len(data)),
@@ -294,8 +300,19 @@ def bf16_to_float(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-def evaluate(plan, hidden_rows, heads):
-    """Run the Mixer/Grounding heads over the board's hidden states."""
+def evaluate(plan, hidden_rows, heads, temperature=1.0):
+    """Run the Mixer/Grounding heads over the board's hidden states.
+
+    ``temperature`` is the official request field, applied the way
+    ``valen_sdk.responses.answer`` applies it -- a plain calibration of the
+    candidate logits, ``softmax(logits / T)`` -- so a caller that asks for a
+    sharper or flatter distribution gets the numbers the reference would give.
+    The default 1.0 is a no-op, which is why the accepted board cross-check (it
+    sends no temperature) is unaffected.
+
+    A ``bbox`` question has no candidates and ignores it: the grounding head
+    picks a box, it does not calibrate a choice.
+    """
     mixer = vh.MixerHead(heads)
     ground = vh.GroundingHead(heads)
     out = {}
@@ -322,7 +339,10 @@ def evaluate(plan, hidden_rows, heads):
         features = mixer.features(hidden_rows, spans)
         logits = mixer.forward(features)
         scores = logits.astype(np.float64)
-        probs = np.exp(scores - scores.max())
+        # Center first so the maximum stays zero even at very small T.
+        # Other logits may scale to -inf, which correctly gives zero weight.
+        with np.errstate(over="ignore", under="ignore"):
+            probs = np.exp((scores - scores.max()) / temperature)
         probs = (probs / probs.sum()).tolist()
         if question["kind"] == "noul":
             out[question["qid"]] = {"type": "noul",
@@ -377,6 +397,176 @@ def public(plan, internal):
             answers[f"{name}.score"] = value["score"]
             answers[f"{name}.confidence"] = value["confidence"]
     return answers
+
+
+def compiled_answer(plan, internal):
+    """Typed answers in the official public Decisions shape (``protocol.to_public``).
+
+    The rest of this file speaks the *comparison* shape (``public()``'s
+    ``"<name>.probability"`` keys), because that is what `compare.py` and the
+    reference files use. A client of the service expects the official shape
+    instead -- one ordered object per question with ``name``/``type`` and only
+    the fields that kind has -- so this is the translation, kept next to the
+    numbers it translates rather than in the HTTP layer, where it would be a
+    second definition of the same contract.
+
+    ``to_public`` itself cannot be imported: it is part of ``valen-sdk``, which
+    the board does not have. Everything it does is here, including the two
+    details that are easy to get wrong: a ``score`` answer carries the level
+    labels *and* the expected value, and a ``choice`` answer's ``choice`` field
+    is the winning candidate's original value (not its internal key).
+    """
+    out = []
+    for question in plan["questions"]:
+        value = internal[question["qid"]]
+        entry = {"name": question["qid"],
+                 # The public type, not the internal one: a predicate is `noul`
+                 # inside the prompt ("Task: noul"), and `predicate` outside.
+                 "type": "predicate" if question["kind"] == "noul" else question["kind"]}
+        if value["type"] == "noul":
+            entry["probability"] = value["noul"]
+        elif value["type"] == "bbox":
+            entry.update(bbox=value["bbox"], point=value["point"],
+                         confidence=value["confidence"])
+        elif value["type"] == "choice":
+            entry["probabilities"] = [
+                {"value": key, "probability": probability}
+                for key, probability in value["probabilities"].items()]
+            entry["choice"] = value["choice"]
+            entry["confidence"] = value["confidence"]
+        else:
+            labels = question.get("labels") or []
+            entry["probabilities"] = [
+                {"label": labels[index] if index < len(labels) else key,
+                 "value": index, "probability": probability}
+                for index, (key, probability) in enumerate(value["probabilities"].items())]
+            entry["score"] = value["score"]
+            entry["confidence"] = value["confidence"]
+        out.append(entry)
+    return out
+
+
+class ValenRunner:
+    """One loaded engine, driven request by request.
+
+    This is what ``app/engine/valen.py`` wraps for the service, and what the
+    CLI's ``--request`` path uses, so a request answers identically whether it
+    arrived over HTTP or from a JSON file. The state it owns is the loaded
+    bmodel and the decision heads -- both immutable after ``load`` -- plus one
+    fresh engine session per request, which is what keeps two requests from
+    seeing each other's KV (MYS-3180's interleaved-request finding).
+
+    Not thread-safe: the caller serialises. The worker does that with the same
+    ``_Serialised`` gate the other auxiliary engines use, because the NPU runs
+    one forward at a time anyway.
+    """
+
+    def __init__(self, lib, engine, heads, tokenizer, vocab=248320, hidden=1024,
+                 vit_patches=2304, min_pixels=65536, max_pixels=589824):
+        self.lib = lib
+        self.engine = engine
+        self.heads = heads
+        self.tokenizer = tokenizer
+        self.vocab = vocab
+        self.hidden = hidden
+        self.vit_patches = vit_patches
+        self.min_pixels = min_pixels
+        self.max_pixels = max_pixels
+
+    def close(self):
+        if self.engine:
+            self.lib.llm_engine_free(self.engine)
+            self.engine = None
+
+    def predict(self, request):
+        """One public ``{input, questions}`` request -> typed answers + usage.
+
+        Media arrive as the raw bytes of each image, already base64-decoded by
+        the caller, in prompt order. They are preprocessed here by the same
+        routine the vit runs, so the pad count, the merged grid and a bbox
+        question's readout rows all come from the request's own picture.
+        """
+        import request as rq
+
+        images = split_media(request)
+        media = [prepare_image(self.lib, blob, self.vit_patches,
+                               min_pixels=self.min_pixels,
+                               max_pixels=self.max_pixels)
+                 for blob, _name in images]
+        plan = rq.compile_request(self.tokenizer, request, media)
+        rows, elapsed = run_case(self.lib, self.engine, plan, self.heads,
+                                 self.vocab, self.hidden, image=media,
+                                 vit_patches=self.vit_patches)
+        if rows is None or rows.shape[0] < plan["length"]:
+            raise RuntimeError(
+                f"hidden rows too short: {0 if rows is None else rows.shape[0]} "
+                f"< {plan['length']}")
+        # `temperature` travels with the validated request (app.api.decisions
+        # keeps it); 1.0 when absent, which is the pinned reference scale.
+        internal = evaluate(plan, bf16_to_float(rows), self.heads,
+                           temperature=float(request.get("temperature", 1.0)))
+        return {
+            "answers": compiled_answer(plan, internal),
+            "usage": {"input_tokens": plan["usage"]["input_tokens"],
+                      # Always 0: Valen does not decode. Stated rather than
+                      # omitted because the official response carries the field
+                      # and a client may read it.
+                      "output_tokens": 0},
+            "internal_usage": {"compute_tokens": plan["usage"]["compute_tokens"]},
+            "seconds": elapsed,
+            "images": len(media),
+            "media": [{"name": name, "grid": list(item["grid"]),
+                       "merged": list(item["merged"]), "pad": item["pad"],
+                       "bytes": len(blob)}
+                      for (blob, name), item in zip(images, media)],
+        }
+
+
+def split_media(request):
+    """The request's images as ``[(bytes, name), ...]``, in prompt order.
+
+    The service hands over already-decoded bytes (``_image_bytes`` in the
+    request); a JSON request from a file carries paths. Both are accepted, in
+    the same order the prompt lays the images out, so one code path serves the
+    HTTP route and the CLI.
+
+    Refusals happen here, once: a video part, a remote URL, or a named-but-
+    missing file is a request error with a sentence, not a traceback halfway
+    through a prefill.
+    """
+    out = []
+    source = request.get("input")
+    if isinstance(source, str):
+        return out
+    for message in source or ():
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            kind = part.get("type")
+            if kind in ("input_video", "video_url"):
+                raise ValueError("video is not supported by this port; send an image or text")
+            if kind not in ("input_image", "image_url"):
+                continue
+            blob = part.get("_image_bytes")
+            if isinstance(blob, (bytes, bytearray)):
+                # The API normalises an image part to OpenAI's
+                # `image_url: {url}`, so the display name is one level down.
+                url = part.get("image_url")
+                name = url.get("url") if isinstance(url, dict) else url
+                out.append((bytes(blob), name or "image"))
+                continue
+            url = part.get("image_url")
+            path = (url.get("url") if isinstance(url, dict) else url) \
+                or part.get("image") or part.get("path")
+            if not isinstance(path, str) or not path:
+                raise ValueError(f"image part without usable media: {part!r}")
+            if "://" in path:
+                raise ValueError(f"remote media is not supported on the board: {path}")
+            if not os.path.isfile(path):
+                raise ValueError(f"media not found: {path}")
+            out.append((open(path, "rb").read(), path))
+    return out
 
 
 def main():

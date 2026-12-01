@@ -32,6 +32,7 @@ from ..schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
+    DecisionResponse,
     EmbeddingRequest,
     ModelCard,
     ModelList,
@@ -202,6 +203,7 @@ _KIND_ROUTE = {
     # ocr_vl answers the chat surface too; the entry exists so the refusal for
     # "you asked an OCR-VL model for embeddings" points at the right place.
     "ocr_vl": "/v1/chat/completions",
+    "decisions": "/v1/decisions",
 }
 
 #: The kinds /v1/chat/completions serves. ``ocr_vl`` is a chat-*shaped* model --
@@ -1615,3 +1617,140 @@ def _bounded_bool(name: str, raw, default: bool) -> bool:
     raise HTTPException(
         status_code=400,
         detail=f"{name} 必须是布尔值（true/false），收到 {raw!r}")
+
+
+# ---------------------------------------------------------------------------
+# Decisions (Valen, MYS-3181)
+# ---------------------------------------------------------------------------
+@router.post("/decisions", response_model=DecisionResponse)
+async def decisions(request: Request, key_id: str = Depends(require_api_key)):
+    """``POST /v1/decisions``: one forward answers every question at once.
+
+    Valen is a decision model, not a generative one: it reads the input and the
+    questions and returns a predicate probability, a choice distribution, an
+    expected score or a box per question -- ``output_tokens`` is always 0. That
+    is why it has its own route rather than a chat completion with a strange
+    finish reason.
+
+    The body is the official Valen contract and is validated in
+    :mod:`app.api.decisions`; this handler's job is the parts the official
+    single-process server does not have to do -- the inference key, the record
+    log, and splitting the request's images out so the *worker* (which owns the
+    image preprocessor) can read them.
+
+    Images are accepted as inline ``data:`` URLs only. A path would be a file
+    the API process reads and the worker then preprocesses, and the two are the
+    same process only on a dev checkout; a remote URL would make the service
+    fetch something a caller chose.
+    """
+    from . import decisions as contract
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail='请求体必须是 JSON：{"model", "input", "questions"}') from None
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是一个 JSON 对象")
+    model_name = str(body.get("model") or "").strip()
+    if not model_name:
+        raise HTTPException(status_code=400, detail="model 是必填字段")
+
+    try:
+        normalised = contract.validate(body)
+        blobs = contract.decode_media(normalised)
+    except contract.DecisionsRequestError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    info, client = await _resolve_model(request, model_name, expect="decisions")
+
+    req_id = uuid.uuid4().hex
+    store = request.app.state.store
+    key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
+    # The record keeps the request's questions and the *names* of its media,
+    # never the bytes: a picture is what an operator would least want in a log,
+    # and the size is what makes the row identifiable.
+    ctx = build_context(
+        request.app.state.inference_log,
+        req_id=req_id,
+        source=request.url.path,
+        model=info.model_id,
+        actor=actor_from_key_id(store, key_id),
+        params={"questions": [{"name": q["name"], "type": q["type"]}
+                              for q in normalised["questions"]],
+                "images": len(blobs),
+                # Recorded because it changes the numbers: two replies from the
+                # same prompt are only comparable at the same temperature.
+                "temperature": normalised.get("temperature", 1.0)},
+        messages=[{"role": "user", "content": json.dumps(
+            {"input": _decisions_record_input(normalised["input"]),
+             "questions": normalised["questions"]},
+            ensure_ascii=False)}],
+    )
+
+    try:
+        reply = await client.decisions(req_id, normalised,
+                                       [base64.b64encode(b).decode("ascii")
+                                        for b in blobs])
+    except WorkerError as exc:
+        if ctx is not None:
+            ctx.finish(status=STATUS_ERROR, error=exc)
+        raise _worker_error_to_http(exc) from None
+
+    answers = reply.get("answers")
+    if not isinstance(answers, list) or len(answers) != len(normalised["questions"]):
+        if ctx is not None:
+            ctx.finish(status=STATUS_ERROR, error_type="ProtocolError",
+                       error_message="worker 返回的答案数量与问题不一致")
+        raise HTTPException(
+            status_code=503,
+            detail="worker 返回的答案数量与问题不一致；请重新加载该模型")
+
+    usage = reply.get("usage") or {}
+    prompt_tokens = int(usage.get("input_tokens") or 0)
+    if ctx is not None:
+        ctx.finish(status=STATUS_OK,
+                   output_text=", ".join(
+                       f"{a.get('name')}={a.get('type')}" for a in answers),
+                   prompt_tokens=prompt_tokens,
+                   completion_tokens=0)
+    return {
+        "id": f"decisions-{req_id}",
+        "object": "decisions",
+        "created": int(time.time()),
+        "model": info.model_id,
+        "answers": answers,
+        "usage": {"input_tokens": prompt_tokens, "output_tokens": 0},
+        "internal_usage": reply.get("internal_usage") or {},
+    }
+
+
+def _decisions_record_input(source):
+    """The request's input, with each image replaced by its size.
+
+    The record's ``messages`` is what an operator reads to explain an answer,
+    and it must not contain the images themselves. Replacing each part's URL
+    with its byte count keeps the order and the text, which is what makes the
+    row comparable with a replayed request.
+    """
+    if isinstance(source, str):
+        return source
+    out = []
+    for message in source or ():
+        content = message.get("content")
+        if not isinstance(content, list):
+            out.append(message)
+            continue
+        parts = []
+        for part in content:
+            if part.get("type") in ("input_image", "image_url"):
+                url = part.get("image_url")
+                url = url.get("url") if isinstance(url, dict) else url
+                parts.append({"type": "image_url",
+                              "image": {"data_url_chars": len(url or "")}})
+            else:
+                parts.append({k: v for k, v in part.items()
+                              if not k.startswith("_")})
+        out.append({**message, "content": parts})
+    return out

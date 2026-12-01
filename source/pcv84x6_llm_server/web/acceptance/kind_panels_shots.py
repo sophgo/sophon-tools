@@ -43,11 +43,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 WIDTHS = {"desktop": (1440, 1000), "phone": (390, 844)}
 OCR_IMG = ROOT / "tests" / "data" / "ocr" / "img" / "ui_status.png"
+#: The Valen model the decisions tab and panel are driven with (MYS-3181).
+#: It has no catalogue entry -- the bmodel is a board-side build, not a dfss
+#: download -- which is why its row count below is 0.
+VALEN = "valen-decision-1.5-0.8b"
 LOAD = ["qwen3.6-35b-a3b-32k", "qwen3-embedding-0.6b", "bge-reranker-v2-m3",
-        "qwen3-asr-0.6b", "ppocrv6-medium"]
+        "qwen3-asr-0.6b", "ppocrv6-medium", VALEN]
 #: tab -> (cards on disk, catalogue rows, loaded)
-TABS = {"chat": (2, 4, 1), "embedding": (1, 1, 1), "rerank": (1, 1, 1),
-        "asr": (1, 2, 1), "ocr": (1, 1, 1)}
+#:
+#: The catalogue counts follow ``CATALOG`` by kind, and have to keep following
+#: it: `chat` 3 (35B + 9B + 4B), `embedding` 3 (0.6B, its seq512 build, WeMM),
+#: `asr` 2, `decisions` 1 (Valen, MYS-3181). A row count that disagrees with the
+#: catalogue is a page that silently stopped offering a model.
+TABS = {"chat": (2, 3, 1), "embedding": (1, 3, 1), "rerank": (1, 1, 1),
+        "asr": (1, 2, 1), "ocr": (1, 2, 1), "decisions": (1, 1, 1)}
 VL_ID = "paddleocr-vl-1.5"
 VL_ANSWER = ("系统状态 System Status\n\n| 项目 | 数值 |\n|---|---|\n"
              "| CPU 使用率 | 23% |\n| 内存占用 | 18.5 / 64 GB |\n| 服务状态 | running |\n")
@@ -160,8 +169,8 @@ def main() -> int:
                 # ---- model page ------------------------------------------------
                 page.click('[data-testid="nav-models"]')
                 page.wait_for_selector('[data-testid="model-tabs"]')
-                check(page.locator('[data-testid^="model-tab-"][role="tab"]').count() == 5,
-                      f"{tag} models: 5 tabs")
+                check(page.locator('[data-testid^="model-tab-"][role="tab"]').count() == 6,
+                      f"{tag} models: 6 tabs")
                 for tab, (cards, rows, loaded) in TABS.items():
                     page.click(f'[data-testid="model-tab-{tab}"]')
                     page.wait_for_selector('[data-testid="model-grid"]')
@@ -175,6 +184,14 @@ def main() -> int:
                           f"{tag} models/{tab}: loaded badge {loaded}")
                     check(page.get_attribute(f'[data-testid="model-tab-{tab}"]', "aria-selected") == "true",
                           f"{tag} models/{tab}: aria-selected")
+                    if tab == "decisions":
+                        # A row that renders but cannot be clicked is the defect
+                        # this tab's assertion exists to catch (MYS-3181: the
+                        # catalogue had no Valen entry, so the row was absent and
+                        # the expectation said 0).
+                        row = page.locator(f'[data-testid="catalog-row-{VALEN}"]')
+                        check(row.count() == 1,
+                              f"{tag} models/decisions: catalogue row present")
                     check(overflow(page) <= 0, f"{tag} models/{tab}: no horizontal overflow")
                     page.screenshot(path=str(out / f"models-{tab}-{wname}-{theme}.png"), full_page=True)
 
@@ -201,7 +218,7 @@ def main() -> int:
                 sel = '[data-testid="chat-model"]'
                 page.wait_for_selector(sel)
                 groups = page.eval_on_selector_all(f"{sel} optgroup", "gs => gs.map(g => g.label)")
-                check(groups == ["大语言模型", "Embedding", "Reranker", "语音识别", "OCR"],
+                check(groups == ["大语言模型", "Embedding", "Reranker", "语音识别", "OCR", "决策"],
                       f"{tag} playground: picker groups {groups}")
 
                 # chat: unchanged behaviour
@@ -278,6 +295,42 @@ def main() -> int:
                 check(page.locator(".ocr-box.on").count() == 1, f"{tag} ocr: hover highlights its box")
                 check(overflow(page) <= 0, f"{tag} ocr: no overflow")
                 page.screenshot(path=str(out / f"play-ocr-{wname}-{theme}.png"), full_page=True)
+
+                # Decisions (Valen): text questions, then the same request with
+                # a picture so the bbox answer has something to draw on.
+                page.select_option(sel, VALEN)
+                page.wait_for_selector('[data-testid="decision-run"]')
+                page.click('[data-testid="decision-run"]')
+                page.wait_for_selector('[data-testid="decision-answers"]', timeout=20000)
+                answers = page.locator('[data-testid^="decision-answer-"]')
+                check(answers.count() == 4, f"{tag} decisions: {answers.count()} text answers (want 4)")
+                # Every choice/score candidate is a probability bar with a
+                # number: three choices plus three levels is six.
+                probs = page.locator(".decision-probs li").count()
+                check(probs == 6, f"{tag} decisions: {probs} candidate bars (want 6)")
+                # The predicate's probability is shown as a percentage.
+                pred = page.inner_text('[data-testid="decision-value-refund"]')
+                check("%" in pred, f"{tag} decisions: predicate shows a percentage ({pred})")
+                check(page.inner_text('[data-testid="decision-value-intent"]').startswith("结论"),
+                      f"{tag} decisions: choice shows its value")
+                check(overflow(page) <= 0, f"{tag} decisions: no overflow")
+                page.screenshot(path=str(out / f"play-decisions-{wname}-{theme}.png"), full_page=True)
+
+                # With a picture: two more questions, and the box is drawn.
+                page.set_input_files('[data-testid="decision-file-input"]', str(OCR_IMG))
+                page.click('[data-testid="decision-run"]')
+                page.wait_for_selector('[data-testid="decision-box"]', timeout=20000)
+                # 4 text questions + the 3 the picture sample adds (bbox,
+                # predicate, scene choice) = 7.
+                check(answers.count() == 7, f"{tag} decisions: {answers.count()} answers with an image (want 7)")
+                box = page.get_attribute('[data-testid="decision-box"] rect', "x")
+                check(box is not None and 0 <= float(box) <= 1,
+                      f"{tag} decisions: box drawn in unit coordinates (x={box})")
+                page.hover('[data-testid="decision-answer-mug"]')
+                check(page.locator('[data-testid="decision-box"]').count() == 1,
+                      f"{tag} decisions: hovering the bbox answer keeps its box shown")
+                check(overflow(page) <= 0, f"{tag} decisions: no overflow with a picture")
+                page.screenshot(path=str(out / f"play-decisions-image-{wname}-{theme}.png"), full_page=True)
 
                 # OCR-VL, through intercepted responses (see the module docstring)
                 sent: list[dict] = []

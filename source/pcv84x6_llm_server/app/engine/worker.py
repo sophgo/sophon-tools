@@ -75,7 +75,7 @@ from .scheduler import (
 logger = logging.getLogger("worker")
 
 #: Kinds that get the auxiliary worker (no scheduler, no prefix cache).
-AUX_KINDS = ("embedding", "rerank", "asr", "ocr")
+AUX_KINDS = ("embedding", "rerank", "asr", "ocr", "decisions")
 
 #: Kinds served by ``op: generate`` -- the ones that run a Scheduler. Their
 #: difference is in what they are *for* (the API refuses to offer ``ocr_vl`` to
@@ -186,6 +186,13 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
     if kind == "mock":
         from .mock import MockAsrBackend, MockEmbedBackend, MockRerankBackend, MockOcrBackend
 
+        if model_kind == "decisions":
+            # Invents the answers but not the contract: the same refusals, the
+            # same response shape, distributions that sum to 1. The console
+            # developer and the API tests need that without an NPU.
+            from .mock import MockValenBackend
+
+            return MockValenBackend(model_id, context_length=context_length)
         if model_kind == "embedding":
             if is_vl_embedding(model_path):
                 from .mock import MockVlEmbedBackend
@@ -228,6 +235,14 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
     if kind == "native":
         from .aux_backend import AsrBackend, AuxEmbedBackend, AuxRerankBackend
 
+        if model_kind == "decisions":
+            # Valen-Decision (MYS-3181): a real NPU forward, but no decoder and
+            # no KV between requests, so it lives with the auxiliary engines
+            # rather than behind the scheduler.
+            from .valen import ValenBackend
+
+            return ValenBackend(model_path, config_path, model_id, lib_path=lib_path,
+                                dev_id=dev_id, max_queue=max_queue)
         if model_kind == "asr":
             return AsrBackend(model_path, config_path, model_id, lib_path=lib_path,
                               dev_id=dev_id, max_queue=max_queue)
@@ -817,6 +832,69 @@ async def handle_ocr_page(backend, msg: dict, write) -> None:
     })
 
 
+async def handle_decisions(backend, msg: dict, write) -> None:
+    """``op: decisions`` -> ``op: decisions_result``: Valen's typed answers.
+
+    The request is the official ``{input, questions}`` body, already validated
+    for shape by the API. What this op adds is the **media**: each
+    ``input_image``/``image_url`` part's bytes travel as ``_image_bytes`` (base64
+    over the socket, decoded here) instead of a path, because the API process is
+    the one that can read an upload while the worker is the one that has the
+    image preprocessor -- and a path would be a file the worker could be pointed
+    at by anything that can write it.
+
+    Nothing about the answer is invented here: the engine compiles the prompt,
+    submits the ``bbox_blocks`` mask and evaluates the heads, exactly as the
+    board acceptance did.
+    """
+    req_id = msg["req_id"]
+    request = msg.get("request")
+    if not isinstance(request, dict):
+        await write({"op": "error", "req_id": req_id, "kind": "invalid_request",
+                     "message": "request 必须是一个对象"})
+        return
+    images = msg.get("images") or []
+    if not isinstance(images, list) or not all(isinstance(i, str) for i in images):
+        await write({"op": "error", "req_id": req_id, "kind": "invalid_request",
+                     "message": "images 必须是 base64 字符串数组"})
+        return
+    try:
+        decoded = [base64.b64decode(item, validate=True) for item in images]
+    except (ValueError, TypeError) as exc:
+        await write({"op": "error", "req_id": req_id, "kind": "invalid_request",
+                     "message": f"图片不是合法的 base64：{exc}"})
+        return
+
+    # Splice the bytes onto the parts, in the order the prompt lays them out.
+    # The API does the same thing to *its* copy for the record, and both walk
+    # the request identically (see `_image_parts`), so a request with two
+    # pictures cannot pair the first blob with the second question.
+    from ..api.decisions import attach_images
+
+    try:
+        attach_images(request, decoded)
+    except ValueError as exc:
+        await write({"op": "error", "req_id": req_id, "kind": "invalid_request",
+                     "message": str(exc)})
+        return
+
+    try:
+        result = await backend.decisions(request)
+    except AuxBusy as exc:
+        await write({"op": "error", "req_id": req_id, "kind": "busy",
+                     "message": str(exc)})
+        return
+    except AuxRequestError as exc:
+        await write({"op": "error", "req_id": req_id, "kind": "invalid_request",
+                     "message": str(exc)})
+        return
+    except Exception as exc:  # engine, tokenizer or conversion failure
+        await write({"op": "error", "req_id": req_id, "kind": "server",
+                     "message": f"{type(exc).__name__}: {exc}"})
+        return
+    await write({"op": "decisions_result", "req_id": req_id, **result})
+
+
 def _line_payload(line, mode: str) -> dict:
     """One OCR line on the wire.
 
@@ -955,16 +1033,17 @@ async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sche
                 tasks.add(t)
                 t.add_done_callback(lambda _t, r=rid: (inflight.discard(r), tasks.discard(_t)))
             elif op in ("embed", "rerank", "transcribe", "transcribe_stream",
-                        "ocr", "detect_page", "ocr_page"):
+                        "ocr", "detect_page", "ocr_page", "decisions"):
                 # `detect_page` is the OCR model's layout half of mode "vl";
                 # `ocr_page` is the VLM's recognition half. They live on
                 # different workers because the two bmodels cannot share a
                 # process (docs/ocr-vl.md §6.1), and this table is where that
-                # split is stated.
+                # split is stated. `decisions` is Valen's one-shot surface
+                # (docs/valen-decision.md §7.5).
                 want = {"embed": "embedding", "rerank": "rerank",
                         "transcribe": "asr", "transcribe_stream": "asr",
                         "ocr": "ocr", "detect_page": "ocr",
-                        "ocr_page": "ocr_vl"}[op]
+                        "ocr_page": "ocr_vl", "decisions": "decisions"}[op]
                 if model_kind != want:
                     await write({"op": "error", "req_id": msg.get("req_id", ""),
                                  "kind": "invalid_request",
@@ -975,7 +1054,8 @@ async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sche
                            "transcribe": handle_transcribe,
                            "transcribe_stream": handle_transcribe_stream,
                            "ocr": handle_ocr, "detect_page": handle_detect_page,
-                           "ocr_page": handle_ocr_page}[op]
+                           "ocr_page": handle_ocr_page,
+                           "decisions": handle_decisions}[op]
                 # Streaming transcriptions join ``generate`` in the in-flight
                 # set: they are the other op that can run for minutes, and a
                 # worker shutdown has to know about them.

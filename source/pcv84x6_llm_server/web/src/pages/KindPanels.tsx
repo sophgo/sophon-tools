@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   api, fmtBytes, streamOpenAIChat,
+  type DecisionAnswer, type DecisionQuestion, type DecisionResult,
   type Model, type OcrResult, type TranscriptResult,
 } from '../api'
 import VlAnswer from '../components/VlAnswer'
@@ -699,6 +700,368 @@ export function OcrVlPanel({ model, picker }: PanelProps) {
             </div>
           )}
           {stats && <p className="note" style={{ marginTop: 'var(--s-3)' }} data-testid="vl-meta">{stats}</p>}
+        </div>
+      </div>
+    </>
+  )
+}
+
+// -- decisions (Valen) ------------------------------------------------------------
+
+/** A starting request, chosen to exercise all four question types in one
+ *  submission and to read like something a support desk would actually ask.
+ *  The image question is added by the panel only when a picture is attached. */
+const DECISION_TEXT_SAMPLE = 'I was charged twice for order 88213 and I want a refund, but keep the subscription active.'
+const DECISION_TEXT_QUESTIONS: DecisionQuestion[] = [
+  { name: 'refund', type: 'predicate', instructions: 'Is the customer asking for a refund?' },
+  { name: 'cancel', type: 'predicate', instructions: 'Is the customer cancelling the subscription?' },
+  {
+    name: 'intent', type: 'choice', instructions: "What is the customer's primary intent?",
+    choices: [
+      { value: 'billing', description: 'Payment, invoice or refund issues.' },
+      { value: 'delivery', description: 'Shipping, tracking or address issues.' },
+      { value: 'account', description: 'Login, profile or subscription changes.' },
+    ],
+  },
+  {
+    name: 'urgency', type: 'score', instructions: 'How urgent is this request?',
+    levels: [
+      { label: 'none', description: 'No time pressure.' },
+      { label: 'low', description: 'Can wait a week.' },
+      { label: 'high', description: 'Needs attention today.' },
+    ],
+  },
+]
+const DECISION_IMAGE_QUESTIONS: DecisionQuestion[] = [
+  { name: 'mug', type: 'bbox', instructions: 'The red mug.', image: 0 },
+  { name: 'has_mug', type: 'predicate', instructions: 'Is there a mug on the table?' },
+  {
+    name: 'scene_type', type: 'choice', instructions: 'What kind of scene is this?',
+    choices: [
+      { value: 'indoor', description: 'An indoor scene.' },
+      { value: 'outdoor', description: 'An outdoor scene.' },
+    ],
+  },
+]
+
+/** What an image submission starts from: the accepted case's *questions*.
+ *
+ *  `requests.json`'s `scene_box_and_checks` is a bare image and these three
+ *  questions. Sent that way the panel reproduces the acceptance exactly --
+ *  bbox [0.5612, 0.3938, 0.7542, 0.6521], has_mug 0.932143, IoU 1.0000,
+ *  scene_type indoor -- which is what a fresh install should show.
+ *
+ *  The panel also sends whatever text questions are in the list, and the
+ *  question set is part of the prompt: with the default four text questions
+ *  alongside, the same picture gives [0.5577, 0.3927, 0.7557, 0.6458] /
+ *  0.9356 (IoU 0.9475 vs the accepted box, Δprob 0.0035 -- well inside the
+ *  port's published tolerance of IoU 0.9 / 0.05). That is the model answering
+ *  the prompt it was given, not drift; the acceptance check in
+ *  `board_ui.py` compares against those tolerances rather than for equality,
+ *  and `bbox_sample.py` shows both shapes side by side.
+ */
+const DECISION_IMAGE_TEXT = ''
+
+const QUESTION_LABEL: Record<DecisionQuestion['type'], string> = {
+  predicate: '判断题', choice: '选择题', score: '评分题', bbox: '定位题',
+}
+
+/** One question row: name, type, instruction, and the candidates its type
+ *  needs. Editing is JSON-free on purpose -- a textarea holding the raw
+ *  contract would let the panel send something the panel cannot render. */
+function QuestionRow({ q, index, onChange, onRemove, disabled }: {
+  q: DecisionQuestion; index: number
+  onChange: (next: DecisionQuestion) => void
+  onRemove: () => void
+  disabled: boolean
+}) {
+  const patch = (fields: Record<string, unknown>) => onChange({ ...q, ...fields } as DecisionQuestion)
+  return (
+    <div className="decision-q" data-testid={`decision-q-${index}`}>
+      <div className="row" style={{ marginBottom: 'var(--s-2)' }}>
+        <input className="decision-name" value={q.name} disabled={disabled}
+               aria-label={`第 ${index + 1} 题的名字`}
+               data-testid={`decision-q-${index}-name`}
+               onChange={(e) => patch({ name: e.target.value })} />
+        <select value={q.type} disabled={disabled}
+                aria-label={`第 ${index + 1} 题的类型`}
+                data-testid={`decision-q-${index}-type`}
+                onChange={(e) => {
+                  const type = e.target.value as DecisionQuestion['type']
+                  // Switching type replaces the candidate list rather than
+                  // keeping another type's, which would fail the contract.
+                  const base = { name: q.name, type, instructions: q.instructions } as DecisionQuestion
+                  if (type === 'choice' && !('choices' in q)) {
+                    onChange({ ...base, type: 'choice', choices: [{ value: 'yes', description: 'Satisfies the question.' }] } as DecisionQuestion)
+                  } else if (type === 'score' && !('levels' in q)) {
+                    onChange({ ...base, type: 'score', levels: [{ label: 'low', description: 'Not urgent.' }, { label: 'high', description: 'Needs attention today.' }] } as DecisionQuestion)
+                  } else if (type === 'bbox') {
+                    onChange({ ...base, type: 'bbox', image: 0 } as DecisionQuestion)
+                  } else if (type === 'predicate') {
+                    onChange(base)
+                  } else {
+                    onChange({ ...q, type } as DecisionQuestion)
+                  }
+                }}>
+          {(['predicate', 'choice', 'score', 'bbox'] as const).map((t) => (
+            <option key={t} value={t}>{QUESTION_LABEL[t]}</option>
+          ))}
+        </select>
+        <input className="decision-instruction" value={q.instructions} disabled={disabled}
+               aria-label={`第 ${index + 1} 题的问法`}
+               data-testid={`decision-q-${index}-instructions`}
+               onChange={(e) => patch({ instructions: e.target.value })} />
+        <button className="btn ghost sm icon" title="移除这一题" aria-label={`移除第 ${index + 1} 题`}
+                disabled={disabled} onClick={onRemove}>×</button>
+      </div>
+      {q.type === 'choice' && (
+        <div className="decision-candidates">
+          {q.choices.map((c, j) => (
+            <div className="row" key={j}>
+              <input value={c.value} disabled={disabled} aria-label={`第 ${index + 1} 题候选 ${j + 1} 的值`}
+                     onChange={(e) => patch({ choices: q.choices.map((x, k) => k === j ? { ...x, value: e.target.value } : x) })} />
+              <input value={c.description} disabled={disabled} aria-label={`第 ${index + 1} 题候选 ${j + 1} 的说明`}
+                     onChange={(e) => patch({ choices: q.choices.map((x, k) => k === j ? { ...x, description: e.target.value } : x) })} />
+              <button className="btn ghost sm icon" aria-label={`移除候选 ${j + 1}`} disabled={disabled || q.choices.length <= 1}
+                      onClick={() => patch({ choices: q.choices.filter((_, k) => k !== j) })}>×</button>
+            </div>
+          ))}
+          <button className="btn ghost sm" disabled={disabled || q.choices.length >= 255}
+                  onClick={() => patch({ choices: [...q.choices, { value: `option${q.choices.length + 1}`, description: '' }] })}>
+            添加候选
+          </button>
+        </div>
+      )}
+      {q.type === 'score' && (
+        <div className="decision-candidates">
+          {q.levels.map((l, j) => (
+            <div className="row" key={j}>
+              <input value={l.label} disabled={disabled} aria-label={`第 ${index + 1} 题档位 ${j + 1} 的标签`}
+                     onChange={(e) => patch({ levels: q.levels.map((x, k) => k === j ? { ...x, label: e.target.value } : x) })} />
+              <input value={l.description} disabled={disabled} aria-label={`第 ${index + 1} 题档位 ${j + 1} 的说明`}
+                     onChange={(e) => patch({ levels: q.levels.map((x, k) => k === j ? { ...x, description: e.target.value } : x) })} />
+              <button className="btn ghost sm icon" aria-label={`移除档位 ${j + 1}`} disabled={disabled || q.levels.length <= 2}
+                      onClick={() => patch({ levels: q.levels.filter((_, k) => k !== j) })}>×</button>
+            </div>
+          ))}
+          <button className="btn ghost sm" disabled={disabled || q.levels.length >= 255}
+                  onClick={() => patch({ levels: [...q.levels, { label: `level${q.levels.length}`, description: '' }] })}>
+            添加档位
+          </button>
+        </div>
+      )}
+      {q.type === 'bbox' && (
+        <p className="note">定位题在这张图上给出一个框；一张图只能有一道定位题指向它。</p>
+      )}
+    </div>
+  )
+}
+
+/** One answer's figures: the numbers its type carries, drawn as bars where a
+ *  distribution exists and as a single figure where it does not. */
+function DecisionAnswerView({ answer, onFocusBox }: {
+  answer: DecisionAnswer
+  onFocusBox: (name: string | null) => void
+}) {
+  return (
+    <li className="decision-a" data-testid={`decision-answer-${answer.name}`}
+        onMouseEnter={() => answer.type === 'bbox' && onFocusBox(answer.name)}
+        onMouseLeave={() => answer.type === 'bbox' && onFocusBox(null)}>
+      <div className="row" style={{ marginBottom: 'var(--s-2)' }}>
+        <strong>{answer.name}</strong>
+        <span className="pill">{answer.type === 'predicate' ? '判断题' : QUESTION_LABEL[answer.type]}</span>
+        <div className="spacer" />
+        {answer.type === 'predicate' && (
+          <span className="mono" data-testid={`decision-value-${answer.name}`}>
+            概率 {(answer.probability * 100).toFixed(2)}%
+          </span>
+        )}
+        {answer.type === 'choice' && (
+          <span className="mono" data-testid={`decision-value-${answer.name}`}>
+            结论 {answer.choice} · 置信 {(answer.confidence * 100).toFixed(1)}%
+          </span>
+        )}
+        {answer.type === 'score' && (
+          <span className="mono" data-testid={`decision-value-${answer.name}`}>
+            期望分 {answer.score.toFixed(3)} · 置信 {(answer.confidence * 100).toFixed(1)}%
+          </span>
+        )}
+        {answer.type === 'bbox' && (
+          <span className="mono" data-testid={`decision-value-${answer.name}`}>
+            框 [{answer.bbox.map((v) => v.toFixed(3)).join(', ')}] · 置信 {(answer.confidence * 100).toFixed(1)}%
+          </span>
+        )}
+      </div>
+      {(answer.type === 'choice' || answer.type === 'score') && (
+        <ul className="decision-probs">
+          {answer.probabilities.map((p, i) => {
+            const label = 'label' in p ? p.label : String(p.value)
+            const winner = answer.type === 'choice' ? p.value === answer.choice : false
+            return (
+              <li key={i} className={winner ? 'on' : ''}>
+                <span className="decision-prob-label">{label}</span>
+                <span className="score-track" role="meter" aria-valuemin={0} aria-valuemax={1}
+                      aria-valuenow={p.probability}
+                      aria-label={`${label} 的概率 ${p.probability.toFixed(4)}`}>
+                  <span className="score-fill" style={{ width: `${Math.max(0.5, p.probability * 100)}%` }} />
+                </span>
+                <span className="score-val">{(p.probability * 100).toFixed(2)}%</span>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+      {answer.type === 'predicate' && (
+        <span className="score-track" role="meter" aria-valuemin={0} aria-valuemax={1}
+              aria-valuenow={answer.probability} aria-label={`概率 ${answer.probability.toFixed(4)}`}>
+          <span className="score-fill" style={{ width: `${Math.max(0.5, answer.probability * 100)}%` }} />
+        </span>
+      )}
+      {answer.type === 'bbox' && (
+        <p className="note">坐标是相对整张图的 0–1 比例；鼠标移到这一条会在图上高亮它。</p>
+      )}
+    </li>
+  )
+}
+
+export function DecisionsPanel({ model, picker }: PanelProps) {
+  const [text, setText] = useState(DECISION_TEXT_SAMPLE)
+  const [questions, setQuestions] = useState<DecisionQuestion[]>(DECISION_TEXT_QUESTIONS)
+  const [file, setFile] = useState<File | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [res, setRes] = useState<(DecisionResult & { took: number }) | null>(null)
+  const [focus, setFocus] = useState<string | null>(null)
+  const url = useObjectUrl(file)
+
+  const addQuestion = () => setQuestions((q) => [
+    ...q, { name: `q${q.length + 1}`, type: 'predicate', instructions: '' },
+  ])
+  const patchQuestion = (index: number, next: DecisionQuestion) =>
+    setQuestions((q) => q.map((x, i) => (i === index ? next : x)))
+
+  const run = async () => {
+    if (!model || busy) return
+    setBusy(true); setErr(''); setRes(null)
+    const t0 = performance.now()
+    try {
+      // The image questions are appended rather than merged into the editable
+      // list, so a text-only submission never carries a `bbox` question with no
+      // image to score -- which the API would refuse, correctly.
+      const asked: DecisionQuestion[] = [...questions]
+      if (file) asked.push(...DECISION_IMAGE_QUESTIONS)
+      let input: string | { role: 'user'; content: unknown[] }[] = text
+      if (file) {
+        const dataUrl = await readDataUrl(file)
+        input = [{ role: 'user', content: [
+          // A blank prompt sends no text part at all: the accepted image case
+          // is an image-only turn, and an empty text part is a *different*
+          // prompt (it costs a token) for no benefit.
+          ...(text.trim() ? [{ type: 'input_text', text }] : []),
+          { type: 'input_image', image_url: dataUrl },
+        ] }]
+      }
+      const r = await api.testDecisions({ model: model.id, input, questions: asked })
+      setRes({ ...r, took: since(t0) })
+    } catch (e) {
+      setErr(errText(e, '推理失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const boxes = res ? res.answers.filter((a): a is Extract<DecisionAnswer, { type: 'bbox' }> => a.type === 'bbox') : []
+  const shownBox = focus ? boxes.find((b) => b.name === focus) : boxes[0]
+
+  return (
+    <>
+      <div className="toolbar" data-testid="playground-toolbar">
+        {picker(busy)}
+        <div className="spacer" />
+        <RunButton busy={busy} disabled={!text.trim() && !file} onClick={() => void run()}
+                   label="提交" busyLabel="推理中…" testid="decision-run" />
+      </div>
+      {err && <p className="err-text" data-testid="panel-error">{err}</p>}
+      <div className="grid c2 panel-grid">
+        <div className="card">
+          <h2>输入</h2>
+          <label className="field">
+            文本
+            <textarea rows={4} value={text} disabled={busy} data-testid="decision-text"
+                      onChange={(e) => setText(e.target.value)} />
+          </label>
+          <FileDrop accept="image/png,image/jpeg,image/webp" file={file} disabled={busy}
+                    onFile={(f) => {
+                      setFile(f)
+                      setRes(null)
+                      // Choosing a file clears the sample prose, so the first
+                      // run reproduces the accepted image case (see
+                      // DECISION_IMAGE_TEXT). Typed text is left alone.
+                      if (f && text === DECISION_TEXT_SAMPLE) setText(DECISION_IMAGE_TEXT)
+                    }}
+                    hint="可选：加一张图片，会同时问出「图里有没有…」和「它在哪」"
+                    testid="decision-file">
+            {url && (
+              <div className="ocr-stage">
+                <img src={url} alt="待定位图片" />
+                {shownBox && (
+                  <svg viewBox="0 0 1 1" preserveAspectRatio="none"
+                       aria-label={`定位框 ${shownBox.bbox.join(', ')}`}
+                       data-testid="decision-box">
+                    <rect x={shownBox.bbox[0]} y={shownBox.bbox[1]}
+                          width={Math.max(0.001, shownBox.bbox[2] - shownBox.bbox[0])}
+                          height={Math.max(0.001, shownBox.bbox[3] - shownBox.bbox[1])}
+                          className="ocr-box on" />
+                  </svg>
+                )}
+              </div>
+            )}
+          </FileDrop>
+
+          <div className="row" style={{ marginTop: 'var(--s-4)', marginBottom: 'var(--s-2)' }}>
+            <h2 style={{ margin: 0 }}>问题（{questions.length + (file ? DECISION_IMAGE_QUESTIONS.length : 0)}）</h2>
+            <div className="spacer" />
+            <button className="btn ghost sm" disabled={busy || questions.length >= 64}
+                    data-testid="decision-add-question" onClick={addQuestion}>
+              添加问题
+            </button>
+          </div>
+          {questions.map((q, i) => (
+            <QuestionRow key={i} q={q} index={i} disabled={busy}
+                         onChange={(next) => patchQuestion(i, next)}
+                         onRemove={() => setQuestions((all) => all.filter((_, k) => k !== i))} />
+          ))}
+          {file && (
+            <p className="note" data-testid="decision-image-questions">
+              图片会额外问：{DECISION_IMAGE_QUESTIONS.map((q) => q.name).join('、')}
+              （一道定位题、一道判断题）。
+            </p>
+          )}
+        </div>
+        <div className="card" data-testid="decision-result">
+          <div className="row" style={{ marginBottom: 'var(--s-3)' }}>
+            <h2 style={{ margin: 0 }}>结果</h2>
+            <div className="spacer" />
+            {res && (
+              <span className="note" data-testid="decision-meta">
+                {res.usage.input_tokens} token · {res.internal_usage?.images ?? 0} 图 ·
+                worker {(res.internal_usage?.seconds ?? 0).toFixed(2)} s · 端到端 {res.took.toFixed(2)} s
+              </span>
+            )}
+          </div>
+          {res ? (
+            <ul className="decision-answers" data-testid="decision-answers">
+              {res.answers.map((a) => (
+                <DecisionAnswerView key={a.name} answer={a} onFocusBox={setFocus} />
+              ))}
+            </ul>
+          ) : (
+            <div className="empty">
+              <strong>还没有结果</strong>
+              题面、问法和候选都可以改。Valen 一次前向回答全部问题，
+              <em>不产生任何 token</em>：这不是一个会「说话」的模型，所以没有流式输出。
+            </div>
+          )}
         </div>
       </div>
     </>

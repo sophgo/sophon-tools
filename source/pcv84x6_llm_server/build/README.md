@@ -14,7 +14,7 @@
 | 源码仓库 | `sophgo/sophon-tools`（本仓库），子目录 `source/pcv84x6_llm_server` |
 | 源码提交 | 见 `build/source-commit.txt`（**源码提交 A**，即引擎与服务的可追溯来源） |
 | 固定产物提交 | **产物提交 B**：在 A 之上提交 `build/inputs/lib/libcv84x6_llm.so` 与 `build/inputs/SHA256SUMS` |
-| 服务版本 | `0.6.38`（唯一版本源 `app/__init__.py`，与 `web/package.json` / `package-lock.json` 同步） |
+| 服务版本 | `0.6.39`（唯一版本源 `app/__init__.py`，与 `web/package.json` / `package-lock.json` 同步） |
 | 构建方式 | `bash release.sh --project pcv84x6_llm_server`（见仓库根 `docker/`） |
 
 `build/source-commit.txt` 指向的是**真实构建源码**：从该提交在 CV84X6 板端执行

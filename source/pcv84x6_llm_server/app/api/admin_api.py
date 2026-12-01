@@ -1017,7 +1017,7 @@ async def model_catalog(request: Request, _=Depends(require_admin)):
     next poll picks the result up. An offline board gets no update information
     rather than a slow or broken catalogue page.
     """
-    from ..core.downloader import CATALOG, update_status
+    from ..core.downloader import CATALOG, REQUIRED_FILES, update_status
 
     mgr = request.app.state.models
     dm = request.app.state.downloads
@@ -1030,9 +1030,15 @@ async def model_catalog(request: Request, _=Depends(require_admin)):
 
     out = []
     for m in CATALOG:
-        row = dict(m, installed=m["id"] in on_disk and m["id"] not in active,
-                   downloading=m["id"] in active)
         info = on_disk.get(m["id"])
+        downloading = m["id"] in active
+        missing, invalid = [], []
+        if m["id"] in REQUIRED_FILES and not downloading:
+            directory = Path(info.path) if info else dm.models_root / m["id"]
+            if info is not None or directory.is_dir():
+                missing, invalid = await asyncio.to_thread(dm.check_catalog_bundle, m, directory)
+        row = dict(m, installed=info is not None and not downloading and not (missing or invalid),
+                   downloading=downloading, missing_files=missing or None, invalid_files=invalid or None)
         if row["installed"] and info is not None:
             status = update_status(m, Path(info.path), dm.flags)
             if status is not None:
@@ -1730,3 +1736,18 @@ async def console_chat_completions(body: ChatCompletionRequest, request: Request
     from . import openai_api
 
     return await openai_api.chat_completions(body, request, key_id="")
+
+
+@router.post("/test/decisions")
+async def console_decisions(request: Request, _=Depends(require_admin)):
+    """Valen's ``/v1/decisions``, driven by the console's own cookie.
+
+    Read from the request rather than typed as a pydantic body, exactly like
+    ``/api/test/ocr``: the body's contract is the *official* Valen one and its
+    validator is ``app.api.decisions`` (it reproduces ``valen_sdk.protocol``),
+    so a pydantic model here would be a second definition that could disagree
+    with the one the client's own error messages come from.
+    """
+    from . import openai_api
+
+    return await openai_api.decisions(request, key_id="")

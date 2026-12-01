@@ -9,6 +9,7 @@
 | `embedding` | WeMM-Embedding-2B（Qwen3.5 底座，图文，2048 维） | `POST /v1/embeddings` | [部署与输入契约](wemm-embedding.md) |
 | `rerank` | BGE-Reranker-v2-M3（XLM-R cross-encoder，一个 logit/对） | `POST /v1/rerank`、`POST /rerank` | LLM-TPU `models/Bge_Reranker_V2_M3` |
 | `asr` | Qwen3-ASR-1.7B / 0.6B（bf16，seq1024，13 token/秒） | `POST /v1/audio/transcriptions` | LLM-TPU `models/Qwen3_ASR` |
+| `decisions` | Valen-Decision-1.5-0.8B（一次前向答整组问题，**不产生 token**） | `POST /v1/decisions` | [移植与服务接入](valen-decision.md) |
 
 第四类 **`ocr`（PP-OCRv6 det+rec，`POST /v1/ocr`）** 有自己的文档：
 [`ocr.md`](ocr.md)。它与本文这三类的共同点（`kind` 判定、`--kind` worker、
@@ -24,7 +25,8 @@
 ## 类型从哪来
 
 `kind` 是 **bmodel 文件名**的属性，不是配置项：`qwen3-embedding*`、`qwen3-vl-embedding*`、`wemm-embedding*` → `embedding`，
-`bge-reranker*` → `rerank`，`qwen3-asr*` → `asr`，其余 → `chat`。同一个值出现在
+`bge-reranker*` → `rerank`，`qwen3-asr*` → `asr`，`paddleocr-vl*` → `ocr_vl`，
+`valen*` → `decisions`，其余 → `chat`。同一个值出现在
 `/api/models`、`/api/catalog`、`/v1/models`，并作为 `--kind` 写进 worker 命令行——
 所以重启后的进程接管也按它匹配：`--kind` 对不上的 worker 不会被当成"我们的"。
 

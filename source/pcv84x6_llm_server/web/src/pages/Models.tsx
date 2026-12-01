@@ -35,6 +35,10 @@ function specRows(m: Model): [string, string][] {
       return [['网络文件', `${m.bmodel_files?.length ?? 1} 个（检测 + 识别）`]]
     case 'ocr_vl':
       return [['上下文', ctx ? `${ctx} token` : '未知']]
+    case 'decisions':
+      // One forward answers the whole request: `context` is the prompt window,
+      // not a conversation length, and there is no output to cap.
+      return [['单次请求', ctx ? `≤ ${ctx} token` : '未知']]
   }
 }
 
@@ -373,6 +377,22 @@ export default function Models() {
                     </>
                   )}
                   <td style={{ whiteSpace: 'nowrap' }}>
+                    {/* Pieces a multi-file model is still missing. Shown next
+                        to the download button rather than only in the job log:
+                        a directory with the bmodel but no heads is exactly the
+                        state where "已下载" and "打不开" both look true. */}
+                    {!c.downloading && !dlActive.has(c.id) && c.missing_files?.length ? (
+                      <span className="note" data-testid={`catalog-missing-${c.id}`}
+                            style={{ display: 'block', marginBottom: 'var(--s-1)' }}>
+                        缺 {c.missing_files.join('、')}
+                      </span>
+                    ) : null}
+                    {!c.downloading && !dlActive.has(c.id) && c.invalid_files?.length ? (
+                      <span className="note" data-testid={`catalog-invalid-${c.id}`}
+                            style={{ display: 'block', marginBottom: 'var(--s-1)' }}>
+                        校验失败：{c.invalid_files.join('、')}
+                      </span>
+                    ) : null}
                     {/* Acquiring a model is a different task from running one,
                         so its per-row action is secondary: the only filled
                         button on this page belongs to a model's own card
