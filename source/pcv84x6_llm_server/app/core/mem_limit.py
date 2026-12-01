@@ -303,6 +303,11 @@ AUX_WORKING_BYTES = {
     "rerank": 128 * 1024 * 1024,
     "asr": 192 * 1024 * 1024,
     "ocr": 160 * 1024 * 1024,
+    # Valen-Decision (MYS-3181): 2048-row prefill graphs over a 1024-wide
+    # backbone, plus the [1,1,L,L] bf16 mask the port hands the graph (2048 x
+    # 2048 x 2 B = 8 MiB, on the device). Nothing is held between requests, so
+    # this is a working buffer like the four above rather than a session.
+    "decisions": 192 * 1024 * 1024,
     "default": 128 * 1024 * 1024,
 }
 

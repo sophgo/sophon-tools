@@ -92,7 +92,7 @@ rm -rf "$D/native/build" 2>/dev/null || true
 for required in qwen3_embedding/tokenizer.json bge_reranker_v2_m3/tokenizer.json \
                 qwen3_asr/tokenizer.json wemm_embedding/tokenizer.json \
                 wemm_embedding/embedding_config.json ppocr_v6/ppocr.json \
-                ppocr_v6/ppocr_keys_v1.txt; do
+                ppocr_v6/ppocr_keys_v1.txt valen_decision/tokenizer.json; do
   [ -f "$D/model-config/$required" ] || {
     echo "release tree is missing model-config/$required" >&2; exit 2; }
 done
@@ -115,6 +115,15 @@ mkdir -p "$D/tools/vl_embed"
 # package's own HTTP path. The latter must be inside the package to be runnable
 # against it, and it imports nothing outside the package's own app/ and vendor/.
 cp tools/vl_embed/service_check.py tools/vl_embed/package_http_matrix.py "$D/tools/vl_embed/"
+# The Valen executor (MYS-3181). `app/engine/valen.py` imports these modules by
+# their bare names from `<install>/tools/valen`, because that is how the board
+# acceptance invoked them and running the same files is the point: the service
+# answers with the code the cross-check validated, not a copy of it. Only the
+# runtime half ships -- the conversion and reference tools need tpu-mlir, torch
+# or valen-sdk, none of which is on a board.
+mkdir -p "$D/tools/valen"
+cp tools/valen/run_valen.py tools/valen/request.py tools/valen/valen_mask.py \
+   tools/valen/valen_heads.py tools/valen/package_model.py "$D/tools/valen/"
 
 # Vendor wheels target the BOARD's interpreter (cp310/aarch64), never the build
 # host's. The unified sophon-tools image ships python3.8 + pip 20.0.2, which

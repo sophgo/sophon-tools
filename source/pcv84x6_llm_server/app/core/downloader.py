@@ -32,8 +32,10 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -165,6 +167,51 @@ EMBED_FAMILY = "qwen3-embedding-0.6b"
 # 32k/128k builds are the same weights. A seq2048 bmodel an operator drops into
 # the models directory by hand still scans, loads and serves -- being absent
 # from this download list is a catalogue decision, not an engine restriction.
+def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
+    """Pieces a finished download failed to place, for either transport.
+
+    The digest check proves the *bytes* are right; this proves the *set* is
+    whole. They are different questions and the second one is what a retry
+    needs: a job that installed two of three files downloaded everything
+    correctly and still left a model that cannot load.
+    """
+    if not model_id:
+        return []
+    entry = catalog_entry(model_id)
+    if entry is None:
+        return []
+    return missing_required(model_id, directory)
+
+
+#: What a catalogue entry needs on disk before it counts as installed, beyond
+#: the bmodel the scanner already requires. Keyed by catalogue id; a path is
+#: relative to ``models/<id>/``. This is the "three pieces or none" rule for a
+#: model whose artifacts are not interchangeable with a bare bmodel: Valen
+#: without ``heads.npz`` maps 1.6 GB of weights and then has nothing to read the
+#: decision out of, and without its tokenizer it cannot build the prompt.
+#:
+#: Declared here rather than derived from ``files`` because the *presence*
+#: question is asked by the console and the load path, which see a directory,
+#: not a job. ``tests/test_downloader.py`` pins that every entry with a
+#: ``required_files`` list also declares matching ``install_as`` paths, so the
+#: two cannot disagree about where a file lands.
+REQUIRED_FILES: dict[str, tuple[str, ...]] = {
+    "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
+}
+
+
+def missing_required(model_id: str, directory: Path) -> list[str]:
+    """Which of ``model_id``'s required pieces are absent from ``directory``.
+
+    Empty for every catalogue entry that only needs its bmodel -- which is all
+    of them but Valen. Returned rather than raised so both the catalogue row and
+    the load refusal can say what is missing instead of "not installed".
+    """
+    required = REQUIRED_FILES.get(model_id) or ()
+    root = Path(directory)
+    return [rel for rel in required if not (root / rel).is_file()]
+
+
 CATALOG: list[dict] = [
     {
         "id": "qwen3.6-35b-a3b-128k",
@@ -477,6 +524,69 @@ CATALOG: list[dict] = [
         # No KV snapshots: the engine owns one KV cache and cannot copy it out.
         "prefix_cache": False,
     },
+    # Valen-Decision-1.5-0.8B (MYS-3181): a decision model, not a generative
+    # one -- one forward answers the whole request and it emits no tokens, which
+    # is why its kind is ``decisions`` and its route is /v1/decisions.
+    #
+    # Three files, and all three are load-bearing: the bmodel is the backbone,
+    # ``heads.npz`` is the Mixer/Grounding pair that turns hidden rows into
+    # answers, and ``tokenizer.json`` is the checkpoint's own (its merge table
+    # and pretokenizer differ from qwen3_5's, which tokenises combining marks
+    # into different ids). A directory holding only the bmodel maps 1.6 GB and
+    # then cannot answer anything, so ``REQUIRED_FILES`` is what makes the
+    # console say "installed" and the load refuse with the missing name.
+    #
+    # ``dfss`` on a set entry is its *first* file; ``catalog_files`` expands the
+    # row into ``files`` so one click installs all three. Each file declares
+    # ``install_as`` because the layout on disk is the one a worker loads, not
+    # the one DFSS happens to store: the heads sit beside the bmodel and the
+    # tokenizer under ``config/`` (``ModelManager.config_dir_for`` looks there
+    # first). Addresses and digests were回下载核验 by the lead; the MD5s are the
+    # same values DFSS's own ``.md5`` sidecars carry.
+    {
+        "id": "valen-decision-1.5-0.8b",
+        "kind": "decisions",
+        "title": "Valen-Decision-1.5-0.8B 决策模型 (bf16, seq2048, 视觉 + 决策头，不产生 token)",
+        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
+                "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
+        "files": [
+            {
+                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
+                        "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
+                "md5": "0f875663c912fc575b5358493cd19ab2",
+                "size_bytes": 1715707904,
+                # No ``dflag``: this build is not published behind a download
+                # tag, so the fixed address *is* the current file. An entry
+                # without tags is deliberately never offered "有新版本" -- see
+                # ``update_status``, which needs a tag to answer at all.
+            },
+            {
+                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
+                        "valen-decision-1.5-0.8b/e079395f/heads.npz",
+                "md5": "cf93a8b3f10b91f5a31321282bfc4149",
+                "size_bytes": 17927586,
+                "install_as": "heads.npz",
+            },
+            {
+                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
+                        "valen-decision-1.5-0.8b/e079395f/tokenizer.json",
+                "md5": "4010c9c068169f29bca5d89c5d8e967c",
+                "size_bytes": 19989325,
+                "install_as": "config/tokenizer.json",
+            },
+        ],
+        "required_files": list(REQUIRED_FILES["valen-decision-1.5-0.8b"]),
+        # The sums of the three files above, so the disk check and the console's
+        # "已下载 / 总计" bar mean what they mean elsewhere. This is *not* the
+        # model's device footprint: loading it takes 1.6 GB of NPU plus a
+        # working buffer (mem_limit.AUX_WORKING_BYTES["decisions"]).
+        "size_bytes": 1715707904 + 17927586 + 19989325,
+        "vision": True,
+        "verified": True,
+        "context": 2048,
+        # No KV between requests at all: one prefill, one answer.
+        "prefix_cache": False,
+    },
 ]
 
 
@@ -497,7 +607,7 @@ def _safe_name(name: str) -> str:
 
 
 def _clean_file_set(files: list[dict], first: str) -> list[dict]:
-    """Normalise a ``files`` list into ``{target, name, size_bytes, md5, dflag}``.
+    """Normalise a ``files`` list into ``{target, name, size_bytes, md5, dflag, install_as}``.
 
     One shape for both transports: ``dfss`` and ``url`` entries name their
     location with the same key here, because everything downstream (the digest
@@ -507,6 +617,15 @@ def _clean_file_set(files: list[dict], first: str) -> list[dict]:
     ``dflag`` is carried through rather than resolved here: whether a tag can be
     used is only knowable at download time (the index may have moved, the tool
     may be too old), and each file falls back to its ``target`` on its own.
+
+    ``install_as`` is the path *inside the model directory* the artifact belongs
+    at, when that is not simply its own file name (MYS-3181). A model whose
+    pieces are not all flat -- Valen ships a bmodel, ``heads.npz`` and
+    ``config/tokenizer.json`` -- would otherwise install its tokenizer beside
+    the bmodel, where ``ModelManager.config_dir_for`` never looks, and the
+    worker would refuse to load a model the console had just reported installed.
+    It is relative and validated here: a downloaded file must never be able to
+    name a path outside ``models/<id>/``, because the target comes from a URL.
     """
     cleaned = []
     for entry in files:
@@ -518,14 +637,48 @@ def _clean_file_set(files: list[dict], first: str) -> list[dict]:
             raise ValueError(f"地址里没有文件名：{target}")
         cleaned.append({
             "target": target,
+            # ``dfss`` is kept beside ``target`` because it is the spelling the
+            # download API and the catalogue tests read; ``target`` is what the
+            # transport uses. Two names for one address is redundant but not
+            # ambiguous: they are assigned from the same value here and nothing
+            # downstream rewrites either.
+            "dfss": target,
             "name": name,
             "size_bytes": int(entry.get("size_bytes") or 0),
             "md5": (entry.get("md5") or "").lower() or None,
             "dflag": (str(entry.get("dflag") or "").strip() or None),
+            "install_as": _relative_install_path(entry.get("install_as"), name),
         })
     if not cleaned:
         raise ValueError("files 不能是空数组")
     return cleaned
+
+
+def _relative_install_path(value, name: str) -> str | None:
+    """A validated path inside a model directory, or ``None`` when unset.
+
+    ``None`` -- not ``name`` -- because an undeclared file lands under *the name
+    that arrived*, which a download tag may change: a tag serving
+    ``real-name.bmodel`` for a catalogue entry that guessed another name must
+    install the file it actually got. Freezing the guessed name here would make
+    every tag-driven rename install the old name (caught by
+    ``tests/test_dflag.py``).
+
+    Absolute paths, ``..`` segments and empty results are refused rather than
+    sanitised: this string decides where downloaded bytes land, and a "cleaned
+    up" traversal is a path nobody can predict from reading the catalogue.
+    """
+    if not value:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"install_as 必须是字符串，收到 {type(value).__name__}")
+    raw = value.replace("\\", "/")
+    if raw.startswith("/") or (len(raw) > 1 and raw[1] == ":"):
+        raise ValueError(f"install_as 不能是绝对路径：{value!r}")
+    parts = [part for part in raw.split("/") if part and part != "."]
+    if not parts or any(part == ".." for part in parts):
+        raise ValueError(f"install_as 必须是模型目录内的相对路径：{value!r}")
+    return "/".join(parts)
 
 
 def catalog_entry(model_id: str) -> dict | None:
@@ -572,14 +725,24 @@ def catalog_file_set(entry: dict) -> list[dict]:
     A single-file entry is a one-element list. This is the shape the downloader
     and the update path both work in, so "one model, N files" has exactly one
     representation regardless of how the catalogue spells it.
+
+    Normalised through :func:`_clean_file_set` -- the same function the download
+    API applies to a caller's own list -- so a catalogue entry cannot carry a
+    file whose ``name`` is missing or whose ``install_as`` escapes the model
+    directory. That is not a tidiness point: ``install_as`` decides where
+    downloaded bytes land, and before this the expansion handed raw dicts to the
+    downloader, which reads ``entry["name"]``.
     """
     if entry.get("files"):
-        files = [dict(f) for f in entry["files"]]
-        for f in files:
-            f.setdefault("dfss", f.get("url"))
-        return files
-    return [{"dfss": entry.get("dfss"), "dflag": entry.get("dflag"),
-             "md5": entry.get("md5"), "size_bytes": entry.get("size_bytes") or 0}]
+        files = [dict(f, dfss=f.get("dfss") or f.get("url"))
+                 for f in entry["files"]]
+        for item in files:
+            item.setdefault("dflag", None)
+        return _clean_file_set(files, entry.get("dfss") or "")
+    return _clean_file_set([{"dfss": entry.get("dfss"), "dflag": entry.get("dflag"),
+                             "md5": entry.get("md5"),
+                             "size_bytes": entry.get("size_bytes") or 0}],
+                           entry.get("dfss") or "")
 
 
 # -- dfss download tags (``--dflag``) ---------------------------------------
@@ -855,6 +1018,10 @@ def update_status(entry: dict, model_dir: Path | None,
         "update_available": bool(stale),
         "missing_files": stale,
     }
+
+
+def _file_stamp(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _md5_file(path: Path, chunk: int = 1 << 20) -> str:
@@ -1677,6 +1844,8 @@ class DownloadManager:
         # the manager's lifetime and its dfss interpreter; the catalogue route
         # reads it, and the update route refreshes it.
         self.flags = DfssFlags()
+        self._catalog_lock = threading.Lock()
+        self._catalog_digests: dict[Path, tuple[tuple[int, ...], str]] = {}
         #: Called with the model id once a job has changed what is in
         #: ``models/<id>/``. The model manager uses it to re-scan, because an
         #: update renames the file: without it a load in the window between the
@@ -1689,6 +1858,37 @@ class DownloadManager:
         # under a name nothing loads.
         self._recover_backups()
         self._clear_stale_staging()
+
+    def check_catalog_bundle(self, entry: dict, directory: Path) -> tuple[list[str], list[str]]:
+        """Check the pinned bundle on disk. Call from a worker thread."""
+        missing = []
+        invalid = []
+        # Concurrent polls share the first hash. Later polls only stat the files.
+        with self._catalog_lock:
+            for item in catalog_file_set(entry):
+                name = item["install_as"] or item["name"]
+                path = directory / name
+                try:
+                    st = path.stat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != item["size_bytes"]:
+                        invalid.append(name)
+                        continue
+                    stamp = _file_stamp(st)
+                    cached = self._catalog_digests.get(path)
+                    if cached is None or cached[0] != stamp:
+                        digest = _md5_file(path)
+                        if _file_stamp(path.stat()) != stamp:
+                            invalid.append(name)
+                            continue
+                        cached = (stamp, digest)
+                        self._catalog_digests[path] = cached
+                    if cached[1] != item["md5"]:
+                        invalid.append(name)
+                except FileNotFoundError:
+                    missing.append(name)
+                except OSError:
+                    invalid.append(name)
+        return missing, invalid
 
     def _recover_backups(self) -> None:
         """Restore every ``.bak`` whose destination is missing.
@@ -1739,7 +1939,8 @@ class DownloadManager:
         """Move a completed download into ``models/<name>/`` and return its path."""
         dest_dir = self.models_root / job.name
         dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / produced.name
+        dest = dest_dir / _install_relpath(job, produced)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         _stage_beside(produced, part)
         try:
@@ -1835,7 +2036,11 @@ class DownloadManager:
         seen: set[Path] = set()
         try:
             for produced in fetched:
-                dest = dest_dir / produced.name
+                # Where this artifact belongs, which is not always its own name:
+                # a tokenizer that goes in ``config/`` must land there or the
+                # model installs and then refuses to load (see _clean_file_set).
+                dest = dest_dir / _install_relpath(job, produced)
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 if dest in seen:
                     # Two parts for one destination would install in whatever
                     # order the renames happened to run.
@@ -2132,18 +2337,25 @@ class DownloadManager:
             replaced = await asyncio.to_thread(
                 self._install_set, job,
                 [staging / entry["name"] for entry in wanted])
+            left = install_incomplete(job.name, self.models_root / job.name)
+            if left:
+                job.state = "error"
+                job.message = (f"下载完成但缺少 {'、'.join(left)}；"
+                               f"models/{job.name} 不能加载，请重试下载")
+                return
             job.state = "done"
             job.message = (f"已保存到 models/{job.name}"
                            if len(wanted) == 1
                            else f"已下载 {len(wanted)} 个文件到 models/{job.name}")
             if replaced:
                 job.message += f"；已替换旧文件 {'、'.join(sorted(replaced))}"
-                if self.on_installed is not None:
-                    try:
-                        self.on_installed(job.name)
-                    except Exception:  # noqa: BLE001 - a rescan must not fail the job
-                        logger.exception("rescan of %s after its download failed",
-                                         job.name)
+            # Always: a first install is a directory the manager has not seen.
+            if self.on_installed is not None:
+                try:
+                    self.on_installed(job.name)
+                except Exception:  # noqa: BLE001 - a rescan must not fail the job
+                    logger.exception("rescan of %s after its download failed",
+                                     job.name)
         except asyncio.CancelledError:
             job.state = "cancelled"
             raise
@@ -2351,6 +2563,16 @@ class DownloadManager:
             # and the console went on reporting an update that had just been
             # downloaded.
             replaced = await asyncio.to_thread(self._install_set, job, fetched)
+            left = install_incomplete(job.name, self.models_root / job.name)
+            if left:
+                # Downloaded and verified, but the set is not a model: say which
+                # pieces are missing rather than "done". The directory keeps
+                # what did arrive, so the operator's retry only has to fetch
+                # nothing new -- but nothing here may claim it is installed.
+                job.state = "error"
+                job.message = (f"下载完成但缺少 {'、'.join(left)}；"
+                               f"models/{job.name} 不能加载，请重试下载")
+                return
             job.state = "done"
             base = (f"已下载到 models/{job.name}"
                     if len(wanted) == 1
@@ -2358,9 +2580,13 @@ class DownloadManager:
             job.message = base + notes
             if replaced:
                 job.message += f"；已替换旧文件 {'、'.join(sorted(replaced))}"
-            # The directory's bmodels may have changed name, so the manager's
-            # file list for it is stale -- same reason as after an upgrade.
-            if replaced and self.on_installed is not None:
+            # Always, not only after a replacement: a *first* install creates a
+            # directory the manager has never seen, and without this its scan
+            # list does not contain the model until the next background
+            # refresh. The catalogue's `installed` is computed from that list,
+            # so right after a download the console answered installed=false --
+            # observed on 10184 with the real 1.75 GB transfer (MYS-3181).
+            if self.on_installed is not None:
                 try:
                     self.on_installed(job.name)
                 except Exception:  # noqa: BLE001 - a rescan must not fail the job
@@ -2397,6 +2623,23 @@ class DownloadManager:
             except (asyncio.CancelledError, Exception):
                 pass
         self._tasks.clear()
+
+
+def _install_relpath(job: "DownloadJob", produced: Path) -> str:
+    """Where this fetched file goes inside ``models/<job.name>/``.
+
+    Usually its own name. A model whose pieces are not all flat declares an
+    ``install_as`` per file (Valen: ``config/tokenizer.json``), and that is what
+    ``_clean_file_set`` validated. A file whose name no longer matches any entry
+    -- a download tag served a build this release had not heard of -- falls back
+    to its own name, which is the only safe guess left.
+    """
+    for entry in job.files or ():
+        if entry.get("name") == produced.name:
+            # ``install_as`` is only meaningful for a file whose destination is
+            # not its own name; unset means "wherever it arrived".
+            return entry.get("install_as") or produced.name
+    return produced.name
 
 
 def _stage_beside(produced: Path, part: Path) -> None:

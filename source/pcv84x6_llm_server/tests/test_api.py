@@ -308,6 +308,8 @@ def test_catalog_lists_the_release_models(client):
         # Not chat (it cannot hold a conversation) and not `ocr` (that kind is
         # the det+rec pair behind /v1/ocr); see tests/test_model_kind_ocr_vl.py.
         "paddleocr-vl-1.5",
+        # MYS-3181: Valen-Decision. Its own kind because it emits no tokens.
+        "valen-decision-1.5-0.8b",
     }
     assert aux["qwen3-embedding-0.6b"]["kind"] == "embedding"
     assert aux["qwen3-embedding-0.6b-seq512"]["kind"] == "embedding"
@@ -316,6 +318,7 @@ def test_catalog_lists_the_release_models(client):
     assert aux["qwen3-asr-1.7b"]["kind"] == "asr"
     assert aux["ppocrv6-medium"]["kind"] == "ocr"
     assert aux["paddleocr-vl-1.5"]["kind"] == "ocr_vl"
+    assert aux["valen-decision-1.5-0.8b"]["kind"] == "decisions"
     assert aux["paddleocr-vl-1.5"]["dfss"].startswith(
         "open@sophgo.com:/tools/cv84x6_llm_server/")
     assert aux["paddleocr-vl-1.5"]["verified"] is True

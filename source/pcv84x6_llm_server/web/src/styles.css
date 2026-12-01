@@ -1203,6 +1203,34 @@ tbody tr.selected td { background: var(--accent-soft); }
 .score-val { font-size: var(--t-xs); font-variant-numeric: tabular-nums; font-weight: 600; min-width: 48px; text-align: right; }
 .score-src { color: var(--faint); white-space: nowrap; line-height: 1.9; }
 
+/* Decisions (Valen): questions on the left, one figure block per answer on the
+   right. A question row is name + type + instruction; candidates hang under it
+   indented by the name column, so a four-question request still reads as four
+   things rather than one wall. */
+.decision-q {
+  padding: var(--s-3) 0; border-top: 1px solid var(--line);
+}
+.decision-q:first-of-type { border-top: 0; }
+.decision-q .row { gap: var(--s-2); }
+.decision-name {
+  width: 128px; flex: none; font-family: var(--mono); font-size: var(--t-sm);
+}
+.decision-instruction { flex: 1; min-width: 0; }
+.decision-candidates {
+  display: flex; flex-direction: column; gap: var(--s-1);
+  padding-left: var(--s-4); margin-bottom: var(--s-2);
+}
+.decision-candidates .row input:first-child { width: 128px; flex: none; }
+.decision-candidates .row input:nth-child(2) { flex: 1; min-width: 0; }
+.decision-answers { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-4); }
+.decision-a { padding-bottom: var(--s-3); border-bottom: 1px solid var(--line); }
+.decision-a:last-child { border-bottom: 0; padding-bottom: 0; }
+.decision-probs { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-1); }
+.decision-probs li { display: grid; grid-template-columns: minmax(72px, 128px) minmax(0, 1fr) 64px; gap: var(--s-2); align-items: center; }
+.decision-prob-label { font-size: var(--t-sm); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.decision-probs li.on .decision-prob-label { color: var(--text); font-weight: 600; }
+.decision-probs li.on .score-fill { background: var(--accent); }
+
 /* Transcript: the text is the result; the timeline locates it in the audio. */
 .transcript {
   margin: 0 0 var(--s-2); font-size: var(--t-md); line-height: 1.7;

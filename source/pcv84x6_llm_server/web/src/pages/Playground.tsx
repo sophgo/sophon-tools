@@ -3,7 +3,7 @@ import PageSkeleton from '../components/Skeleton'
 import { api, kindOf, streamChat, type ChatMessage, type Model, type ModelKind } from '../api'
 import Markdown, { splitThinking } from '../components/Markdown'
 import { KIND_LABEL } from '../components/kinds'
-import { AsrPanel, EmbeddingPanel, OcrPanel, OcrVlPanel, RerankPanel } from './KindPanels'
+import { AsrPanel, DecisionsPanel, EmbeddingPanel, OcrPanel, OcrVlPanel, RerankPanel } from './KindPanels'
 
 type Msg = {
   role: 'user' | 'assistant'
@@ -52,7 +52,7 @@ function buildMessages(history: Msg[], prompt: string, images: string[]): ChatMe
 const MODEL_KEY = 'cv84x6.playground.model'
 
 /** The order kinds are listed in the model picker, and what each tests. */
-const KIND_ORDER: ModelKind[] = ['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl']
+const KIND_ORDER: ModelKind[] = ['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl', 'decisions']
 
 const KIND_SUB: Record<ModelKind, string> = {
   chat: '用页面里的对话框验证模型是否正常：流式输出，并显示速度与缓存命中。',
@@ -61,6 +61,7 @@ const KIND_SUB: Record<ModelKind, string> = {
   asr: '上传一段音频，查看转写文本和分段时间轴，点击分段可以从该处播放。',
   ocr: '上传一张图片，查看逐行识别结果；检测框画在原图上。',
   ocr_vl: '上传一张图片并选择任务（文字、表格、公式、图表），识别结果流式输出。',
+  decisions: '一次前向回答整组问题：判断题、选择题、评分题各给概率，定位题在图上画出框。不产生 token，也不是对话模型。',
 }
 
 /** The test page: one model picker, and the panel for that model's kind.
@@ -100,7 +101,7 @@ export default function Playground() {
     return (
       <>
         <h1>对话测试</h1>
-        <p className="sub">在页面里直接测试已加载的模型：对话、向量、重排序、语音识别与 OCR。</p>
+        <p className="sub">在页面里直接测试已加载的模型：对话、向量、重排序、语音识别、OCR 与决策。</p>
         <div className="card" data-testid="playground-empty"><div className="empty">
           <strong>还没有已加载的模型</strong>
           这个页面只列出正在服务的模型。先到「模型」页对应类型的页签里点「加载」，
@@ -140,6 +141,7 @@ export default function Playground() {
         {kind === 'asr' && <AsrPanel key="asr" {...props} />}
         {kind === 'ocr' && <OcrPanel key="ocr" {...props} />}
         {kind === 'ocr_vl' && <OcrVlPanel key="ocr_vl" {...props} />}
+        {kind === 'decisions' && <DecisionsPanel key="decisions" {...props} />}
       </div>
     </>
   )

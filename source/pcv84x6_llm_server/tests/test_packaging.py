@@ -127,6 +127,10 @@ def test_the_ocr_prerequisites_are_vendored_or_borrowed_explicitly():
     # And the model config the OCR worker reads.
     assert "ppocr_v6/ppocr.json" in src
     assert "ppocr_v6/ppocr_keys_v1.txt" in src
+    # Valen's own tokenizer (MYS-3181): the decisions kind must not fall back to
+    # the chat vocabulary, whose merge table tokenises combining marks
+    # differently -- a wrong tokenizer answers a different question silently.
+    assert "valen_decision/tokenizer.json" in src
     # OpenCV must not be vendored: a ``pip install --target "$D/vendor"`` of it
     # would mean somebody reversed the decision above. Tested on the commands,
     # not on the word -- the comment above explains the policy and necessarily

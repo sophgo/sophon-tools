@@ -63,12 +63,20 @@ def smart_resize(height, width, factor=32, min_pixels=65536, max_pixels=1638400)
     return hb, wb
 
 
+def _image_size(source):
+    """``(width, height)`` of an image given as a path *or* as its bytes."""
+    from PIL import Image
+    import io
+
+    stream = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+    with Image.open(stream) as image:
+        return image.size
+
+
 def image_token_count(path, patch_size=16, merge_size=2,
                       min_pixels=65536, max_pixels=1638400):
     """How many <|image_pad|> tokens the processor will emit for this image."""
-    from PIL import Image
-    with Image.open(path) as image:
-        width, height = image.size
+    width, height = _image_size(path)
     resized_h, resized_w = smart_resize(height, width, patch_size * merge_size,
                                         min_pixels, max_pixels)
     return (resized_h // patch_size) * (resized_w // patch_size) // (merge_size ** 2)
@@ -83,9 +91,7 @@ def image_media(path, patch_size=16, merge_size=2, grid=None,
     the grid the Grounding head scores. The `<|image_pad|>` count is
     `t * rows * cols`, so a request's prompt length follows from its own media.
     """
-    from PIL import Image
-    with Image.open(path) as image:
-        width, height = image.size
+    width, height = _image_size(path)
     resized_h, resized_w = smart_resize(height, width, patch_size * merge_size,
                                         min_pixels, max_pixels)
     if grid is None:

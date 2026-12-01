@@ -42,6 +42,12 @@ AUX_MODELS = {
         "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
         "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel",
     ],
+    # Valen-Decision (MYS-3181). The `valen` prefix is what makes this a
+    # `decisions` model rather than a chat one -- see docs/valen-decision.md
+    # §7.5.1. The mock engine serves it without any NPU.
+    "valen-decision-1.5-0.8b": [
+        "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic.bmodel",
+    ],
 }
 
 

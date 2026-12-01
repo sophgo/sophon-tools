@@ -31,7 +31,7 @@ MODEL_EXTS = (".bmodel",)
 #:
 #: ``chat`` is the default because every build this service shipped before the
 #: auxiliary models existed is one.
-KINDS = ("chat", "embedding", "rerank", "asr", "ocr", "ocr_vl")
+KINDS = ("chat", "embedding", "rerank", "asr", "ocr", "ocr_vl", "decisions")
 
 #: (bmodel file-name prefix, kind), matched against the lowercased name. The two
 #: spellings of each name are listed because dfss and our own builds disagree on
@@ -72,6 +72,22 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
     # model. ``tests/test_model_kind.py`` pins it.
     ("ppdoclayout", "ocr"),
     ("pp-doclayout", "ocr"),
+    # Valen-Decision (MYS-3181). Not a `chat` model in any sense: one forward
+    # answers the whole request and never emits a token (``output_tokens`` is
+    # always 0), so offering it on /v1/chat/completions would be a model that
+    # answers every prompt with an empty string. Its own kind is what gives it
+    # its own route and its own console panel.
+    #
+    # The name has to *start* with ``valen``: the compiler emits the file as
+    # ``model_bf16_seq2048_…bmodel``, which matches no prefix here and would
+    # silently fall through to ``chat``. ``tools/valen/package_model.py``
+    # renames it on the way into a model directory, and the requirement is
+    # stated in ``docs/valen-decision.md`` §7.5.1 next to that command.
+    # The bmodel and the two heads are the same model in three files, and DFSS
+    # serves them all under one directory, so the *directory* name carries the
+    # prefix -- not each file's name (``heads.npz`` is not a ``valen*`` file, and
+    # it must still say "this is what a decisions model is made of").
+    ("valen", "decisions"),
 )
 
 #: The kinds the idle machinery manages when a model has no per-model entry of
@@ -90,7 +106,13 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
 #: chat included, can be put under the same machinery individually through
 #: ``model_settings[<id>]``; ``effective_idle_minutes`` and
 #: ``effective_auto_load`` are the two functions that decide which applies.
-AUX_KINDS = ("embedding", "rerank", "asr", "ocr")
+#:
+#: ``decisions`` (Valen) is in because the engine holds no decoder: one forward
+#: per request, no KV, and the bmodel is 1.6 GB of weights that take ~2 s to
+#: map. Keeping it resident "just in case" is the wrong default on a board whose
+#: scarce resource is device memory, which is the same argument ``embedding``
+#: and ``rerank`` are here for.
+AUX_KINDS = ("embedding", "rerank", "asr", "ocr", "decisions")
 
 #: The kinds an agent may be configured with, and the kinds the knowledge base
 #: may answer a question with.
@@ -119,6 +141,7 @@ _KIND_LABEL = {
     "ocr": "OCR",
     "ocr_vl": "OCR-VL",
     "chat": "对话",
+    "decisions": "决策（decisions）",
 }
 
 #: Where each kind's tokenizer/processor config lives inside the install tree.
@@ -138,6 +161,13 @@ KIND_CONFIG_DIRS: dict[str, str] = {
     # marker is tokenizer.json: the worker renders the prompt and tokenises with
     # this model's own vocabulary, both of which live in that file.
     "ocr_vl": "paddleocr_vl_1_5",
+    # Valen-Decision's tokenizer (MYS-3181). The checkpoint ships its own
+    # ``tokenizer.json``: the vocabulary is Qwen3.5's, but the pretokenizer and
+    # the merge table are a different revision, so tokenising Valen's prompt
+    # with ``qwen3_5``'s copy is *not* the same prompt. Only the tokenizer is
+    # needed -- the prompt layout, the block mask and the two decision heads are
+    # code (``tools/valen``), not configuration.
+    "decisions": "valen_decision",
 }
 
 
@@ -395,7 +425,12 @@ def read_bmodel_meta(path: Path) -> dict:
     for part in name.split("_"):
         if part.startswith("seq") and part[3:].isdigit():
             meta["context_length"] = int(part[3:])
-    meta["supports_vision"] = is_vl_embedding(name) or any(k in name for k in ("vl", "vit", "vision"))
+    # Valen carries its vision tower in the same bmodel (one backbone, one vit),
+    # so there is no ``vl``/``vit`` in the file name for the substring test
+    # below to find -- the kind is what says it takes images (MYS-3181).
+    meta["supports_vision"] = (kind_of_bmodel(name) == "decisions"
+                               or is_vl_embedding(name)
+                               or any(k in name for k in ("vl", "vit", "vision")))
     return meta
 
 
@@ -485,6 +520,7 @@ KIND_CONFIG_MARKER: dict[str, str] = {
     "asr": "tokenizer.json",
     "ocr": "ppocr.json",
     "ocr_vl": "tokenizer.json",
+    "decisions": "tokenizer.json",
 }
 
 
@@ -510,11 +546,32 @@ def discover_models(root: Path) -> list[ModelInfo]:
         bmodels.sort(key=lambda p: ("_history_" in p.name, p.name))
         size = sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
         # Prefer a top-level config dir; the demo layout is <model>/config/*.json
-        has_config = (entry / "config" / "config.json").exists() or (
-            entry / "config.json"
-        ).exists()
+        #
+        # A config the *release* ships may hold only a tokenizer (Valen's
+        # downloaded ``config/tokenizer.json``, MYS-3181): the console disables
+        # a model's Load button when this is False, so requiring
+        # ``config.json`` would leave a downloaded-and-complete decisions model
+        # unloadable from the page. The kind's own marker is the honest test --
+        # it is what ``config_dir_for`` looks for.
         primary = bmodels[0]
+        # The directory name first (MYS-3181). A model whose artifacts are one
+        # release -- Valen: a bmodel, its decision heads and its tokenizer --
+        # is downloaded from DFSS under the directory it names, and the bmodel
+        # keeps the compiler's own file name, which matches no prefix. Asking
+        # the file first would serve it as `chat`. The directory only decides
+        # when the *file* says nothing, so an operator who drops a
+        # `ppocrv6-...` bmodel into a directory called "mymodel" keeps the
+        # detector's kind, and every existing layout is unaffected.
         kind = kind_of_bmodel(primary.name)
+        if kind == "chat":
+            from_dir = kind_of_bmodel(entry.name)
+            if from_dir != "chat":
+                kind = from_dir
+        marker = config_marker_for(kind)
+        has_config = ((entry / "config" / marker).exists()
+                      or (entry / marker).exists()
+                      or (entry / "config" / "config.json").exists()
+                      or (entry / "config.json").exists())
         if kind == "ocr":
             # An OCR model is a directory of bmodels whose worker loads the
             # **detector** and finds the recognisers and (since layout mode) the

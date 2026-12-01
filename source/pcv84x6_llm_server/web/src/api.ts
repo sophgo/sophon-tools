@@ -11,13 +11,15 @@
 export type ModelOperation = 'loading' | 'unloading' | null
 
 /** What a model can serve, read by the backend off the bmodel's file name.
- *  `ocr_vl` (PaddleOCR-VL) is a vision chat model driven with OCR prompts. */
-export type ModelKind = 'chat' | 'embedding' | 'rerank' | 'asr' | 'ocr' | 'ocr_vl'
+ *  `ocr_vl` (PaddleOCR-VL) is a vision chat model driven with OCR prompts;
+ *  `decisions` (Valen) answers a whole request in one forward and produces no
+ *  tokens at all, which is why it has its own route and panel. */
+export type ModelKind = 'chat' | 'embedding' | 'rerank' | 'asr' | 'ocr' | 'ocr_vl' | 'decisions'
 
 /** A missing `kind` is a server older than the auxiliary models: chat. */
 export function kindOf(m: { kind?: string | null }): ModelKind {
   const k = m.kind ?? 'chat'
-  return (['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl'] as const)
+  return (['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl', 'decisions'] as const)
     .find((x) => x === k) ?? 'chat'
 }
 
@@ -138,6 +140,11 @@ export type CatalogModel = {
   vision: boolean
   verified: boolean
   installed: boolean
+  /** Pieces of a multi-file model that are not on disk yet (MYS-3181).
+   *  `installed` is false while this is non-empty: a directory holding the
+   *  bmodel but not the heads or the tokenizer cannot be loaded. */
+  invalid_files?: string[] | null
+  missing_files?: string[] | null
   /** A download job is writing this model right now (it is not installed). */
   downloading?: boolean
   /** Installed and its dfss download tag now points at a different build.
@@ -588,6 +595,42 @@ export type OcrResult = {
 }
 
 
+// ---------- decisions (Valen, MYS-3181) ----------
+/** One question, as the panel sends it. The four types are the official
+ *  contract; a request may mix them freely and may repeat a type. */
+export type DecisionQuestion =
+  | { name: string; type: 'predicate'; instructions: string }
+  | { name: string; type: 'choice'; instructions: string; choices: { value: string; description: string }[] }
+  | { name: string; type: 'score'; instructions: string; levels: { label: string; description: string }[] }
+  | { name: string; type: 'bbox'; instructions: string; image?: number }
+
+/** One answer, discriminated by `type`. Only the fields that kind has are
+ *  present -- the same narrowing the API's response models enforce. */
+export type DecisionAnswer =
+  | { name: string; type: 'predicate'; probability: number }
+  | { name: string; type: 'choice'; choice: string; probabilities: { value: string; probability: number }[]; confidence: number }
+  | { name: string; type: 'score'; score: number; probabilities: { label: string; value: number; probability: number }[]; confidence: number }
+  | { name: string; type: 'bbox'; bbox: [number, number, number, number]; point: [number, number]; confidence: number }
+
+export type DecisionResult = {
+  id: string
+  object?: string
+  model: string
+  answers: DecisionAnswer[]
+  /** Valen produces no tokens; `output_tokens` is always 0. */
+  usage: { input_tokens: number; output_tokens: number }
+  /** The port's own timing and image count, when the worker reports them. */
+  internal_usage?: { compute_tokens?: number; seconds?: number; images?: number } | null
+}
+
+/** The body `POST /v1/decisions` (and the console proxy) takes. Images go
+ *  inline as `data:` URLs -- the API refuses a path or a remote URL. */
+export type DecisionRequest = {
+  model: string
+  input: string | { role: 'user' | 'assistant' | 'system'; content: unknown[] }[]
+  questions: DecisionQuestion[]
+}
+
 // ---------- logs & audit (MYS-2674, docs/logs.md) ----------
 export type LogSource = {
   id: string            // "platform" | "worker:<model>" | "agent:<name>"
@@ -745,6 +788,8 @@ export const api = {
     if (opts.prompt) fd.append('prompt', opts.prompt)
     return req<TranscriptResult>('/api/test/audio/transcriptions', { method: 'POST', body: fd })
   },
+  testDecisions: (body: DecisionRequest) =>
+    req<DecisionResult>('/api/test/decisions', { method: 'POST', body: JSON.stringify(body) }),
   testOcr: (model: string, file: File, mode: OcrMode = 'lines') => {
     const fd = new FormData()
     fd.append('model', model)

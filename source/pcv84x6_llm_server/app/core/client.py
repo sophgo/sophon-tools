@@ -24,6 +24,10 @@ TRANSCRIBE_TIMEOUT_S = 2700.0
 #: A4 page is ~100 lines at ~30 ms each, so 10 s of rec on top of a 50 ms det;
 #: 300 s is a bound on "the NPU is wedged", not on normal work.
 OCR_TIMEOUT_S = 300.0
+#: One decision request is one prefill: ~0.3-1.6 s measured on 10184 for a
+#: 79-716 token prompt (docs/valen-decision.md). 300 s is the same "the NPU is
+#: wedged" bound the other auxiliary kinds use, not a limit on real work.
+DECISIONS_TIMEOUT_S = 300.0
 
 #: The largest single protocol line this client will read. Chat requests carry
 #: base64 images; a transcription carries a whole audio file, which the endpoint
@@ -104,7 +108,7 @@ class StreamDone:
 #: RPC ops that are inference work (as opposed to health/stats/configure
 #: control traffic): they mark the model as in use for the idle sweep.
 _WORK_OPS = frozenset({"embed", "rerank", "ocr", "transcribe",
-                       "detect_page", "ocr_page"})
+                       "detect_page", "ocr_page", "decisions"})
 
 
 class WorkerClient:
@@ -377,6 +381,23 @@ class WorkerClient:
         timeout = self.page_timeout_s()
         return await self._call("detect_page", _timeout=timeout,
                                 _req_prefix=req_id, image_b64=image_b64)
+
+    async def decisions(self, req_id: str, request: dict,
+                        images: list[str] | None = None) -> dict:
+        """``op: decisions``: Valen's typed answers for one request.
+
+        ``request`` is the validated public body (``app.api.decisions.validate``);
+        ``images`` are the request's pictures, base64, in the order its content
+        parts name them. They travel over the socket because the worker is the
+        process that owns the image preprocessor -- the API decoding them and
+        then writing a temporary file the worker re-opens would be a path
+        between two processes, and a path is a thing anything can write.
+
+        One round trip, no stream: a decision request has no tokens to stream.
+        """
+        return await self._call("decisions", _timeout=DECISIONS_TIMEOUT_S,
+                                _req_prefix=req_id, request=request,
+                                images=images or [])
 
     async def ocr_page(self, req_id: str, image_b64: str,
                        regions: list[dict]) -> dict:
