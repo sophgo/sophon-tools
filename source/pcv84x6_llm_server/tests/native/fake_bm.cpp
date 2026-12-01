@@ -116,6 +116,11 @@ bm_status_t bm_memset_device_ext(bm_handle_t handle, void* value, int mode,
     fake_bm::fail_memset = false;
     return BM_ERR_FAILURE;
   }
+  if (fake_bm::fail_memset_after == 0) {
+    fake_bm::fail_memset_after = -1;
+    return BM_ERR_FAILURE;
+  }
+  if (fake_bm::fail_memset_after > 0) fake_bm::fail_memset_after--;
   fake_bm::memsets.push_back(
       {mem.u.device.device_addr, static_cast<unsigned int>(mem.size)});
   auto* p = static_cast<unsigned char*>(fake_bm::host_ptr(mem.u.device.device_addr));

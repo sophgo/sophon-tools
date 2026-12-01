@@ -175,6 +175,12 @@ inline int deferred_writes = 0;
 // Fail the next d2d copy / memset, so a test can drive the error paths.
 inline bool fail_d2d = false;
 inline bool fail_memset = false;
+// Fail the (fail_memset_after + 1)-th memset from now, then disarm. The
+// one-shot `fail_memset` can only reach the FIRST clear a call issues, which is
+// the whole-buffer reset in activate(); a test that needs to fail a *later*
+// clear -- the KV-tail memset, which is a different code path with its own
+// error handling -- has to count past the ones before it. -1 disables.
+inline int fail_memset_after = -1;
 // Make a graph's output[0] a verbatim copy of its input[0] when both are the
 // same size, so a value planted at the head of a graph chain can only reach
 // the pooled output if every copy along the way was ordered. Without this the
@@ -275,6 +281,7 @@ inline void reset() {
   deferred_writes = 0;
   fail_d2d = false;
   fail_memset = false;
+  fail_memset_after = -1;
   chain_hidden = false;
   stale_input_launches = 0;
   pending_writes.clear();

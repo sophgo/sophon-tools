@@ -283,11 +283,29 @@ struct Engine::Impl {
   }
 
   // Zero [offset, offset+len) of a device buffer.
-  void zero_tail(bm_device_mem_t& m, size_t offset, size_t len) {
-    if (len == 0 || fault) return;
+  //
+  // Returns false on a device error and latches `fault` exactly like zero():
+  // a clear on the KV/KV-tail path is load-bearing (an uncleared slot is read
+  // by the very mask override the clear exists to make safe), so every caller
+  // must treat false as "stop this inference". The return value is checked
+  // rather than assumed because this is the same class of defect as the
+  // unchecked `s2d` that reported "unknown error" and the unchecked `zero()`
+  // that let the TPU run on garbage: a silently failed memset leaves the
+  // previous session's numbers in place and the first launch to notice is
+  // nowhere near the cause.
+  bool zero_tail(bm_device_mem_t& m, size_t offset, size_t len) {
+    if (len == 0) return true;
+    if (fault) return false;  // see zero(): no NPU traffic after the first failure
     int v = 0;
     bm_device_mem_t tail = view(m, offset, len);
-    bm_memset_device_ext(handle, &v, 1, tail);
+    cmd_trace().line("see", "memset size=%zu tail=%zu", len, offset);
+    const int rc = bm_memset_device_ext(handle, &v, 1, tail);
+    cmd_trace().line("done", "memset rc=%d", rc);
+    if (rc != BM_SUCCESS) {
+      fault = true;
+      return fail("NPU fault: memset of the KV tail failed");
+    }
+    return true;
   }
 
   void zero(bm_device_mem_t& m) {
@@ -483,16 +501,24 @@ struct Session::Impl {
   int exact_tail = 0;
   // One-shot prefill mask override (Session::set_prefill_visibility). Belongs
   // to THIS session and to exactly one prefill() call: `prefill_visible` is the
-  // L*L caller matrix (empty = the default causal mask), and
-  // `prefill_visible_rows` is its per-row form, which the tail rows replayed
-  // through the decode graphs read. Both are consumed -- cleared -- by the
-  // prefill that uses them, on every exit path, so no other call and no other
-  // session can ever observe them (see the scope guard in prefill_impl).
+  // caller's N*N matrix over the whole prompt (empty = the default causal
+  // mask), and `prefill_visible_rows` is its per-row form, which the tail rows
+  // replayed through the decode graphs read. Both are consumed -- cleared -- by
+  // the prefill that uses them, on every exit path, so no other call and no
+  // other session can ever observe them (see the scope guard in prefill_impl).
   std::vector<unsigned char> prefill_visible;
   std::vector<std::vector<unsigned char>> prefill_visible_rows;
-  // Sticky: this session has used a mask override at least once, so the FA
-  // state must be zeroed on a fresh prefill and on unpark (see activate()).
-  bool mask_override_session = false;   // per session: wants FA cleared
+  // True only between set_prefill_visibility() and the prefill that consumes
+  // it. It means "the NEXT prefill may read FA slots it does not write, so the
+  // FA state has to be cleared first" -- a property of that one call, not of
+  // the session for the rest of its life. Holding it sticky made every later
+  // plain prefill on the same session memset 2.50 GiB of FA KV (44 ms on the
+  // board) for a mask the call no longer carried. `set_prefill_visibility(0)`
+  // clears it, so a caller that abandons an override also gets the cheap path
+  // back. Clearing that is still required for state that is live -- a
+  // restore() laying a snapshot down over a longer previous session -- is
+  // driven by Reset::kRestore, not by this flag.
+  bool mask_override_pending = false;
 
   std::vector<uint16_t> dbg_hidden;  // last lm_head input (LLM_DEBUG_HIDDEN)
   std::vector<uint16_t> dbg_rows;    // every prefilled row's last-layer output
@@ -593,7 +619,7 @@ struct Session::Impl {
     return true;
   }
 
-  void unpark() {
+  bool unpark() {
     Engine::Impl* e = eng;
     for (int i = 0; i < e->num_layers; i++) {
       if (e->is_fa(i)) {
@@ -602,19 +628,23 @@ struct Session::Impl {
         e->d2d(e->state_b(i), 0, park_b[i], 0, len);
         // Slots past this session's history still hold whatever the previous
         // resident wrote. The default causal mask hides them, but a session
-        // that installs its own mask (Valen's block mask makes the whole prefix
-        // visible) would read them, so clear the tail in that case. The flag is
-        // this session's own: a session that never used an override keeps the
-        // cheap path even if another session on this engine did.
-        if (mask_override_session && len < mem_size(e->state_a(i))) {
-          e->zero_tail(e->state_a(i), len, mem_size(e->state_a(i)) - len);
-          e->zero_tail(e->state_b(i), len, mem_size(e->state_b(i)) - len);
+        // whose pending prefill installs its own mask (Valen's block mask makes
+        // the whole prefix visible) would read them, so clear the tail in that
+        // case. The flag is this session's own and covers only the next
+        // prefill: a session with no pending override keeps the cheap path even
+        // if another session on this engine has one.
+        if (mask_override_pending && len < mem_size(e->state_a(i))) {
+          if (!e->zero_tail(e->state_a(i), len, mem_size(e->state_a(i)) - len) ||
+              !e->zero_tail(e->state_b(i), len, mem_size(e->state_b(i)) - len)) {
+            return false;
+          }
         }
       } else {
         e->d2d(e->state_a(i), 0, park_a[i], 0, mem_size(e->state_a(i)));
         e->d2d(e->state_b(i), 0, park_b[i], 0, mem_size(e->state_b(i)));
       }
     }
+    return true;
   }
 
   // What has to be reset before this session takes the NPU over. The resident
@@ -660,23 +690,23 @@ struct Session::Impl {
     if (what == Reset::kFreshPrefill || what == Reset::kRestore) {
       for (int i = 0; i < e->num_layers; i++) {
         // Skipping the FA zeroing is only sound while the prefill mask hides
-        // every stale slot. A caller that installs its own mask
+        // every stale slot. A pending mask override
         // (Session::set_prefill_visibility) can make those slots visible, so
-        // the FA state is cleared too for a session that has done so.
+        // the FA state is cleared too for the one prefill that carries it.
         //
-        // The test is per session, not per engine: the buffers are shared, but
-        // "this session may read stale slots" is a property of the session's
-        // own mask. An engine-wide flag made every later prefill -- including
-        // every plain causal one -- pay the 2.50 GiB clear forever after a
-        // single Valen request.
-        if (what == Reset::kFreshPrefill && e->is_fa(i) && !mask_override_session)
+        // The test is per session and per call, not per engine: the buffers are
+        // shared, but "this prefill may read stale slots" is a property of the
+        // matrix that call passes. An engine-wide flag made every later prefill
+        // -- including every plain causal one -- pay the 2.50 GiB clear forever
+        // after a single Valen request.
+        if (what == Reset::kFreshPrefill && e->is_fa(i) && !mask_override_pending)
           continue;
         e->zero(e->state_a(i));
         e->zero(e->state_b(i));
       }
       parked_kv = 0;
     } else if (e->resident != this) {
-      unpark();
+      if (!unpark()) return false;
     }
     // A fresh prefill has nothing in KV: the invariant that lets kFreshPrefill
     // skip the FA zeroing, so it is established here and not left to the
@@ -1024,15 +1054,16 @@ bm_device_mem_t Engine::Impl::decode_layers(
   // come from the prefill that is running right now -- they are the caller's
   // argument, never shared engine state -- so a plain decode() (tail_rows ==
   // nullptr) can only ever submit the causal mask above.
+  //
+  // Lane `cur_pos` is this launch's own output, so it is written by the graph
+  // before attention reads it and the caller may legitimately show or hide it
+  // -- prefill_impl has already refused any key past that. Lanes past the
+  // caller's row belong to no one and stay hidden (the causal default).
   if (tail_rows && !tail_rows->empty() &&
       cur_pos < static_cast<int>(tail_rows->size())) {
     const std::vector<unsigned char>& row = (*tail_rows)[cur_pos];
-    const int covered = static_cast<int>(row.size());
+    const int covered = std::min(static_cast<int>(row.size()), cur_pos + 1);
     for (int i = 0; i < win && i < covered; i++) mask[i] = row[i] ? 0 : mask_value;
-    // Slots past this prompt were left visible by the causal default above.
-    // Under a custom mask they belong to no one, so hide them explicitly;
-    // otherwise the graph reads a previous session's K/V.
-    for (int i = covered; i < win; i++) mask[i] = mask_value;
   }
   if (!s2d(dec_mask, mask.data(), mask.size() * 2) ||
       !s2d(dec_pos, pos3, 3 * sizeof(int32_t))) {
@@ -1107,9 +1138,13 @@ int Session::token_len() const { return impl_->history; }
 void Session::set_exact_tail(int rows) { impl_->exact_tail = std::max(0, rows); }
 
 bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
+  // rows == 0 abandons any pending override. Clearing the flag as well is what
+  // puts a caller that changed its mind back on the cheap fresh-prefill path:
+  // the FA clear exists for the matrix, not for the session.
   if (rows == 0) {
     impl_->prefill_visible.clear();
     impl_->prefill_visible_rows.clear();
+    impl_->mask_override_pending = false;
     return true;
   }
   if (visible == nullptr || rows < 0) {
@@ -1122,20 +1157,49 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
         "(built with the baked-in causal mask)";
     return false;
   }
+  // Bound the matrix before allocating anything. `rows * rows` is caller input
+  // and the engine holds two copies of it (flat + per-row), so an unchecked
+  // value is both an overflow risk (int * int in the byte count) and a plain
+  // std::bad_alloc -- which, thrown out of this extern "C" entry, would abort
+  // the ctypes caller instead of returning -1 with a message. The ceiling is
+  // the prompt limit the session could ever prefill: a matrix wider than that
+  // cannot describe a legal prompt anyway, so refusing it loses nothing.
+  const long long limit = static_cast<long long>(impl_->eng->seq_len) - 1;
+  if (static_cast<long long>(rows) > limit) {
+    impl_->eng->last_error =
+        "set_prefill_visibility: matrix is " + std::to_string(rows) + "x" +
+        std::to_string(rows) + " but this bmodel's longest prompt is " +
+        std::to_string(static_cast<int>(limit)) + " tokens";
+    return false;
+  }
   // Both forms live on the session, not the engine: a matrix installed here is
   // readable only by this session's own next prefill, and the rows the decode
-  // tail needs are this session's too.
-  impl_->prefill_visible.assign(visible, visible + static_cast<size_t>(rows) * rows);
-  impl_->prefill_visible_rows.assign(
-      static_cast<size_t>(rows), std::vector<unsigned char>(static_cast<size_t>(rows), 0));
-  for (int r = 0; r < rows; r++) {
-    for (int c = 0; c < rows; c++)
-      impl_->prefill_visible_rows[r][c] =
-          impl_->prefill_visible[static_cast<size_t>(r) * rows + c];
+  // tail needs are this session's too. A failed allocation must leave the
+  // session exactly as it was, so build into locals and swap on success.
+  std::vector<unsigned char> flat;
+  std::vector<std::vector<unsigned char>> per_row;
+  try {
+    flat.assign(visible, visible + static_cast<size_t>(rows) * rows);
+    per_row.assign(static_cast<size_t>(rows),
+                   std::vector<unsigned char>(static_cast<size_t>(rows), 0));
+    for (int r = 0; r < rows; r++) {
+      for (int c = 0; c < rows; c++)
+        per_row[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+            flat[static_cast<size_t>(r) * rows + c];
+    }
+  } catch (const std::bad_alloc&) {
+    impl_->eng->last_error =
+        "set_prefill_visibility: out of memory holding a " + std::to_string(rows) +
+        "x" + std::to_string(rows) + " matrix";
+    return false;
   }
-  impl_->mask_override_session = true;
+  impl_->prefill_visible.swap(flat);
+  impl_->prefill_visible_rows.swap(per_row);
+  impl_->mask_override_pending = true;
   return true;
 }
+
+int Session::prefill_alignment() const { return prefill_align(); }
 
 int Session::debug_rows(uint16_t* out, int n) {
   const int k = std::min(n, static_cast<int>(impl_->dbg_rows.size()));
@@ -1182,12 +1246,17 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
   // old code cleared it on the success path alone, so a failed prefill left a
   // live matrix behind. Owning the clear in a scope guard means a new `return`
   // added to this function later cannot silently reintroduce the leak.
+  //
+  // `mask_override_pending` is dropped with it: that flag buys the FA clear
+  // this one call needs, and leaving it set made every later plain prefill on
+  // the session pay the same 2.50 GiB memset for a matrix no call carries.
   struct MaskScope {
     Impl* s;
     explicit MaskScope(Impl* session) : s(session) {}
     ~MaskScope() {
       s->prefill_visible.clear();
       s->prefill_visible_rows.clear();
+      s->mask_override_pending = false;
     }
   } mask_scope(s);
   if (append && s->history == 0) append = false;
@@ -1230,6 +1299,71 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     }
     if (im.offset < 0 || im.offset + im.patches / 4 > n) {
       return e->fail("image rows fall outside the prompt");
+    }
+  }
+  // Validate the caller's mask against what THIS prompt's execution can
+  // actually honour, and do it before activate()/pending touch any state: a
+  // request the engine cannot represent must be refused with the session left
+  // exactly as it was, not silently run under a different structure.
+  //
+  // The matrix is over the whole prompt (set_prefill_visibility documents
+  // this), so its width has to equal `n`. Anything else is the caller sizing
+  // it to a graph chunk it could not have known.
+  if (!s->prefill_visible.empty()) {
+    const int rows = static_cast<int>(s->prefill_visible_rows.size());
+    if (append) {
+      return e->fail("prefill mask override does not apply to extend(): a masked "
+                     "prefill graph has no past-KV form, so only a fresh prefill "
+                     "can carry a caller mask");
+    }
+    if (rows != n) {
+      return e->fail("prefill mask override is " + std::to_string(rows) + "x" +
+                     std::to_string(rows) + " but the prompt is " + std::to_string(n) +
+                     " tokens; pass one square matrix sized to the prompt");
+    }
+    // The masked prefill graph has no past-KV form, so the matrix can only
+    // describe a prompt that fits one graph call. Saying so here keeps the
+    // caller's error about the prompt it submitted, not about a chunk index it
+    // cannot see.
+    if (n > e->max_input) {
+      return e->fail("prefill mask override applies to a single prefill chunk, but the "
+                     "prompt is " + std::to_string(n) + " tokens and this bmodel prefills " +
+                     std::to_string(e->max_input) + " rows per chunk");
+    }
+    // Reproduce the chunk split below without executing it. `covered` is the
+    // number of leading rows the prefill graphs run; a row from there on is
+    // replayed through the decode graphs one token at a time, and those can
+    // only be given keys up to and including their own slot.
+    const int al = prefill_align();
+    const int tail = std::min(n, std::max(0, s->exact_tail));
+    const int exact_from = n - tail;
+    const int cur = std::min(e->max_input, n);
+    int L = cur;
+    if (e->is_dynamic && cur > align_above() && cur % al != 0) L = (cur / al) * al;
+    if (L > exact_from) L = std::max(0, exact_from / al * al);
+    const int covered = L;
+    for (int r = 0; r < n; r++) {
+      // A row the prefill graph runs sits inside that graph's [0, covered)
+      // window, so it can be given any key in it. A replayed row r is a decode
+      // step at slot r that writes that slot and then attends; the keys it can
+      // be given are [0, r] -- everything written before it, plus itself.
+      const int max_key = (r < covered) ? covered - 1 : r;
+      const std::vector<unsigned char>& row = s->prefill_visible_rows[static_cast<size_t>(r)];
+      for (int c = max_key + 1; c < n; c++) {
+        if (!row[static_cast<size_t>(c)]) continue;
+        const char* why =
+            (r < covered)
+                ? "is outside the window of the prefill graph that runs this row, so "
+                  "the graph never computes it for this chunk"
+                : "is after the row's own slot, and a row replayed through the decode "
+                  "graphs can only see up to and including their own slot";
+        return e->fail("prefill mask override asks row " + std::to_string(r) +
+                       " to see key " + std::to_string(c) + ", but that key " + why +
+                       ". Keep every non-causal relation inside the prefill graphs by "
+                       "padding the prompt to a multiple of " + std::to_string(al) +
+                       " rows (the loaded bmodel runs at most " +
+                       std::to_string(e->max_input) + " rows per chunk)");
+      }
     }
   }
   s->pending = -1;
@@ -1338,15 +1472,20 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     if (e->is_dynamic && cur > align_above() && cur % al != 0) L = (cur / al) * al;
     if (c0 + L > exact_from) L = std::max(0, (exact_from - c0) / al * al);
 
-    if (L > 0 && e->prefill_mask && s->mask_override_session) {
-      // This session's mask can expose slots the chunk does not write, so the
+    if (L > 0 && e->prefill_mask && s->mask_override_pending) {
+      // This prefill's mask can expose slots the chunk does not write, so the
       // FA tail must not carry a previous session's K/V into the forward pass.
+      // Failing here must stop the inference: an uncleared tail is exactly the
+      // stale KV the override was about to make visible, so continuing would
+      // answer from numbers this clear exists to remove.
       for (int i = 0; i < e->num_layers; i++) {
         if (!e->is_fa(i)) continue;
         const size_t from = static_cast<size_t>(old + L) * e->kv_bytes;
         if (from < mem_size(e->state_a(i))) {
-          e->zero_tail(e->state_a(i), from, mem_size(e->state_a(i)) - from);
-          e->zero_tail(e->state_b(i), from, mem_size(e->state_b(i)) - from);
+          if (!e->zero_tail(e->state_a(i), from, mem_size(e->state_a(i)) - from) ||
+              !e->zero_tail(e->state_b(i), from, mem_size(e->state_b(i)) - from)) {
+            return false;  // zero_tail latched `fault` and wrote last_error
+          }
         }
       }
     }
@@ -1358,18 +1497,30 @@ bool Session::prefill_impl(const int* tokens, int n, const int* pos3,
     std::vector<uint16_t> pmask;
     if (e->prefill_mask) {
       if (old > 0) return e->fail("masked prefill graphs cannot extend a session");
+      pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
       if (!s->prefill_visible.empty()) {
         // One-shot override (Session::set_prefill_visibility): the caller knows
-        // the structure its model trained with.
-        if (s->prefill_visible.size() != static_cast<size_t>(L) * L)
-          return e->fail("prefill mask override does not match this chunk length");
-        pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
-        for (size_t i = 0; i < s->prefill_visible.size(); i++)
-          if (s->prefill_visible[i]) pmask[i] = 0;
-        // Deliberately not cleared here: a multi-chunk prompt needs the same
-        // structure on every chunk. It is cleared where the call returns.
+        // the structure its model trained with. The matrix is over the whole
+        // prompt, so this chunk's window is the square block at [c0, c0+L);
+        // rows past the prompt (only possible for padded/short chunks) stay
+        // hidden, which is what the caller's own padding columns say.
+        //
+        // A mask override is only accepted for a single-chunk prompt (the
+        // prefill path refuses `old > 0`), so c0 is 0 whenever this branch is
+        // reached with a matrix -- the offsets are kept explicit so the
+        // relationship is visible rather than implied.
+        for (int i = 0; i < L; i++) {
+          const int gr = c0 + i;
+          for (int j = 0; j < L; j++) {
+            const int gc = c0 + j;
+            if (!s->prefill_visible_rows[static_cast<size_t>(gr)][static_cast<size_t>(gc)])
+              continue;
+            pmask[static_cast<size_t>(i) * L + j] = 0;
+          }
+        }
+        // Deliberately not cleared here: the scope guard clears it on every
+        // exit path, including the failures below.
       } else {
-        pmask.assign(static_cast<size_t>(L) * L, e->mask_value);
         for (int i = 0; i < L; i++)
           for (int j = 0; j <= i; j++) pmask[static_cast<size_t>(i) * L + j] = 0;
       }

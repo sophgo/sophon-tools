@@ -194,6 +194,32 @@ prefill 的尾部回放传本会话自己的行，普通 `decode()` 传 `nullptr
 `tests/native/test_decode_submit.cpp` 的 14a–14f 按每条契约各写一个用例，其中 14d 复现的正是
 跨会话泄漏：会话 B（history 8）在会话 A 的 prefill 被拒之后 decode，掩码可见 65 个 key 而不是 8 个。
 
+### 5.2 掩码契约的边界：能表达什么、不能表达什么（MYS-3193 R1/R2/R5）
+
+上节的修复解决了"掩码属于谁、用几次"，但没有解决"这个掩码这台硬件能不能真跑出来"。
+三处遗留问题：
+
+| 问题 | 现象 | 修法 |
+|---|---|---|
+| **R1 尾部回放** | 头文件承诺一次 prefill 的尾部回放"看到同一结构"。实际上尾部行走 decode 图，逐行只能看见**已写入**的 KV 槽，所以块内双向的 readout 行拿到的是因果掩码，而 prefill **返回成功** | 矩阵按**整段 prompt** 给。超出执行能力的可见关系在改动会话状态**之前**拒绝，报错点名 row/key 与补救方式（补齐到 64 的倍数） |
+| **R2 尺寸契约** | 接口收调用方的方阵，prefill 却按内部 64 对齐后的图长校验，报错里出现调用方从未指定的 `L` | 矩阵尺寸 = prompt 长度；长度不符时两个数都写进错误信息。多 chunk 的带掩码 prompt 直接拒绝（掩码 prefill 图没有 past-KV 形式） |
+| **R3 C 接口分配** | `rows²` 无上界、无 try/catch，ctypes 调用方拿到 `std::bad_alloc` 展开而不是 `-1` | 分配前校验 `rows <= seq_len-1`，两个 `assign` 包 try/catch 转成 `fail()`，失败不改会话状态 |
+| **R4 尾部清零** | `zero_tail()` 丢弃 `bm_memset_device_ext` 返回值（`zero()` 是检查的），清尾失败后推理继续 | 检查返回值并置 `fault`，停止本次推理，保留首个错误 |
+| **R5 重复清理** | `mask_override_session` 置位后无复位路径，同一 session 之后每次普通 prefill 都清 2.50 GiB FA KV（44 ms） | 改成 `mask_override_pending`：只覆盖"下一次 prefill"，被作用域守卫在**所有出口**清掉；`set_prefill_visibility(0)` 取消覆盖也复位。`restore()` 的清零由 `Reset::kRestore` 驱动，与本标志无关 |
+
+矩阵的支持范围因此是明确的：
+
+- `n <= 64`（预填充对齐长度）：整段 prompt 走 prefill 图，矩阵**逐行原样生效**，包括双向；
+- `n > 64`：对齐的头走 prefill 图，其余行逐行走 decode 图。这些行只能看见**自己位置及之前**的 key，
+  所以任何"看见后面 token"的请求会被拒绝而不是降级。Valen 的做法是把 prompt 补到 64 的倍数
+  （`tools/valen/run_valen.py`），让全部 readout 留在 prefill 图内。
+
+`Session::prefill_alignment()` 暴露对齐长度，调用方据此决定补齐多少，不必再猜。
+
+新增 7 条主机用例（15–21）分别覆盖：拒绝与不影响状态、可表达矩阵确实传到 prefill 图与尾部、
+尺寸报错带两个数、2,000,000 行不抛异常、清尾失败停止推理、一次性标志不粘、`restore()` 仍清零。
+`fake_bm` 增加 `fail_memset_after` 钩子，用于精确命中**尾部**清零（而不是 `activate()` 的整缓冲区清零）。
+
 
 ## 6. 决策头在 CPU
 

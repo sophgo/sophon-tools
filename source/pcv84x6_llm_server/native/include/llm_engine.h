@@ -149,10 +149,37 @@ class Session {
   // never sees the question suffix, so its 6 full-attention layers need a
   // block-structured mask rather than a triangle.
   //
-  // `visible` is L*L bytes, row-major, non-zero meaning "this key is visible to
-  // this query"; it is converted to the graph's additive dtype here. The call
-  // fails if the bmodel has no mask input. Passing rows == 0 restores the
-  // default causal behaviour.
+  // SIZE. `visible` is `rows * rows` bytes, row-major, non-zero meaning "this
+  // key is visible to this query"; it is converted to the graph's additive
+  // dtype here. `rows` must be the length the *prompt* will have, not the
+  // width of one prefill graph chunk: the engine splits a prompt into chunks
+  // of `max_input_length()` and pads/shortens each chunk to the prefill
+  // graph's 64-row alignment, so the caller cannot know a chunk's width in
+  // advance. The call therefore accepts the whole prompt's matrix and refuses
+  // it at prefill time -- before any session state is touched, with a message
+  // naming what it got and what the prompt needs -- when `rows` and the
+  // submitted prompt length disagree.
+  //
+  // The engine only applies requested visibility that its execution can honour:
+  //
+  //   * A prompt of at most the alignment (`rows <= 64` today) runs entirely
+  //     through the prefill graphs, so every row of the matrix is applied as
+  //     given.
+  //   * A longer prompt runs an aligned head through the prefill graphs and
+  //     replays the remaining rows through the decode graphs one at a time.
+  //     A replayed row can only see KV slots that already exist, which are
+  //     exactly the keys at or before its own position. Any row that asks for
+  //     a key *after* itself is therefore unsupportable -- a replayed row would
+  //     read a slot no graph has written yet -- and the prefill FAILS with an
+  //     error naming the first offending position rather than silently
+  //     running a causal mask and changing the model's structure.
+  //     `exact_tail` forces that replay; it is subject to the same rule.
+  //
+  // A caller whose model needs a genuinely non-causal relationship over more
+  // than the alignment must keep the whole prompt inside the prefill graphs
+  // (pad the prompt up to a multiple of `prefill_alignment()`), which is what
+  // tools/valen does. The call fails if the bmodel has no mask input. Passing
+  // rows == 0 restores the default causal behaviour.
   //
   // "The next prefill() only" is literal, and it is scoped to this session:
   //
@@ -161,10 +188,16 @@ class Session {
   //     matrix behind for the next caller.
   //   * It is invisible to every other session on the engine, and a plain
   //     decode() never applies it: a decode step is causal by construction.
-  //   * It applies to the rows replayed through the decode graphs inside that
-  //     same prefill (a dynamic prompt's tail), so the whole prompt sees one
-  //     structure.
+  //   * Rows that the prefill graphs cover use the caller's matrix; the rows
+  //     replayed afterwards use the caller's row for their own position
+  //     (restricted to the keys that exist), so the whole prompt sees one
+  //     structure wherever the hardware can express it.
   bool set_prefill_visibility(const unsigned char* visible, int rows);
+
+  // Rows per prefill graph chunk as the loaded bmodel runs them (64 on
+  // CV84X6). A caller that needs a non-causal structure across more rows than
+  // this must size its prompt to a multiple of it; see set_prefill_visibility.
+  int prefill_alignment() const;
 
   // Copy of the state at the current length (FA KV + linear state + last token).
   // Valid only for exactly this prefix: linear state cannot be rolled back.
