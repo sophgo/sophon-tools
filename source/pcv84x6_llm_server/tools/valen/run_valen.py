@@ -300,8 +300,19 @@ def bf16_to_float(bits):
     return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
-def evaluate(plan, hidden_rows, heads):
-    """Run the Mixer/Grounding heads over the board's hidden states."""
+def evaluate(plan, hidden_rows, heads, temperature=1.0):
+    """Run the Mixer/Grounding heads over the board's hidden states.
+
+    ``temperature`` is the official request field, applied the way
+    ``valen_sdk.responses.answer`` applies it -- a plain calibration of the
+    candidate logits, ``softmax(logits / T)`` -- so a caller that asks for a
+    sharper or flatter distribution gets the numbers the reference would give.
+    The default 1.0 is a no-op, which is why the accepted board cross-check (it
+    sends no temperature) is unaffected.
+
+    A ``bbox`` question has no candidates and ignores it: the grounding head
+    picks a box, it does not calibrate a choice.
+    """
     mixer = vh.MixerHead(heads)
     ground = vh.GroundingHead(heads)
     out = {}
@@ -328,6 +339,11 @@ def evaluate(plan, hidden_rows, heads):
         features = mixer.features(hidden_rows, spans)
         logits = mixer.forward(features)
         scores = logits.astype(np.float64)
+        # Official calibration (valen_sdk.responses.answer): divide the logits
+        # before the softmax. `temperature == 1` leaves the accepted numbers
+        # byte-identical, which is what keeps the board cross-check comparable.
+        if temperature != 1.0:
+            scores = scores / float(temperature)
         probs = np.exp(scores - scores.max())
         probs = (probs / probs.sum()).tolist()
         if question["kind"] == "noul":
@@ -487,7 +503,10 @@ class ValenRunner:
             raise RuntimeError(
                 f"hidden rows too short: {0 if rows is None else rows.shape[0]} "
                 f"< {plan['length']}")
-        internal = evaluate(plan, bf16_to_float(rows), self.heads)
+        # `temperature` travels with the validated request (app.api.decisions
+        # keeps it); 1.0 when absent, which is the pinned reference scale.
+        internal = evaluate(plan, bf16_to_float(rows), self.heads,
+                           temperature=float(request.get("temperature", 1.0)))
         return {
             "answers": compiled_answer(plan, internal),
             "usage": {"input_tokens": plan["usage"]["input_tokens"],

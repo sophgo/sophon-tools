@@ -735,7 +735,32 @@ const DECISION_TEXT_QUESTIONS: DecisionQuestion[] = [
 const DECISION_IMAGE_QUESTIONS: DecisionQuestion[] = [
   { name: 'mug', type: 'bbox', instructions: 'The red mug.', image: 0 },
   { name: 'has_mug', type: 'predicate', instructions: 'Is there a mug on the table?' },
+  {
+    name: 'scene_type', type: 'choice', instructions: 'What kind of scene is this?',
+    choices: [
+      { value: 'indoor', description: 'An indoor scene.' },
+      { value: 'outdoor', description: 'An outdoor scene.' },
+    ],
+  },
 ]
+
+/** What an image submission starts from: the accepted case's *questions*.
+ *
+ *  `requests.json`'s `scene_box_and_checks` is a bare image and these three
+ *  questions. Sent that way the panel reproduces the acceptance exactly --
+ *  bbox [0.5612, 0.3938, 0.7542, 0.6521], has_mug 0.932143, IoU 1.0000,
+ *  scene_type indoor -- which is what a fresh install should show.
+ *
+ *  The panel also sends whatever text questions are in the list, and the
+ *  question set is part of the prompt: with the default four text questions
+ *  alongside, the same picture gives [0.5577, 0.3927, 0.7557, 0.6458] /
+ *  0.9356 (IoU 0.9475 vs the accepted box, Δprob 0.0035 -- well inside the
+ *  port's published tolerance of IoU 0.9 / 0.05). That is the model answering
+ *  the prompt it was given, not drift; the acceptance check in
+ *  `board_ui.py` compares against those tolerances rather than for equality,
+ *  and `bbox_sample.py` shows both shapes side by side.
+ */
+const DECISION_IMAGE_TEXT = ''
 
 const QUESTION_LABEL: Record<DecisionQuestion['type'], string> = {
   predicate: '判断题', choice: '选择题', score: '评分题', bbox: '定位题',
@@ -929,7 +954,10 @@ export function DecisionsPanel({ model, picker }: PanelProps) {
       if (file) {
         const dataUrl = await readDataUrl(file)
         input = [{ role: 'user', content: [
-          { type: 'input_text', text },
+          // A blank prompt sends no text part at all: the accepted image case
+          // is an image-only turn, and an empty text part is a *different*
+          // prompt (it costs a token) for no benefit.
+          ...(text.trim() ? [{ type: 'input_text', text }] : []),
           { type: 'input_image', image_url: dataUrl },
         ] }]
       }
@@ -963,7 +991,14 @@ export function DecisionsPanel({ model, picker }: PanelProps) {
                       onChange={(e) => setText(e.target.value)} />
           </label>
           <FileDrop accept="image/png,image/jpeg,image/webp" file={file} disabled={busy}
-                    onFile={(f) => { setFile(f); setRes(null) }}
+                    onFile={(f) => {
+                      setFile(f)
+                      setRes(null)
+                      // Choosing a file clears the sample prose, so the first
+                      // run reproduces the accepted image case (see
+                      // DECISION_IMAGE_TEXT). Typed text is left alone.
+                      if (f && text === DECISION_TEXT_SAMPLE) setText(DECISION_IMAGE_TEXT)
+                    }}
                     hint="可选：加一张图片，会同时问出「图里有没有…」和「它在哪」"
                     testid="decision-file">
             {url && (

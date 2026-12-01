@@ -328,9 +328,13 @@ worker 的 socket 而不是共享路径：写文件再让 worker 去读，等于
 worker 用同一个函数（`decisions.image_parts`）走一遍请求把它们贴回去，所以
 一道指向图 0 的 bbox 题不会拿到图 1 的像素。
 
-`temperature` 接受并校验（有限、> 0），但**不参与计算**：移植固定按模型自己的标度
-给分布，偷偷套一个不同的温度会让数字和已验收的对拍证据不可比。这是本端口相对官方
-的一个已知差异，写在这里而不是藏起来。
+`temperature` 与官方**同义**：按 `valen_sdk.responses.answer` 的写法把候选 logits
+除以它再做 softmax（`softmax(logits / T)`）。默认值 1.0 是恒等变换 —— 已验收的
+板端对拍不传这个字段，所以那组数字不受影响；传非默认值时得到的是参考实现会给的
+分布。`bbox` 题没有候选，不受它影响（grounding 头选的是框，不是候选）。
+
+> 上一轮这里写的是「接受并校验但不参与计算」。本轮按复验意见改成真正生效，
+> 并补了测试：`tests/test_decisions_contract.py::test_temperature_reshapes_the_distribution`。
 
 ### 7.5.4 响应
 
@@ -397,8 +401,18 @@ cancel  probability = 0.009028      （ONNX 0.008336，差 0.00069）
 intent  choice = billing  confidence = 0.994939
 ```
 
-**图片定位 + 判断**：同一张图，一道定位题（`type: "bbox"`）一道判断题。图片必须是
-内联 `data:` URL，所以先用 `base64` 拼好 JSON 再发：
+**图片定位 + 判断**：同一张图，一道定位题、一道判断题、一道选择题。图片必须是
+内联 `data:` URL，所以先用 `base64` 拼好 JSON 再发。
+
+★ **题集就是这三道题，图前不要加文字** —— 这样才复现已验收的数字。同一张
+`scene.png` 实测：本节这组给出 `bbox [0.5612, 0.3938, 0.7542, 0.6521]`、
+`has_mug 0.932143`，与 MYS-3180 的板端验收**逐位相同**；只问前两道题得到
+`[0.5641, 0.3986, 0.7534, 0.6489]` / `0.925746`（IoU 0.9505，仍在容差内，但不是
+公布的那个数）；在图前再加一句话会继续偏移。决策模型的题集属于 prompt 的一部分，
+不是可以随意增删的装饰。控制台的图片示例按这一组固定（`DECISION_IMAGE_QUESTIONS`）。面板还会带上列表里已有的
+文本题，题集变长会让数字小幅移动：默认四道文本题 + 这三道图题时，同一张图给出
+`[0.5577, 0.3927, 0.7557, 0.6458]` / `0.9356`（相对上面的框 IoU 0.9475、概率差 0.0035），
+仍远在公布的容差（IoU 0.9 / 0.05）之内。
 
 ```bash
 IMG=$(base64 -w0 /data/valen_test/scene.png)
@@ -407,12 +421,15 @@ import json, sys
 print(json.dumps({
   "model": "valen-decision-1.5-0.8b",
   "input": [{"role": "user", "content": [
-    {"type": "input_text", "text": "The mug on the table."},
     {"type": "input_image", "image_url": "data:image/png;base64," + sys.argv[1]}]}],
   "questions": [
     {"name": "mug", "type": "bbox", "instructions": "The red mug.", "image": 0},
     {"name": "has_mug", "type": "predicate",
-     "instructions": "Is there a mug on the table?"}]},
+     "instructions": "Is there a mug on the table?"},
+    {"name": "scene_type", "type": "choice",
+     "instructions": "What kind of scene is this?",
+     "choices": [{"value": "indoor", "description": "An indoor scene."},
+                 {"value": "outdoor", "description": "An outdoor scene."}]}]},
   ensure_ascii=False))' "$IMG" > /tmp/decisions.json
 
 curl -sS http://127.0.0.1:8000/v1/decisions \
@@ -420,11 +437,12 @@ curl -sS http://127.0.0.1:8000/v1/decisions \
   --data-binary @/tmp/decisions.json | python3 -m json.tool
 ```
 
-板端实测：
+板端实测（10184，本轮从控制台下载的全新安装）：
 
 ```
-mug      bbox = [0.5612, 0.3938, 0.7542, 0.6521]  confidence = 0.8736
-has_mug  probability = 0.932143
+mug         bbox = [0.5612, 0.3938, 0.7542, 0.6521]  confidence = 0.8736
+has_mug     probability = 0.932143
+scene_type  choice = indoor
 ```
 
 **两条拒绝**（都是 400，说明在 `error.message`）：
@@ -467,15 +485,58 @@ curl -sS http://127.0.0.1:8000/v1/decisions \
 和 `/api/test/ocr`、`/api/test/embeddings` 同一个做法，所以面板看到的校验、错误码和
 响应形状就是 API 客户端拿到的，不存在第二份实现。
 
-### 7.5.8 包内容
+### 7.5.8 内置一键下载
 
-`scripts/package.sh` 现在随包带上 `tools/valen/{run_valen,request,valen_mask,valen_heads,package_model}.py`
+Valen 在 `CATALOG` 里是一条三件套条目（`app/core/downloader.py`），控制台「模型」页
+「决策」页签上的 **dfss 下载** 按钮就是它。三份资源、地址、MD5 与字节数如下
+（负责人已回下载核验；本轮又在 10184 上用真实 DFSS 拉取复核了一遍）：
+
+| 文件 | 地址（均以 `open@sophgo.com:/tools/cv84x6_llm_server/` 开头） | 字节 | MD5 |
+| --- | --- | --- | --- |
+| bmodel | `valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel` | 1,715,707,904 | `0f875663c912fc575b5358493cd19ab2` |
+| 决策头 | `valen-decision-1.5-0.8b/e079395f/heads.npz` | 17,927,586 | `cf93a8b3f10b91f5a31321282bfc4149` |
+| 分词器 | `valen-decision-1.5-0.8b/e079395f/tokenizer.json` | 19,989,325 | `4010c9c068169f29bca5d89c5d8e967c` |
+
+★ **安装布局是 worker 要的那一种，不是 DFSS 存的那一种。** 下载器过去只会把每个文件
+按自己的文件名平铺进 `models/<id>/`，而 `ModelManager.config_dir_for` 只在
+`config/` 下找 tokenizer —— 于是三件套会"下载成功、显示已安装、加载时拒绝"。所以
+`files` 的每一项现在可以声明 `install_as`（相对模型目录的路径），Valen 的三项分别是
+原文件名、`heads.npz`、`config/tokenizer.json`：
+
+```
+models/valen-decision-1.5-0.8b/
+    valen-decision-1.5-0.8b_bf16_seq2048_…_dynamic_20261130_132748.bmodel
+    heads.npz
+    config/tokenizer.json
+```
+
+`install_as` 会被校验（拒绝绝对路径、`..`、空路径），因为它决定下载的字节落到哪里。
+
+★ **"已安装"要求三件齐备。** `discover_models` 只问"有没有 bmodel"，这对扫描是对的，
+对目录页不够：只有 bmodel 的目录会显示「已在磁盘」，然后拒绝加载，而操作员最自然的
+下一步（重新下载）又会被禁用。`CATALOG` 的 `required_files` 声明缺一不可的其余文件，
+`GET /api/catalog` 据此给出 `installed` 与 **`missing_files`**（列出缺哪些，不是只给
+个数），下载任务在收尾时也做同一个检查 —— 少一个文件就报 `error` 并写明缺什么，不会
+报成 `done`。
+
+**失败与重试**：断在传输中途、缺件、md5 不符都只让这一次任务失败，磁盘上不会留下
+"看起来能加载"的目录；再点一次同一个按钮就能恢复（`tests/test_valen_download.py`
+用四条用例钉住：缺件、摘要错、缺件后重试、摘要错后重试）。
+
+注意 **空间**：三件套合计约 1.75 GB。10184 的 `/data` 只剩 1.6 GB，放不下，所以本轮
+板端实测把隔离数据放在根分区（`/srv/mys3181`，当时可用 5.2 GB）；服务用
+`--data-root` 指过去，既有服务与模型不受影响。
+
+### 7.5.9 包内容
+
+`scripts/package.sh` 随包带上 `tools/valen/{run_valen,request,valen_mask,valen_heads,package_model}.py`
 与 `model-config/valen_decision/tokenizer.json`，并把后者加进必需文件清单：
 少了它，decisions 类型的 worker 启动时就会拒绝加载（见 7.5.2），而这一点必须在出包时
 就失败，不能等到板上。
 
-bmodel 与 `heads.npz` **不进包**（1.6 GB 的板端编译产物 + 导出权重）：
-模型目录由 `package_model.py` 组装，来源与摘要记录在该脚本的输出里。
+bmodel 与 `heads.npz` **不进包**（1.6 GB 的板端编译产物 + 导出权重）：它们由上面的
+一键下载取得。手工组装模型目录（离线、或用自己的构建）仍然可以用
+`tools/valen/package_model.py`，它打印每个文件的 SHA256。
 
 ## 8. 版本
 

@@ -83,6 +83,10 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
     # silently fall through to ``chat``. ``tools/valen/package_model.py``
     # renames it on the way into a model directory, and the requirement is
     # stated in ``docs/valen-decision.md`` §7.5.1 next to that command.
+    # The bmodel and the two heads are the same model in three files, and DFSS
+    # serves them all under one directory, so the *directory* name carries the
+    # prefix -- not each file's name (``heads.npz`` is not a ``valen*`` file, and
+    # it must still say "this is what a decisions model is made of").
     ("valen", "decisions"),
 )
 
@@ -542,11 +546,32 @@ def discover_models(root: Path) -> list[ModelInfo]:
         bmodels.sort(key=lambda p: ("_history_" in p.name, p.name))
         size = sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
         # Prefer a top-level config dir; the demo layout is <model>/config/*.json
-        has_config = (entry / "config" / "config.json").exists() or (
-            entry / "config.json"
-        ).exists()
+        #
+        # A config the *release* ships may hold only a tokenizer (Valen's
+        # downloaded ``config/tokenizer.json``, MYS-3181): the console disables
+        # a model's Load button when this is False, so requiring
+        # ``config.json`` would leave a downloaded-and-complete decisions model
+        # unloadable from the page. The kind's own marker is the honest test --
+        # it is what ``config_dir_for`` looks for.
         primary = bmodels[0]
+        # The directory name first (MYS-3181). A model whose artifacts are one
+        # release -- Valen: a bmodel, its decision heads and its tokenizer --
+        # is downloaded from DFSS under the directory it names, and the bmodel
+        # keeps the compiler's own file name, which matches no prefix. Asking
+        # the file first would serve it as `chat`. The directory only decides
+        # when the *file* says nothing, so an operator who drops a
+        # `ppocrv6-...` bmodel into a directory called "mymodel" keeps the
+        # detector's kind, and every existing layout is unaffected.
         kind = kind_of_bmodel(primary.name)
+        if kind == "chat":
+            from_dir = kind_of_bmodel(entry.name)
+            if from_dir != "chat":
+                kind = from_dir
+        marker = config_marker_for(kind)
+        has_config = ((entry / "config" / marker).exists()
+                      or (entry / marker).exists()
+                      or (entry / "config" / "config.json").exists()
+                      or (entry / "config.json").exists())
         if kind == "ocr":
             # An OCR model is a directory of bmodels whose worker loads the
             # **detector** and finds the recognisers and (since layout mode) the

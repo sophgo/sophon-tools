@@ -377,6 +377,16 @@ export default function Models() {
                     </>
                   )}
                   <td style={{ whiteSpace: 'nowrap' }}>
+                    {/* Pieces a multi-file model is still missing. Shown next
+                        to the download button rather than only in the job log:
+                        a directory with the bmodel but no heads is exactly the
+                        state where "已下载" and "打不开" both look true. */}
+                    {!c.downloading && !dlActive.has(c.id) && c.missing_files?.length ? (
+                      <span className="note" data-testid={`catalog-missing-${c.id}`}
+                            style={{ display: 'block', marginBottom: 'var(--s-1)' }}>
+                        缺 {c.missing_files.join('、')}
+                      </span>
+                    ) : null}
                     {/* Acquiring a model is a different task from running one,
                         so its per-row action is secondary: the only filled
                         button on this page belongs to a model's own card

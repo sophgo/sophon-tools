@@ -1679,7 +1679,10 @@ async def decisions(request: Request, key_id: str = Depends(require_api_key)):
         actor=actor_from_key_id(store, key_id),
         params={"questions": [{"name": q["name"], "type": q["type"]}
                               for q in normalised["questions"]],
-                "images": len(blobs)},
+                "images": len(blobs),
+                # Recorded because it changes the numbers: two replies from the
+                # same prompt are only comparable at the same temperature.
+                "temperature": normalised.get("temperature", 1.0)},
         messages=[{"role": "user", "content": json.dumps(
             {"input": _decisions_record_input(normalised["input"]),
              "questions": normalised["questions"]},

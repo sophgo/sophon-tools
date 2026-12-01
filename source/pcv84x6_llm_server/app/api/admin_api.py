@@ -1017,7 +1017,7 @@ async def model_catalog(request: Request, _=Depends(require_admin)):
     next poll picks the result up. An offline board gets no update information
     rather than a slow or broken catalogue page.
     """
-    from ..core.downloader import CATALOG, update_status
+    from ..core.downloader import CATALOG, missing_required, update_status
 
     mgr = request.app.state.models
     dm = request.app.state.downloads
@@ -1030,9 +1030,23 @@ async def model_catalog(request: Request, _=Depends(require_admin)):
 
     out = []
     for m in CATALOG:
-        row = dict(m, installed=m["id"] in on_disk and m["id"] not in active,
-                   downloading=m["id"] in active)
         info = on_disk.get(m["id"])
+        # A model made of several pieces is installed only when every piece the
+        # worker needs is on disk. `discover_models` asks the weaker question --
+        # "is there a bmodel" -- which is right for the scanner and wrong for
+        # this page: Valen with its bmodel but no heads or tokenizer would show
+        # "已在磁盘" and then refuse to load, and the operator's obvious next
+        # move (download it again) would be disabled as "already installed".
+        # MYS-3181.
+        missing = (missing_required(m["id"], Path(info.path))
+                   if info is not None else [])
+        row = dict(m,
+                   installed=(m["id"] in on_disk and m["id"] not in active
+                              and not missing),
+                   downloading=m["id"] in active,
+                   # Named, not just counted: a card that says "缺 2 个文件"
+                   # without saying which is a support ticket.
+                   missing_files=(missing or None))
         if row["installed"] and info is not None:
             status = update_status(m, Path(info.path), dm.flags)
             if status is not None:

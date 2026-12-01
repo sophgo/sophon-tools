@@ -17,13 +17,11 @@ and the heads stay in ``tools/valen`` and run in the worker, where the model is.
 This file only decides whether a request is answerable, and pulls the images
 out of it.
 
-``temperature`` is accepted and ignored. It is part of the public contract and
-the official implementation applies it to the candidate logits; the port
-computes one distribution at the model's own scale, and silently applying a
-different temperature than the reference would make the numbers incomparable
-with the acceptance evidence. The field is validated (finite, > 0) so a
-nonsense value is still a 400, and ``docs/valen-decision.md`` §7.5.3 states the
-limitation.
+``temperature`` is validated here and **applied by the executor**, exactly as
+``valen_sdk.responses.answer`` applies it: ``softmax(logits / T)`` over each
+question's candidates. The default 1.0 is a no-op, which is why the accepted
+board cross-check -- which sends no temperature -- is unchanged. ``bbox``
+questions have no candidates and ignore it.
 """
 
 from __future__ import annotations
@@ -187,6 +185,11 @@ def validate(body: Any) -> dict:
         questions.append(entry)
 
     return {"input": source, "questions": questions,
+            # Carried through because the executor applies it: the official
+            # implementation calibrates the candidate logits with it
+            # (valen_sdk.responses.answer), and a caller that asks for a sharper
+            # distribution must get the same numbers the reference would.
+            "temperature": float(temperature),
             **({"model": body["model"]} if "model" in body else {})}
 
 
