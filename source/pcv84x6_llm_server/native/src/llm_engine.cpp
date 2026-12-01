@@ -187,11 +187,22 @@ cmd_trace_t& cmd_trace() {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Storage for an error message, sized so the longest message this engine
+// produces fits: the "row r may not see key c" refusal prints two positions,
+// two alignments and a remedy, and measures ~350 bytes today.
+//
+// It is a fixed array rather than a std::string because *storing* an error must
+// not allocate: the message that matters most is the one raised when allocation
+// just failed, and a std::string copy of it can fail in exactly the same way,
+// which turns a clean -1 into a std::bad_alloc thrown out of an extern "C"
+// entry. Nothing on the error path is allowed to be the thing that breaks.
+constexpr size_t kErrorCap = 512;
+
 struct Engine::Impl {
   bm_handle_t handle = nullptr;
   void* bmrt = nullptr;
   std::mutex mu;  // one NPU: every graph launch and state swap is serialised
-  std::string last_error;
+  char last_error[kErrorCap] = {};
   // Set when a launch or sync fails (the driver gives up after 120 s on a hung
   // TPU). The device is wedged until the board is rebooted, so every later
   // call fails at once instead of blocking for another 120 s.
@@ -280,9 +291,86 @@ struct Engine::Impl {
     return std::min(max_input, seq_len - 1);
   }
 
-  bool fail(const std::string& msg) {
-    last_error = msg;
-    std::fprintf(stderr, "[engine] %s\n", msg.c_str());
+  // Copy `msg` into `dst` with the same bounded, allocation-free rules as
+  // set_error. Kept separate because `fault_reason` has to outlive the next
+  // call's overwrite of last_error.
+  static void set_error_copy(char* dst, const char* msg) noexcept {
+    const size_t n = std::strlen(msg);
+    const size_t keep = n < kErrorCap ? n : kErrorCap - 4;
+    std::memcpy(dst, msg, keep);
+    if (keep < n) {
+      std::memcpy(dst + keep, "...", 4);  // includes the terminator
+    } else {
+      dst[keep] = '\0';
+    }
+  }
+
+  // Record an error message. Never allocates and never throws: the message is
+  // copied into a fixed buffer with a bounded copy, and a message longer than
+  // that is truncated with an explicit trailing "..." instead of being silently
+  // cut mid-word. See kErrorCap for why this is not a std::string.
+  void set_error(const char* msg) noexcept { set_error_copy(last_error, msg); }
+
+  bool fail(const std::string& msg) noexcept {
+    set_error(msg.c_str());
+    std::fprintf(stderr, "[engine] %s\n", last_error);
+    return false;
+  }
+
+  // A failure reported without touching the heap, not even to describe itself.
+  //
+  // `fmt` is a string literal whose "%d" placeholders are substituted by the
+  // bounded writer below -- character and integer arithmetic only, no
+  // std::string, no snprintf into a temporary, no allocation of any kind. The
+  // first "%d" takes `a`, the second takes `b`, exactly as printf reads.
+  //
+  // This is the path the mask setter takes when its own allocation failed: at
+  // that point there is by definition no headroom, and
+  // "set_prefill_visibility: out of memory holding a " + std::to_string(rows)
+  // would allocate again -- the very thing that just failed.
+  bool fail_literal(const char* fmt, long a = 0, long b = 0) noexcept {
+    size_t off = 0;
+    bool used_a = false;
+    auto put_char = [&](char c) {
+      if (off + 1 < kErrorCap) last_error[off++] = c;
+    };
+    auto put_long = [&](long v) {
+      char buf[24];
+      int i = 0;
+      unsigned long u = v < 0 ? 0UL - static_cast<unsigned long>(v)
+                              : static_cast<unsigned long>(v);
+      if (v < 0) put_char('-');
+      do {
+        buf[i++] = static_cast<char>('0' + u % 10);
+        u /= 10;
+      } while (u > 0);
+      while (i > 0) put_char(buf[--i]);
+    };
+    for (const char* p = fmt; *p; p++) {
+      if (*p == '%' && p[1] == 'd') {
+        put_long(used_a ? b : a);
+        used_a = true;
+        p++;
+      } else {
+        put_char(*p);
+      }
+    }
+    last_error[off] = '\0';
+    std::fprintf(stderr, "[engine] %s\n", last_error);
+    return false;
+  }
+
+  // Two literal strings joined into the error buffer, with no std::string
+  // temporary. Same reason as fail_literal: the caller is already out of memory.
+  bool fail_text(const char* a, const char* b) noexcept {
+    size_t off = 0;
+    auto put = [&](const char* s) {
+      while (*s && off + 1 < kErrorCap) last_error[off++] = *s++;
+    };
+    put(a);
+    put(b);
+    last_error[off] = '\0';
+    std::fprintf(stderr, "[engine] %s\n", last_error);
     return false;
   }
 
@@ -298,27 +386,33 @@ struct Engine::Impl {
   // per engine.
   //
   // `record_fault` is the only setter, so nothing can latch a fault without
-  // its reason attached.
-  std::string fault_reason;
+  // its reason attached. Plain char array for the same reason as last_error:
+  // latching a fault must not be the allocation that fails.
+  char fault_reason[kErrorCap] = {};
 
   // Latch the fault and record why. Called from every site that sets `fault`.
-  bool fault_out(const std::string& msg) {
-    if (fault_reason.empty()) fault_reason = msg;
+  bool fault_out(const std::string& msg) noexcept {
+    if (fault_reason[0] == '\0') set_error_copy(fault_reason, msg.c_str());
     fault = true;
     return fail(msg);
   }
 
   // `last_error` as the caller should see it: the recorded cause while the
   // engine is faulted, so a refusal after the first failure still explains
-  // itself.
-  const std::string& error() const { return fault ? fault_reason : last_error; }
+  // itself. Returned by value as a std::string for the public API only; the
+  // internal read is error_text().
+  const char* error_text() const { return fault ? fault_reason : last_error; }
 
   bool alloc(bm_device_mem_t* m, size_t bytes, const char* what) {
     if (bytes == 0) bytes = 4;
     if (bm_malloc_device_byte_heap_mask(handle, m, kNpuHeapMask,
                                         static_cast<unsigned int>(bytes)) !=
         BM_SUCCESS) {
-      return fail(std::string("NPU heap exhausted allocating ") + what);
+      // No NPU heap left. Two strings joined without a std::string temporary:
+      // this is the moment the host may be out of memory too, and the phrase
+      // "NPU heap exhausted" is what app/engine/native.py matches on to decide a
+      // request can be retried after freeing a session, so it must survive.
+      return fail_text("NPU heap exhausted allocating ", what);
     }
     owned.push_back(*m);
     zero(*m);
@@ -969,8 +1063,19 @@ int Engine::park_granule() const { return kParkGranule; }
 // While the engine is faulted this is the recorded cause, not the last
 // refusal: every call after the first failure short-circuits through the same
 // "NPU fault earlier in this process" message, and a caller that retried would
-// otherwise have lost what actually broke. See Impl::error().
-std::string Engine::last_error() const { return impl_->error(); }
+// otherwise have lost what actually broke. See Impl::error_text().
+//
+// Returning a std::string is fine here and only here: by the time a caller asks
+// what went wrong it is a normal call on a normal heap, and the copy is what
+// keeps the answer valid after the next engine call overwrites the buffer. The
+// paths that must survive a shortage -- the failures themselves -- write into
+// that buffer directly and never allocate.
+std::string Engine::last_error() const { return std::string(impl_->error_text()); }
+
+// The allocation-free read the C entries use on their failure path. The buffer
+// it points into is overwritten by the engine's next call, so the contract is
+// the same one llm_last_error() always had: valid until the next call.
+const char* Engine::last_error_c_str() const { return impl_->error_text(); }
 
 std::unique_ptr<Session> Engine::new_session() {
   std::unique_ptr<Session> s(new Session());
@@ -1204,14 +1309,12 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
     return true;
   }
   if (visible == nullptr || rows < 0) {
-    impl_->eng->last_error = "set_prefill_visibility: null matrix";
-    return false;
+    return impl_->eng->fail("set_prefill_visibility: null matrix");
   }
   if (!impl_->eng->prefill_mask) {
-    impl_->eng->last_error =
+    return impl_->eng->fail(
         "set_prefill_visibility: this bmodel's prefill graphs take no mask "
-        "(built with the baked-in causal mask)";
-    return false;
+        "(built with the baked-in causal mask)");
   }
   // Bound the matrix before allocating anything, and bound it by exactly what
   // prefill_impl() will later accept (Impl::prefill_mask_rows). That is what
@@ -1220,11 +1323,10 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
   // reserved, and the override it already had pending is left intact.
   const int max_rows = impl_->eng->prefill_mask_rows();
   if (rows > max_rows) {
-    impl_->eng->last_error =
-        "set_prefill_visibility: matrix is " + std::to_string(rows) + "x" +
-        std::to_string(rows) + ", but a masked prefill is a single chunk of at "
-        "most " + std::to_string(max_rows) + " tokens on this bmodel";
-    return false;
+    return impl_->eng->fail("set_prefill_visibility: matrix is " +
+                            std::to_string(rows) + "x" + std::to_string(rows) +
+                            ", but a masked prefill is a single chunk of at most " +
+                            std::to_string(max_rows) + " tokens on this bmodel");
   }
   // Both forms live on the session, not the engine: a matrix installed here is
   // readable only by this session's own next prefill, and the rows the decode
@@ -1233,16 +1335,18 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
   // matrix, which is why this builds into locals and swaps only on success.
   std::vector<unsigned char> flat;
   std::vector<std::vector<unsigned char>> per_row;
-  auto out_of_memory = [&]() {
-    impl_->eng->last_error =
-        "set_prefill_visibility: out of memory holding a " + std::to_string(rows) +
-        "x" + std::to_string(rows) + " matrix";
-    return false;
-  };
   // The per-row copy is a vector of vectors: `assign(n, inner)` copies the same
   // inner vector n times, so it needs n*rows bytes on top of the flat copy and
   // can fail in the middle of the outer assign. Both levels are inside the
   // guard for that reason.
+  //
+  // The handler is the one place in this file that cannot build its message the
+  // usual way: it runs because the heap just refused a request, so
+  // "out of memory holding a " + std::to_string(rows) + ... would allocate
+  // again and throw straight out of the extern "C" entry this exists to keep
+  // safe. fail_literal formats into the fixed error buffer with no heap at all.
+  // The `...` clause catches std::length_error as well, so *nothing* reaches
+  // the C caller as an exception -- the contract is -1 plus a message.
   try {
     flat.assign(visible, visible + static_cast<size_t>(rows) * rows);
     per_row.resize(static_cast<size_t>(rows));
@@ -1251,8 +1355,13 @@ bool Session::set_prefill_visibility(const unsigned char* visible, int rows) {
           flat.begin() + static_cast<size_t>(r) * rows,
           flat.begin() + static_cast<size_t>(r) * rows + rows);
     }
-  } catch (const std::bad_alloc&) {
-    return out_of_memory();
+  } catch (...) {
+    // `flat`/`per_row` are untouched by the caller's view either way: the
+    // pending matrix is swapped in only after every allocation succeeded.
+    return impl_->eng->fail_literal(
+        "set_prefill_visibility: out of memory holding a %dx%d matrix; the "
+        "previously installed matrix is unchanged",
+        rows, rows);
   }
   impl_->prefill_visible.swap(flat);
   impl_->prefill_visible_rows.swap(per_row);

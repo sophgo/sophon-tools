@@ -82,6 +82,13 @@ class Engine {
   // the cause to that shortcut leaves a faulted engine with no diagnosable
   // reason. The reason is stable for the engine's lifetime once set.
   std::string last_error() const;
+  // The same message without the copy: a pointer into an engine-owned buffer,
+  // valid until the next call on this engine. This is what the C entry points
+  // use, because they run on the failure path -- a std::string there can throw
+  // std::bad_alloc out of an extern "C" function, which is exactly the crash
+  // those entries promise not to have. Callers that want to keep the text
+  // should copy it (last_error()) while no failure is pending.
+  const char* last_error_c_str() const;
 
   // Returns nullptr only on allocation failure. Sessions must not outlive the
   // engine.

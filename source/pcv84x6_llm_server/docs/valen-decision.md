@@ -241,6 +241,42 @@ R3 的负向验证更直接：旧上限下传 `max_input+1 = 513` 的矩阵，�
 R4 的负向验证：把 `last_error()` 退回读原始字段，新增用例报 3 处失败（被拒的 decode/prefill
 分别报告 `decode before prefill` 和通用 fault 消息），首因确实丢了。
 
+### 5.4 二轮复验：内存持续不足时 C 接口必须仍返回 -1（MYS-3195）
+
+5.3 的 R3 只把 `assign` 包进了 try/catch，**失败之后**的处理仍然会分配内存：
+
+| 环节 | 为什么会分配 |
+|---|---|
+| `llm_engine.cpp` 的 OOM 诊断 | `"out of memory holding a " + std::to_string(rows) + "x" + ...` 每次都新建 `std::string` |
+| `Engine::last_error()` | 返回 `std::string` 副本，C 入口一读就复制一次 |
+| `c_api.cpp` 的 `set_error` | `g_last_error = msg` 是 `std::string` 赋值；容量不够时重新分配 |
+
+三条都在 `extern "C"` 入口的失败路径上。一旦分配持续失败，本该"已处理"的
+`std::bad_alloc` 会从 `extern "C"` 函数抛出 —— 那是 `std::terminate`，不是 `-1`。
+所以"分配失败被捕获了"和"分配失败时接口还能用"是两件事。
+
+现在这三处都不再分配：
+
+- `Impl::last_error` / `fault_reason` 改成固定 `char[512]`；`fail_literal()` 用只做字符与
+  整数运算的写入器拼消息（`"%dx%d"`），`fail_text()` 拼接两个字面量；
+- `Engine::last_error_c_str()` 返回指向该缓冲区的指针，C 入口的失败路径只读它，
+  不构造 `std::string`；`Engine::last_error()` 保留给已经能正常分配内存的调用方；
+- `c_api.cpp` 的 `g_last_error` 改成 `thread_local char[1024]`，`set_error` 做有界 memcpy。
+
+**契约**：`*err` 指向本线程的固定缓冲区，有效期到本线程下一次 `c_api` 调用；
+超出容量时截断并补 `...`，不切在半个字符上。前两个指针参数（`err` 为 `NULL`）同样适用。
+
+**负向验证**（`tests/native/test_mask_c_api.cpp`，替换全局 `operator new` 来计数并注入失败）：
+
+| 回退的改动 | 结果 |
+|---|---|
+| OOM 诊断改回 `std::string` 拼接 | `terminate called after throwing an instance of 'std::bad_alloc'` |
+| C 入口读回 `last_error()`（`std::string` 副本） | 同上 |
+| `g_last_error` 改回 `std::string` | 同上 |
+| 三处全部按 5.3 的原样 | 同上（`287 checks` 通过后 abort） |
+
+即三处**各自独立**都会让整条路径抛异常，只修一处不够。改动后主机用例 38 项全过。
+
 
 ## 6. 决策头在 CPU
 

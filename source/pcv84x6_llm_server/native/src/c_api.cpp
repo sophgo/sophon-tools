@@ -21,11 +21,39 @@
 
 namespace {
 
-thread_local std::string g_last_error;
+// The C ABI promises errors come back as return codes, never as exceptions:
+// these entries are called from ctypes, where an escaping C++ exception is
+// std::terminate in the worker process rather than a -1 the caller can read.
+// Two things can allocate on the way out, and both used to:
+//
+//   * `g_last_error = msg` -- a std::string assignment when the message does not
+//     fit the existing capacity;
+//   * `*err = g_last_error.c_str()` is free, but only if the assignment above
+//     succeeded, which is exactly what is not guaranteed when the caller is
+//     already out of memory.
+//
+// So the buffer is a fixed array: recording a message never allocates, and the
+// pointer handed to the caller stays valid until the next call on this thread.
+// 1024 bytes is twice the engine's own limit (kErrorCap in llm_engine.cpp), so a
+// message is never truncated twice; anything longer is cut with a trailing "..."
+// rather than mid-word.
+constexpr size_t kLastErrorCap = 1024;
+thread_local char g_last_error[kLastErrorCap] = {};
 
-void set_error(const char** err, const std::string& msg) {
-  g_last_error = msg;
-  if (err) *err = g_last_error.c_str();
+void set_error(const char** err, const char* msg) noexcept {
+  const size_t n = std::strlen(msg);
+  const size_t keep = n < kLastErrorCap ? n : kLastErrorCap - 4;
+  std::memcpy(g_last_error, msg, keep);
+  if (keep < n) {
+    std::memcpy(g_last_error + keep, "...", 4);  // includes the terminator
+  } else {
+    g_last_error[keep] = '\0';
+  }
+  if (err) *err = g_last_error;
+}
+
+void set_error(const char** err, const std::string& msg) noexcept {
+  set_error(err, msg.c_str());
 }
 
 }  // namespace
@@ -39,7 +67,7 @@ void* llm_engine_load(const char* model_path, int dev_id, const char** err) {
     return nullptr;
   }
   if (!e->load(model_path, dev_id)) {
-    set_error(err, e->last_error());
+    set_error(err, e->last_error_c_str());
     delete e;
     return nullptr;
   }
@@ -94,7 +122,7 @@ void* llm_session_new(void* eng, const char** err) {
   auto* e = static_cast<cv84x6::Engine*>(eng);
   auto s = e->new_session();
   if (!s) {
-    set_error(err, e->last_error());
+    set_error(err, e->last_error_c_str());
     return nullptr;
   }
   return s.release();
@@ -125,7 +153,7 @@ int prefill_common(bool append, void* eng, void* sess, const int* tokens, int n,
   const bool ok = append ? s->extend(tokens, n, pos3, imgs.data(), n_images)
                          : s->prefill(tokens, n, pos3, imgs.data(), n_images);
   if (!ok) {
-    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
     return -1;
   }
   return 0;
@@ -158,13 +186,13 @@ int llm_session_extend(void* eng, void* sess, const int* tokens, int n,
 // -- snapshots (prefix cache) ------------------------------------------------
 void* llm_session_snapshot(void* eng, void* sess, const char** err) {
   void* h = static_cast<cv84x6::Session*>(sess)->snapshot();
-  if (!h) set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+  if (!h) set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
   return h;
 }
 
 int llm_session_restore(void* eng, void* sess, void* snap, const char** err) {
   if (!static_cast<cv84x6::Session*>(sess)->restore(snap)) {
-    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
     return -1;
   }
   return 0;
@@ -183,12 +211,17 @@ void llm_session_set_exact_tail(void* sess, int rows) {
 // One-shot prefill mask override; see Session::set_prefill_visibility.
 // `visible` is rows*rows bytes, row-major, non-zero = visible; rows=0 restores
 // the default causal mask. Returns 0 on success, -1 on failure.
+//
+// Running out of memory is one of the failures, and it is the one that makes
+// this entry's contract hard: -1 and a message have to come back even when the
+// host cannot allocate, so nothing on the path after the failure allocates
+// either. See set_error() above and Impl::fail_literal() in llm_engine.cpp.
 int llm_session_set_prefill_visibility(void* eng, void* sess,
                                        const unsigned char* visible, int rows,
                                        const char** err) {
   auto* s = static_cast<cv84x6::Session*>(sess);
   if (!s->set_prefill_visibility(visible, rows)) {
-    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
     return -1;
   }
   return 0;
@@ -205,11 +238,11 @@ int llm_session_last_hidden(void* sess, uint16_t* out, int n) {
 // Returns the next token id (>= 0) or -1 on failure.
 int llm_session_decode(void* eng, void* sess, const char** err) {
   const int id = static_cast<cv84x6::Session*>(sess)->decode();
-  if (id < 0) set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+  if (id < 0) set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error_c_str());
   return id;
 }
 
-const char* llm_last_error() { return g_last_error.c_str(); }
+const char* llm_last_error() { return g_last_error; }
 
 // -- tokenizer --------------------------------------------------------------
 //
