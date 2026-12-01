@@ -21,9 +21,9 @@ python3 run_onnx_reference.py --model <onnx-fp32> --out onnx.json \
 python3 dump_official_plan.py                # 落到 official_plans.json
 
 # 4) 板端执行（两种入口）
-python3 run_valen.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
+python3 run_valen.py --bmodel <bmodel> --lib ../../build/inputs/lib/libcv84x6_llm.so \
     --plans official_plans.json --heads heads.npz --image scene.png --out board.json
-python3 run_valen.py --bmodel <bmodel> --lib <libcv84x6_llm.so> \
+python3 run_valen.py --bmodel <bmodel> --lib ../../build/inputs/lib/libcv84x6_llm.so \
     --request request.json --tokenizer <tokenizer dir> --heads heads.npz \
     --media-root <dir with the images> --out board.json
 
@@ -164,4 +164,3 @@ null 报 `null_value`，`compare.py` 同理区分 `missing_answer` 与 `null_ans
 
 不做替换的理由很直接：替换后算出的参考对应的是另一张图，板端永远对不上；
 而"只问 predicate 的图片请求拿到 0 分"这个现场问题，正是图片根本没被送进去造成的。
-
