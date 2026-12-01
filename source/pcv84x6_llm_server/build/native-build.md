@@ -1,12 +1,17 @@
 # 原生引擎库的构建记录
 
-## Valen 执行器使用的共享库
+## Valen 执行器使用的共享库（v0.6.39）
 
-固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库提交
-`ad93151a0d4d854e1fd20223f3faec93ad5f9fbc` 的完整 `native/` 目录，
-子树为 `873d5d9e1e062335bb458e7fb1b33c8722870680`。在 CV84X6（aarch64）使用
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`e1036713fb352c60311f3a99b7d1db7a9167d0bd` 的完整 `native/` 目录，
+子树为 `536de3cced707599d672444eb9d45ef8a3d9079a`。在 CV84X6（aarch64）使用
 GCC 11.4.0、CMake 3.22.1 构建。库的 SHA256 为
-`23443c4ffd63a158f1e3c6e2745aedc4286cfaec274bcfa60e4d94e9feccf8fe`。
+`1eb80fa25314a4bcf90ac33c58b493cdaa7602befe29ea4924329ffb11e2ef01`（934,440 字节）。
+
+按 `build/README.md` 的约定，源码与产物分两次提交：**A** 是引擎源码（本文件与
+`source-commit.txt` 指向它），**B** 在其上加入 `libcv84x6_llm.so` 与 `SHA256SUMS`。
+构建前已逐文件核对：板上解包出来的 `native/` 与 `git archive A:source/pcv84x6_llm_server/native`
+**完全相同**，所以本记录描述的是这份源码真实产出的库，而不是另一次构建。
 
 在子项目根目录执行：
 
@@ -15,9 +20,30 @@ cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release -DLIBSOPHON=/opt/soph
 cmake --build build-native --target cv84x6_llm -j4
 ```
 
-板端导出表保留 v0.6.38 的全部 80 个 C 入口，新增 `llm_session_set_prefill_visibility`。
-11 个文本和图文请求对官方 CPU FP32 ONNX 的 38 项比较通过。关闭自定义掩码时，
-两个不同提示各解码 12 个 token，串行、交错和新建会话均与 v0.6.38 逐 token 一致。
+**这一版改了什么**：MYS-3193 的 R1–R5 —— 掩码契约从"记着谁的矩阵"补成"这个矩阵这台硬件
+能不能跑"。旧库在无法表达的可见关系上会**静默改回因果掩码并返回成功**，还会在 C 接口上抛
+`std::bad_alloc`、在清 KV 尾部失败后继续推理、并在同一会话后续 prefill 上重复付 2.50 GiB
+的清零。逐项说明见 `docs/valen-decision.md` §5.2。
+
+**导出表**：完整保留 v0.6.38 的全部 80 个 C 入口，`llm_session_set_prefill_visibility` 仍在。
+按符号全量对比，旧库导出无一丢失，新增 2 个（`Session::prefill_alignment()`，以及
+`Impl::zero_tail` 由 `void` 改为 `bool` 带来的符号）。`readelf -d` 的 `NEEDED`/`RUNPATH`
+与上一版逐项相同：
+
+```
+NEEDED  libbmrt.so.1.0 libbmlib.so.0 libjpeg.so.8 libz.so.1
+        libstdc++.so.6 libm.so.6 libgcc_s.so.1 libc.so.6 ld-linux-aarch64.so.1
+RUNPATH /opt/sophon/libsophon-current/lib
+```
+
+**板端验证（10184，CV84X6 ASIC，libsophon 0.4.15）**：原生 250 + 292 + 761 项检查全通过；
+10 个有效公开请求（7 图文 + 3 文本）对官方 CPU FP32 ONNX 参考的 36 项数值比较通过，
+最大绝对误差 0.008801；两条错误路径（视频、缺图）与上一轮逐字一致；因果隔离探针
+（串行、逐步交错、新建会话）8 个 token 与已验收的 v0.6.38 轮次**逐 token 相同**。
+既有服务全程 `active`、PID 5547、`/health` 200 未变。
+
+`r4_shelf_change` 与 `r4_small_image` 换的是另外两张图（shelf.png / small512.png），
+官方参考里没有同输入用例，因此只作为覆盖记录，不与 scene.png 的参考比较。
 
 ## v0.6.38 历史构建
 
