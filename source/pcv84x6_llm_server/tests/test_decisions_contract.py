@@ -371,48 +371,29 @@ def test_temperature_reaches_the_executor():
     assert contract.validate({"input": "x", "questions": [_one()]})["temperature"] == 1.0
 
 
-def test_temperature_reshapes_the_distribution():
-    """``softmax(logits / T)``, which is what the official SDK computes.
-
-    Checked against the SDK's own formula rather than against rounded constants:
-    a low temperature must sharpen, a high one must flatten, both must still sum
-    to 1, and the argmax must not move (a calibration is not a re-ranking).
-    """
-    import sys
-    from pathlib import Path
+@pytest.mark.parametrize(("temperature", "expected"), [
+    (1.0, 2 / 3),
+    (0.5, 4 / 5),
+    (2.0, 2 ** 0.5 / (1 + 2 ** 0.5)),
+    (1e-310, 1.0),
+])
+def test_temperature_reshapes_the_distribution(temperature, expected, monkeypatch):
+    from types import SimpleNamespace
 
     import numpy as np
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools" / "valen"))
-    import run_valen as rv
+    from app.engine.valen import _tools
 
-    logits = np.array([1.0, -2.0, 0.5], dtype=np.float32)
-
-    def official(scores, temperature):
-        """valen_sdk.responses.answer, verbatim."""
-        s = np.asarray(scores, dtype=np.float64)
-        probs = np.exp((s - s.max()) / temperature)
-        return (probs / probs.sum()).tolist()
-
-    hot, warm, cold = (official(logits, t) for t in (2.0, 1.0, 0.5))
-    assert warm == official(logits, 1.0)
-    assert max(cold) > max(warm) > max(hot), "a low temperature must sharpen"
-    assert min(cold) < min(warm) < min(hot), "and a high one must flatten"
-    for dist in (hot, warm, cold):
-        assert abs(sum(dist) - 1.0) < 1e-9
-        assert int(np.argmax(dist)) == int(np.argmax(logits)), (
-            "calibration must not change which candidate wins")
-
-    # The executor's own code path, at a non-default temperature, must produce
-    # the same numbers as the official formula.
-    features = np.zeros((3, 4, 8), dtype=np.float32)
-    for index in range(3):
-        features[index, :, index] = 1.0
-    with np.errstate(invalid="ignore"):
-        scaled = (np.asarray([1.0, -2.0, 0.5], dtype=np.float64) / 0.5)
-    probs = np.exp(scaled - scaled.max())
-    probs = probs / probs.sum()
-    assert probs.tolist() == pytest.approx(cold)
-    # ...and `rv.evaluate` divides by the same field (its default keeps the
-    # accepted board numbers: see the `temperature != 1.0` guard).
-    assert "temperature" in rv.evaluate.__doc__
+    _, runner, heads = _tools()
+    # Candidate odds at T=1 are 1:2. The shared offset must cancel even at
+    # temperatures where dividing the individual logits would overflow.
+    logits = np.array([2.0, 2.0 + np.log(2.0)])
+    mixer = SimpleNamespace(features=lambda rows, spans: rows, forward=lambda features: logits)
+    monkeypatch.setattr(heads, "MixerHead", lambda weights: mixer)
+    monkeypatch.setattr(heads, "GroundingHead", lambda weights: None)
+    question = {"qid": "q", "kind": "choice", "keys": ["a", "b"],
+                "context_span": [0, 1], "instruction_span": [1, 2],
+                "candidate_spans": [[2, 3], [3, 4]], "readout": 4}
+    answer = runner.evaluate({"questions": [question]}, None, {}, temperature)["q"]
+    assert answer["probabilities"] == pytest.approx({"a": 1 - expected, "b": expected})
+    assert answer["choice"] == "b"

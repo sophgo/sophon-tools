@@ -339,12 +339,10 @@ def evaluate(plan, hidden_rows, heads, temperature=1.0):
         features = mixer.features(hidden_rows, spans)
         logits = mixer.forward(features)
         scores = logits.astype(np.float64)
-        # Official calibration (valen_sdk.responses.answer): divide the logits
-        # before the softmax. `temperature == 1` leaves the accepted numbers
-        # byte-identical, which is what keeps the board cross-check comparable.
-        if temperature != 1.0:
-            scores = scores / float(temperature)
-        probs = np.exp(scores - scores.max())
+        # Center first so the maximum stays zero even at very small T.
+        # Other logits may scale to -inf, which correctly gives zero weight.
+        with np.errstate(over="ignore", under="ignore"):
+            probs = np.exp((scores - scores.max()) / temperature)
         probs = (probs / probs.sum()).tolist()
         if question["kind"] == "noul":
             out[question["qid"]] = {"type": "noul",
