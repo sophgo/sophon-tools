@@ -153,6 +153,17 @@ class Session {
   // this query"; it is converted to the graph's additive dtype here. The call
   // fails if the bmodel has no mask input. Passing rows == 0 restores the
   // default causal behaviour.
+  //
+  // "The next prefill() only" is literal, and it is scoped to this session:
+  //
+  //   * The override is consumed by that call whichever way it ends -- success,
+  //     a rejected prompt, a failed launch -- so a failure cannot leave a live
+  //     matrix behind for the next caller.
+  //   * It is invisible to every other session on the engine, and a plain
+  //     decode() never applies it: a decode step is causal by construction.
+  //   * It applies to the rows replayed through the decode graphs inside that
+  //     same prefill (a dynamic prompt's tail), so the whole prompt sees one
+  //     structure.
   bool set_prefill_visibility(const unsigned char* visible, int rows);
 
   // Copy of the state at the current length (FA KV + linear state + last token).
