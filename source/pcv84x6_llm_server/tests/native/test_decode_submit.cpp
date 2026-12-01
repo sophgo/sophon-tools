@@ -61,6 +61,57 @@ bool load(Fixture* f, bool linear_inplace = true) {
   return f->loaded;
 }
 
+// Load the fake model with a *masked* prefill graph (the Valen layout: the FA
+// prefill graph takes its attention mask as a third input). Without it the
+// engine refuses set_prefill_visibility outright, so every one-shot override
+// test needs this fixture.
+bool load_masked(Fixture* f, bool linear_inplace = true) {
+  fake_bm::build("q", linear_inplace, /*hidden=*/16, /*seq=*/256,
+                 /*prefill_mask=*/true);
+  f->loaded = f->eng.load(g_model, 0);
+  if (!f->loaded) std::fprintf(stderr, "load failed: %s\n", f->eng.last_error().c_str());
+  return f->loaded;
+}
+
+// A caller-supplied visibility matrix: `n` x `n`, row-major, non-zero =
+// visible. `wide` marks every row visible to every key, which no causal mask
+// can produce -- so a test can tell "the engine applied the override" from
+// "the engine fell back to causal" by looking at any single lane above the
+// diagonal.
+std::vector<unsigned char> wide_matrix(int n) {
+  return std::vector<unsigned char>(static_cast<size_t>(n) * n, 1);
+}
+
+// True when row `r` of a submitted mask is purely causal (key c visible iff
+// c <= r for every c < limit, everything at or past `limit` hidden).
+bool row_is_causal(const std::vector<unsigned char>& row, int r, int limit) {
+  for (int c = 0; c < static_cast<int>(row.size()); c++) {
+    const bool want = (c <= r && c < limit);
+    if ((row[static_cast<size_t>(c)] != 0) != want) return false;
+  }
+  return true;
+}
+
+// True when any lane above the diagonal is visible in row `r` -- i.e. the row
+// is *not* something the default causal mask could have produced.
+bool row_sees_ahead(const std::vector<unsigned char>& row, int r) {
+  for (int c = r + 1; c < static_cast<int>(row.size()); c++)
+    if (row[static_cast<size_t>(c)]) return true;
+  return false;
+}
+
+// True when `row` is the causal decode mask for KV slot `cur_pos`: keys
+// [0, cur_pos) visible, [cur_pos, win] hidden. The last lane (the one past the
+// window) is left visible by the engine and is not part of the question, so it
+// is exempt -- what matters is that no key *after* cur_pos inside the window is
+// visible, which is what a leaked bidirectional row would do.
+bool row_is_decode_causal(const std::vector<unsigned char>& row, int cur_pos) {
+  const int win = static_cast<int>(row.size()) - 1;  // last lane is outside
+  for (int c = 0; c < win; c++)
+    if ((row[static_cast<size_t>(c)] != 0) != (c < cur_pos)) return false;
+  return true;
+}
+
 // Drive one token through a session, returning the token id.
 int step(cv84x6::Session* s) { return s->decode(); }
 
@@ -831,6 +882,249 @@ void test_decode_rejects_a_missing_last_token() {
   check(!f.eng.fault(), "an empty-session decode is not an NPU fault");
 }
 
+// --- 14: a one-shot mask override belongs to ONE prefill of ONE session ------
+// The header says: "Override the prefill attention mask for the next prefill()
+// only." The implementation kept the per-row visibility in Engine::Impl and
+// cleared it only on prefill's success path, so it outlived the call it was
+// meant for -- and because Engine::Impl is shared, another session adopting it
+// is a cross-session leak, not merely a stale value.
+//
+// These tests pin the contract down from each direction: the next prefill of
+// the same session, an unrelated session on the same engine, the decode tail
+// that replays prompt rows through the decode graphs, a failed prefill, and
+// session teardown.
+
+// 14a: the override applies to exactly the prefill that follows it, then stops.
+// A second prefill on the SAME session must be back to causal, whatever the
+// first one was handed.
+void test_visibility_is_consumed_by_the_next_prefill_only() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  // 64 rows is the alignment the prefill graph runs at: a shorter prompt is
+  // replayed through the decode graphs and never reaches the masked prefill.
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+  auto s = f.eng.new_session();
+
+  // First prefill: install a mask where every row sees every key.
+  auto wide = wide_matrix(n);
+  check(s->set_prefill_visibility(wide.data(), n), "set_prefill_visibility accepts an n x n matrix");
+  fake_bm::launches.clear();
+  check(s->prefill(prompt.data(), n, nullptr, nullptr, 0), "the first prefill succeeds");
+  auto masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "the prefill FA graph was launched with a mask input");
+  if (!masked.empty()) {
+    check(masked.back()->mask_dims == std::vector<int>({1, 1, n, n}),
+          "the submitted mask has the caller's shape");
+    // The last row can only see every key if the override was applied -- a
+    // causal mask would hide everything past the diagonal.
+    check(row_sees_ahead(masked.back()->mask_visible[0], 0),
+          "the submitted mask is the caller's bidirectional structure, not causal");
+  }
+
+  // Second prefill on the SAME session, with no new override: must be causal.
+  fake_bm::launches.clear();
+  check(s->prefill(prompt.data(), n, nullptr, nullptr, 0), "the second prefill succeeds");
+  masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "the second prefill also launches the masked FA graph");
+  if (!masked.empty()) {
+    bool all_causal = true;
+    for (int r = 0; r < n; r++)
+      if (!row_is_causal(masked.back()->mask_visible[r], r, n)) all_causal = false;
+    check(all_causal, "a prefill with no new override gets the default causal mask, "
+                      "not the previous call's matrix");
+  }
+}
+
+// 14b: the override does not leak to another session on the same engine.
+// This is the isolation half: Engine::Impl is shared, the per-row visibility
+// used to live there, and any other session's prefill picked it up.
+void test_visibility_does_not_leak_to_another_session() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  // 64 rows: the alignment the masked prefill graph runs at.
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+  auto a = f.eng.new_session();
+  auto b = f.eng.new_session();
+
+  // A installs a mask for its own prefill...
+  auto wide = wide_matrix(n);
+  check(a->set_prefill_visibility(wide.data(), n), "session A installs a matrix");
+  check(a->prefill(prompt.data(), n, nullptr, nullptr, 0), "session A prefills");
+
+  // ...and B, which never set one, must still get a causal mask.
+  fake_bm::launches.clear();
+  check(b->prefill(prompt.data(), n, nullptr, nullptr, 0), "session B prefills");
+  auto masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "session B launched the masked FA graph");
+  if (!masked.empty()) {
+    bool all_causal = true;
+    for (int r = 0; r < n; r++)
+      if (!row_is_causal(masked.back()->mask_visible[r], r, n)) all_causal = false;
+    check(all_causal,
+          "session B's prefill is causal -- session A's override did not leak into it");
+  }
+
+  // And B's prefill must not have consumed anything of A's either: A's next
+  // prefill, after reinstalling, still honours its own matrix.
+  check(a->set_prefill_visibility(wide.data(), n), "session A installs a matrix again");
+  fake_bm::launches.clear();
+  check(a->prefill(prompt.data(), n, nullptr, nullptr, 0), "session A prefills again");
+  masked = fake_bm::masked_prefills();
+  if (!masked.empty())
+    check(row_sees_ahead(masked.back()->mask_visible[0], 0),
+          "session A's own override still applies to its own next prefill");
+}
+
+// 14c: a REJECTED prompt (a caller error, so the engine can keep running)
+// consumes the override. The success path was the only one that cleared it, so
+// a caller whose prefill failed left a live matrix for the next prefill.
+void test_visibility_is_cleared_when_a_prompt_is_rejected() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  f.eng.set_vocab_size(100);
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+  auto s = f.eng.new_session();
+
+  auto wide = wide_matrix(n);
+  check(s->set_prefill_visibility(wide.data(), n), "install a matrix");
+  std::vector<int> bad = prompt;
+  bad[n - 1] = 9999;
+  check(!s->prefill(bad.data(), n, nullptr, nullptr, 0), "a prompt with an out-of-range id is rejected");
+  check(!f.eng.fault(), "a caller error does not fault the engine");
+
+  // The session recovers, but the override must not have survived the rejected
+  // call: its next prefill gets the default causal structure.
+  fake_bm::launches.clear();
+  check(s->prefill(prompt.data(), n, nullptr, nullptr, 0), "the session recovers with a valid prompt");
+  auto masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "the recovery prefill launched the masked FA graph");
+  if (!masked.empty()) {
+    bool all_causal = true;
+    for (int r = 0; r < n; r++)
+      if (!row_is_causal(masked.back()->mask_visible[r], r, n)) all_causal = false;
+    check(all_causal, "the rejected prefill consumed the override; the next one is causal");
+  }
+}
+
+// 14d: a plain decode() never carries ANOTHER session's prefill override.
+//
+// This is the leak that matters most: decode_layers() reads the engine-wide
+// per-row matrix, so a matrix left behind by a failed prefill did not just
+// change the next prefill -- it changed every later decode() of every session
+// on the engine, making a causal step attend over KV slots it must not see.
+void test_a_plain_decode_does_not_carry_another_sessions_override() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  f.eng.set_vocab_size(100);
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+
+  // Session B: a short, entirely ordinary conversation.
+  auto b = f.eng.new_session();
+  check(b->prefill(prompt.data(), 8, nullptr, nullptr, 0), "session B prefills 8 rows");
+  check(b->decode() >= 0, "session B decodes once");
+  const int b_len = b->token_len();
+  check(b_len == 8, "session B's history is 8, got " + std::to_string(b_len));
+
+  // Session A installs an all-visible 64x64 matrix and then has its prefill
+  // REJECTED -- a caller error, so the engine keeps running and the matrix
+  // stays behind on the success-path-only clear.
+  auto a = f.eng.new_session();
+  auto wide = wide_matrix(n);
+  check(a->set_prefill_visibility(wide.data(), n), "session A installs a matrix");
+  std::vector<int> bad = prompt;
+  bad[n - 1] = 9999;
+  check(!a->prefill(bad.data(), n, nullptr, nullptr, 0), "session A's prefill is rejected");
+  check(!f.eng.fault(), "a rejected prompt does not fault the engine");
+
+  // B's next decode is a causal step at slot 8: exactly 8 keys visible.
+  fake_bm::launches.clear();
+  check(b->decode() >= 0, "session B decodes again");
+  int masks = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net != "block_cache_3" || !l.has_mask || l.mask_visible.empty()) continue;
+    masks++;
+    int visible = 0;
+    for (auto v : l.mask_visible[0]) visible += v ? 1 : 0;
+    check(row_is_decode_causal(l.mask_visible[0], b_len),
+          "session B's decode mask covers exactly its own " + std::to_string(b_len) +
+              " keys (" + std::to_string(visible) + " visible); it must not pick up "
+              "another session's 64-row override");
+  }
+  check(masks > 0, "the decode's FA graph did submit a mask");
+}
+
+// 14e: a session destroyed mid-override must not leave the matrix behind.
+// The destructor frees the session's park buffers; the shared per-row matrix
+// is engine state, so it has to be released with the session that owns it.
+void test_visibility_is_released_with_its_session() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+  auto survivor = f.eng.new_session();
+
+  {
+    auto doomed = f.eng.new_session();
+    auto wide = wide_matrix(n);
+    check(doomed->set_prefill_visibility(wide.data(), n), "the doomed session installs a matrix");
+    // Destroyed without ever prefilling: the override is still pending.
+  }
+  // No set_prefill_visibility on `survivor`, so it must be causal.
+  fake_bm::launches.clear();
+  check(survivor->prefill(prompt.data(), n, nullptr, nullptr, 0), "the surviving session prefills");
+  auto masked = fake_bm::masked_prefills();
+  check(!masked.empty(), "the survivor launched the masked FA graph");
+  if (!masked.empty()) {
+    bool all_causal = true;
+    for (int r = 0; r < n; r++)
+      if (!row_is_causal(masked.back()->mask_visible[r], r, n)) all_causal = false;
+    check(all_causal,
+          "a destroyed session's pending override did not reach another session");
+  }
+}
+
+// 14f: the engine-wide "a mask was used, so always clear FA" flag must not
+// outlive the session that set it.
+//
+// `mask_override_used` made EVERY later fresh prefill on the engine memset the
+// whole FA K/V pair (2.50 GiB, 44 ms on the board). The header's "next prefill
+// only" says nothing of the sort: once no session holds an override, a fresh
+// prefill is back to the cheap path.
+void test_a_mask_override_does_not_make_every_later_prefill_clear_fa() {
+  Fixture f;
+  if (!load_masked(&f)) { check(false, "masked model loads"); return; }
+  const StateAddrs a = state_addrs(f.eng);
+  const int n = 64;
+  std::vector<int> prompt(static_cast<size_t>(n));
+  for (int i = 0; i < n; i++) prompt[static_cast<size_t>(i)] = 1 + (i % 7);
+
+  {
+    auto s = f.eng.new_session();
+    auto wide = wide_matrix(n);
+    check(s->set_prefill_visibility(wide.data(), n), "a session installs an override");
+    check(s->prefill(prompt.data(), n, nullptr, nullptr, 0), "that prefill runs");
+  }  // session destroyed: no override is live anywhere on this engine
+
+  auto later = f.eng.new_session();
+  fake_bm::memsets.clear();
+  check(later->prefill(prompt.data(), n, nullptr, nullptr, 0), "a later prefill runs");
+  check(fake_bm::memsets_of(a.fa_k) == 0,
+        "a fresh prefill with no live override does not memset the FA K buffer (" +
+            std::to_string(fake_bm::memsets_of(a.fa_k)) + " clears)");
+  check(fake_bm::memsets_of(a.fa_v) == 0,
+        "a fresh prefill with no live override does not memset the FA V buffer (" +
+            std::to_string(fake_bm::memsets_of(a.fa_v)) + " clears)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -854,6 +1148,14 @@ int main(int argc, char** argv) {
   test_fresh_prefill_leaves_fa_state_alone();
   test_load_and_restore_still_clear_state();
   test_park_unpark_keeps_kv_across_resident_switch();
+
+  // A one-shot prefill mask override belongs to one prefill of one session.
+  test_visibility_is_consumed_by_the_next_prefill_only();
+  test_visibility_does_not_leak_to_another_session();
+  test_visibility_is_cleared_when_a_prompt_is_rejected();
+  test_a_plain_decode_does_not_carry_another_sessions_override();
+  test_visibility_is_released_with_its_session();
+  test_a_mask_override_does_not_make_every_later_prefill_clear_fa();
 
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

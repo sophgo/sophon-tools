@@ -1,4 +1,25 @@
-# 原生引擎库的构建记录（v0.6.38）
+# 原生引擎库的构建记录
+
+## Valen 执行器使用的共享库
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库提交
+`ad93151a0d4d854e1fd20223f3faec93ad5f9fbc` 的完整 `native/` 目录，
+子树为 `873d5d9e1e062335bb458e7fb1b33c8722870680`。在 CV84X6（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 构建。库的 SHA256 为
+`23443c4ffd63a158f1e3c6e2745aedc4286cfaec274bcfa60e4d94e9feccf8fe`。
+
+在子项目根目录执行：
+
+```sh
+cmake -S native -B build-native -DCMAKE_BUILD_TYPE=Release -DLIBSOPHON=/opt/sophon/libsophon-current
+cmake --build build-native --target cv84x6_llm -j4
+```
+
+板端导出表保留 v0.6.38 的全部 80 个 C 入口，新增 `llm_session_set_prefill_visibility`。
+11 个文本和图文请求对官方 CPU FP32 ONNX 的 38 项比较通过。关闭自定义掩码时，
+两个不同提示各解码 12 个 token，串行、交错和新建会话均与 v0.6.38 逐 token 一致。
+
+## v0.6.38 历史构建
 
 本文件记录 `build/inputs/lib/libcv84x6_llm.so` 这一次**实际是怎么构建出来的**。
 它存在的理由很具体：0.6.37 及更早的包用的是私有仓库快照里的预编译库，

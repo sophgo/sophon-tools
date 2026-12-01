@@ -48,6 +48,26 @@ struct Launch {
   // Each output's device address, so a test can tell which KV slot a decode
   // wrote by comparing against the session buffer's base address.
   std::vector<unsigned long long> out_sizes;
+
+  // ---- attention mask, for the graphs that take one -----------------------
+  // A prefill FA graph's mask is input 2, a decode FA graph's is input 2 as
+  // well, but the two are shaped differently ([1,1,L,L] vs [1,1,1,win]) and a
+  // test has to be able to tell one from the other. Recorded before the launch
+  // so a test reads what the graph was actually handed, not what a later
+  // launch overwrote.
+  bool has_mask = false;
+  std::vector<int> mask_dims;               // shape of the mask input
+  std::vector<uint16_t> mask;               // raw mask lanes (bf16 bits)
+  // Rows of the mask as visible-key booleans (lane == 0 means visible): the
+  // engine writes 0 for visible and mask_value for hidden, in whatever dtype
+  // the graph declared, so "visible" is exactly the zero lanes.
+  std::vector<std::vector<unsigned char>> mask_visible;
+
+  // True when this launch is the FA prefill graph's (masked prefill) rather
+  // than a decode graph's: the mask is square.
+  bool is_masked_prefill() const {
+    return has_mask && mask_dims.size() == 4 && mask_dims[2] == mask_dims[3];
+  }
 };
 inline std::vector<Launch> launches;
 // Number of launches issued at the moment of each sync. Consecutive entries
@@ -294,6 +314,23 @@ inline int launches_of(const std::string& net) {
   int n = 0;
   for (const auto& l : launches) n += (l.net == net);
   return n;
+}
+
+// The last launch of `net`, or nullptr when it never ran. The mask tests need
+// "what was the graph handed on THIS call", and a session that prefills twice
+// has two of them.
+inline const Launch* last_launch_of(const std::string& net) {
+  for (size_t i = launches.size(); i-- > 0;)
+    if (launches[i].net == net) return &launches[i];
+  return nullptr;
+}
+
+// Every masked-prefill launch, in submission order.
+inline std::vector<const Launch*> masked_prefills() {
+  std::vector<const Launch*> out;
+  for (const auto& l : launches)
+    if (l.is_masked_prefill()) out.push_back(&l);
+  return out;
 }
 
 // Longest run of launches with no sync in between -- i.e. how deep the engine

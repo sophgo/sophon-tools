@@ -180,6 +180,20 @@ void llm_session_set_exact_tail(void* sess, int rows) {
   static_cast<cv84x6::Session*>(sess)->set_exact_tail(rows);
 }
 
+// One-shot prefill mask override; see Session::set_prefill_visibility.
+// `visible` is rows*rows bytes, row-major, non-zero = visible; rows=0 restores
+// the default causal mask. Returns 0 on success, -1 on failure.
+int llm_session_set_prefill_visibility(void* eng, void* sess,
+                                       const unsigned char* visible, int rows,
+                                       const char** err) {
+  auto* s = static_cast<cv84x6::Session*>(sess);
+  if (!s->set_prefill_visibility(visible, rows)) {
+    set_error(err, static_cast<cv84x6::Engine*>(eng)->last_error());
+    return -1;
+  }
+  return 0;
+}
+
 int llm_session_debug_rows(void* sess, uint16_t* out, int n) {
   return static_cast<cv84x6::Session*>(sess)->debug_rows(out, n);
 }
