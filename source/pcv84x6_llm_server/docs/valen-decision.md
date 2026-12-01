@@ -162,6 +162,39 @@ indices = [i for i, (a, b) in enumerate(encoded["offset_mapping"]) if a < span[1
 `Session::set_prefill_visibility()` 是一次性覆盖 prefill 掩码的入口；
 配合 `prefill_visible_rows` 让回放行也拿到同一结构。
 
+### 5.1 ★ 一次性覆盖必须真正是一次性、且属于设置它的那个会话
+
+上面三处修复把"掩码能不能生效"解决了，但把覆盖矩阵放在 `Engine::Impl` 里就是错的：
+同一个引擎上有多个会话，而 `Engine::Impl` 是它们共享的。头文件写的是
+"Override the prefill attention mask for **the next prefill() only**"，实现却有两个问题：
+
+| 问题 | 后果 |
+|---|---|
+| 矩阵存在 `Engine::Impl`，`prefill_visible_rows` 由 `Session::decode()` 的 `decode_layers()` 读取 | 一次没清掉的矩阵会改变**别的会话**的普通 decode，让它对不该看见的 KV 槽做注意力 |
+| 只有 prefill 的**成功**路径清矩阵 | `prefill_impl` 有 16 处提前返回；任一失败（非法 token、launch 失败、超长 prompt）都会把矩阵留在引擎上，下一次任何会话的调用都吃到它 |
+| `mask_override_used` 是引擎级粘性标志 | 一次 Valen 请求之后，**每次** fresh prefill 都永久清零 2.50 GiB FA KV（板上 44 ms），普通因果模型也不例外 |
+
+修法是把状态搬回 `Session::Impl` 并用作用域守卫消费：
+
+```cpp
+bool Session::prefill_impl(...) {
+  std::lock_guard<std::mutex> guard(e->mu);
+  struct MaskScope {                       // 所有出口都清，包括以后的 return
+    Impl* s;
+    ~MaskScope() { s->prefill_visible.clear(); s->prefill_visible_rows.clear(); }
+  } mask_scope(s);
+  ...
+}
+```
+
+`decode_layers()` 不再读共享状态，而是收一个 `const std::vector<std::vector<unsigned char>>*`：
+prefill 的尾部回放传本会话自己的行，普通 `decode()` 传 `nullptr`（只能提交因果掩码）。
+`mask_override_used` 整个删掉 —— "这个会话可能读到陈旧槽"是**会话**的属性，不是引擎的。
+
+`tests/native/test_decode_submit.cpp` 的 14a–14f 按每条契约各写一个用例，其中 14d 复现的正是
+跨会话泄漏：会话 B（history 8）在会话 A 的 prefill 被拒之后 decode，掩码可见 65 个 key 而不是 8 个。
+
+
 ## 6. 决策头在 CPU
 
 Mixer / Grounding 是普通 MLP/GELU/Softplus，几 k FLOP × 几十行，放 NPU 得不偿失。

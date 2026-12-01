@@ -311,6 +311,39 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
       dims.push_back(input_tensors[i].shape.dims[d]);
     l.in_dims.push_back(std::move(dims));
   }
+  // The attention mask, for the FA graphs that take one. An FA graph is the
+  // one whose input 1 is the int32 position triple -- exactly how the engine
+  // tells an FA layer from a linear one (a linear layer's inputs are all
+  // bf16 state). A linear layer's 16x16 recurrent state is also a 4-d bf16
+  // input at index 2, so the dtype of input 0's neighbour is what separates
+  // the two, not the shape.
+  const bool fa_graph = input_num >= 2 && input_tensors[1].dtype == BM_INT32;
+  if (fa_graph && input_num > 2) {
+    const bm_tensor_t& mt = input_tensors[2];
+    const bool is_mask_dtype =
+        mt.dtype == BM_BFLOAT16 || mt.dtype == BM_FLOAT16;
+    if (is_mask_dtype && mt.shape.num_dims == 4) {
+      const auto* mp = static_cast<const uint16_t*>(
+          fake_bm::host_ptr(mt.device_mem.u.device.device_addr));
+      if (mp) {
+        l.has_mask = true;
+        for (int d = 0; d < mt.shape.num_dims; d++) l.mask_dims.push_back(mt.shape.dims[d]);
+        long long lanes = 1;
+        for (int d = 0; d < mt.shape.num_dims; d++) lanes *= mt.shape.dims[d];
+        l.mask.assign(mp, mp + lanes);
+        // Visible == the lane is zero (the engine's "no penalty" value); the
+        // additive dtype carries mask_value for hidden.
+        const int rows = mt.shape.dims[2];
+        const int cols = mt.shape.dims[3];
+        l.mask_visible.assign(static_cast<size_t>(rows),
+                              std::vector<unsigned char>(static_cast<size_t>(cols), 0));
+        for (int r = 0; r < rows; r++)
+          for (int c = 0; c < cols; c++)
+            l.mask_visible[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                l.mask[static_cast<size_t>(r) * cols + c] == 0 ? 1 : 0;
+      }
+    }
+  }
   if (input_num > 0 && input_tensors[0].dtype == BM_INT32) l.first_input = l.int_inputs[0];
   // A token id the embedding table cannot hold. Record it rather than fail: the
   // engine must reject such a prompt before launching anything, and a fixture
