@@ -1,5 +1,16 @@
 # 原生引擎库的构建记录
 
+## 0.6.40 Valen 掩码错误返回
+
+源码提交 `f6e19f374eb30b9488b202d3b5ba55c0ed0023ad`。在 10184 的独立目录运行以下命令构建完整库。
+
+```sh
+cmake -S native -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j3
+```
+
+库 SHA256 为 `87a6679b7c0f42b34b5608588ad89cb45de39266f79688dfca07dbb2523bfad9`。与 0.6.39 相同的 81 个 C 入口全部保留。GCC 在 llm_engine.cpp 的 snprintf 模板实例报告一处 -Wformat-security 警告。
+
 ## Valen 执行器使用的共享库（v0.6.39）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
