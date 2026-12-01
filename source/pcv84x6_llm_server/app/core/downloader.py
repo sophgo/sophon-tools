@@ -652,15 +652,22 @@ def _clean_file_set(files: list[dict], first: str) -> list[dict]:
     return cleaned
 
 
-def _relative_install_path(value, name: str) -> str:
-    """A validated path inside a model directory, or ``name`` when unset.
+def _relative_install_path(value, name: str) -> str | None:
+    """A validated path inside a model directory, or ``None`` when unset.
+
+    ``None`` -- not ``name`` -- because an undeclared file lands under *the name
+    that arrived*, which a download tag may change: a tag serving
+    ``real-name.bmodel`` for a catalogue entry that guessed another name must
+    install the file it actually got. Freezing the guessed name here would make
+    every tag-driven rename install the old name (caught by
+    ``tests/test_dflag.py``).
 
     Absolute paths, ``..`` segments and empty results are refused rather than
     sanitised: this string decides where downloaded bytes land, and a "cleaned
     up" traversal is a path nobody can predict from reading the catalogue.
     """
     if not value:
-        return name
+        return None
     if not isinstance(value, str):
         raise ValueError(f"install_as 必须是字符串，收到 {type(value).__name__}")
     raw = value.replace("\\", "/")
@@ -2590,6 +2597,8 @@ def _install_relpath(job: "DownloadJob", produced: Path) -> str:
     """
     for entry in job.files or ():
         if entry.get("name") == produced.name:
+            # ``install_as`` is only meaningful for a file whose destination is
+            # not its own name; unset means "wherever it arrived".
             return entry.get("install_as") or produced.name
     return produced.name
 

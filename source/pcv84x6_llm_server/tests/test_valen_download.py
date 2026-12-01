@@ -192,9 +192,10 @@ def test_an_install_path_cannot_escape_the_model_directory():
         dl._clean_file_set([{"dfss": "a/b.bin", "install_as": "../escape"}], "x")
     with pytest.raises(ValueError, match="绝对路径"):
         dl._clean_file_set([{"dfss": "a/b.bin", "install_as": "/etc/passwd"}], "x")
-    # ...and the ordinary case is just the file's own name.
+    # ...and an undeclared file has no fixed destination: it lands under the
+    # name that actually arrives, which a download tag may have changed.
     cleaned = dl._clean_file_set([{"dfss": "a/b.bin"}], "x")
-    assert cleaned[0]["install_as"] == "b.bin"
+    assert cleaned[0]["install_as"] is None
 
 
 # ---------------------------------------------------------------------------
