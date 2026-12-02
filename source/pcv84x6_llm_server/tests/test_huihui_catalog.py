@@ -1,6 +1,7 @@
 import hashlib
 
 from app.core import downloader as dl
+from app.core.models import discover_models
 from tests.test_valen_download import app, client, _download, _fake_transport
 from app.core.downloader import catalog_entry, catalog_files, missing_required
 
@@ -43,6 +44,11 @@ def test_huihui_download_retry_and_chat(client, tmp_path, monkeypatch):
     assert _download(client, entry)["files_done"] == 11
     rows = client.get("/api/catalog").json()["models"]
     assert next(row for row in rows if row["id"] == model)["installed"]
+    directory = tmp_path / "models" / model
+    stray = directory / "previous-build.bmodel"
+    stray.write_bytes(b"obsolete")
+    info, = discover_models(directory.parent)
+    assert info.bmodel_files == [files[0]["install_as"]]
     assert client.post(f"/api/models/{model}/load").status_code == 200
     key = client.post("/api/keys", json={"name": "huihui-test"}).json()["key"]
     response = client.post("/v1/chat/completions", headers={"Authorization": f"Bearer {key}"},
@@ -51,7 +57,11 @@ def test_huihui_download_retry_and_chat(client, tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["role"] == "assistant"
     assert client.post(f"/api/models/{model}/unload").status_code == 200
-    (tmp_path / "models" / model / "config" / "chat_template.json").unlink()
+    template = directory / "config" / "chat_template.json"
+    template.write_bytes(b"[]")  # same size as the verified configuration
+    refusal = client.post(f"/api/models/{model}/load")
+    assert refusal.status_code == 409 and "chat_template.json" in refusal.text
+    template.unlink()
     rows = client.get("/api/catalog").json()["models"]
     assert not next(row for row in rows if row["id"] == model)["installed"]
     refusal = client.post(f"/api/models/{model}/load")

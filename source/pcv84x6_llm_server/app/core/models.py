@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from .downloader import HUIHUI_ID, missing_required
+from .downloader import HUIHUI_ARTIFACTS, HUIHUI_ID, catalog_entry, missing_required
 from . import huihui_memory, procs
 from .procs import PopenLike
 
@@ -538,7 +538,11 @@ def discover_models(root: Path) -> list[ModelInfo]:
     for entry in sorted(root.iterdir()):
         if not entry.is_dir():
             continue
-        bmodels = [p for p in entry.rglob("*") if p.suffix in MODEL_EXTS]
+        if entry.name == HUIHUI_ID:
+            pinned = entry / HUIHUI_ARTIFACTS[0][0]
+            bmodels = [pinned] if pinned.is_file() else []
+        else:
+            bmodels = [p for p in entry.rglob("*") if p.suffix in MODEL_EXTS]
         if not bmodels:
             continue
         # The first file is the one loaded. Prefer the plain dynamic build over a
@@ -777,6 +781,7 @@ class ModelManager:
         data_root: Path | None = None,
     ) -> None:
         self._huihui_memory = huihui_memory.SerialAllocation()
+        self.check_catalog_bundle: Callable[[dict, Path], tuple[list[str], list[str]]] | None = None
         self.models_root = Path(models_root)
         #: The data root the whole service is installed under, when there is one.
         #: Used only to recognise *another instance of this service* (see
@@ -3070,9 +3075,13 @@ class ModelManager:
         """
         model_id = info.model_id
         if model_id == HUIHUI_ID:
-            missing = missing_required(model_id, Path(info.path))
-            if missing:
-                raise RuntimeError(f"模型缺少必需文件：{', '.join(missing)}")
+            if self.check_catalog_bundle is None:
+                missing, invalid = missing_required(model_id, Path(info.path)), []
+            else:
+                missing, invalid = await asyncio.to_thread(
+                    self.check_catalog_bundle, catalog_entry(model_id), Path(info.path))
+            if missing or invalid:
+                raise RuntimeError(f"模型文件缺失或校验失败：{', '.join(missing + invalid)}")
             if self.backend_kind == "native":
                 await asyncio.to_thread(self._huihui_memory.verify, self, info)
         if self.backend_kind == "native":
