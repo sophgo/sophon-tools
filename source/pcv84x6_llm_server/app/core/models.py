@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from .downloader import HUIHUI_ID, missing_required
-from . import procs
+from . import huihui_memory, procs
 from .procs import PopenLike
 
 BASE = Path(__file__).resolve().parent.parent.parent
@@ -776,6 +776,7 @@ class ModelManager:
         native_lib: str | None = None,
         data_root: Path | None = None,
     ) -> None:
+        self._huihui_memory = huihui_memory.SerialAllocation()
         self.models_root = Path(models_root)
         #: The data root the whole service is installed under, when there is one.
         #: Used only to recognise *another instance of this service* (see
@@ -1114,6 +1115,8 @@ class ModelManager:
         """
         from . import mem_limit
 
+        if self._huihui_memory.applies(self, info):
+            return max(huihui_memory.STATIC_BYTES, int(info.measured_static_bytes or 0))
         key = info.model_id
         cached = self._static_bytes.get(key)
         if cached is not None:
@@ -1193,6 +1196,13 @@ class ModelManager:
             delta, int(mem_limit.estimate_static_bytes(info)))
         return delta
 
+    def serial_concurrency_in_use(self) -> bool:
+        """A resident or starting r10.2 worker was admitted for one session."""
+        info = self.get(HUIHUI_ID)
+        return (info is not None and self.backend_kind == "native"
+                and self.max_concurrent_per_model == 1
+                and (info.loaded or HUIHUI_ID in self._loads))
+
     def mem_limit_default_bytes(self, info: ModelInfo) -> int:
         """The derived default limit for ``info``, in bytes.
 
@@ -1202,6 +1212,8 @@ class ModelManager:
         """
         from . import mem_limit
 
+        if self._huihui_memory.applies(self, info):
+            return mem_limit.round_up(self.static_bytes(info) + huihui_memory.RUNTIME_BYTES)
         return mem_limit.default_limit_bytes(
             info, max_concurrent=self.max_concurrent_for_limits,
             static=self.static_bytes(info))
@@ -1269,6 +1281,8 @@ class ModelManager:
         load and no message that explains why.
         """
         limit = self.mem_limit_bytes(info)
+        if self._huihui_memory.applies(self, info) and limit < self.mem_limit_default_bytes(info):
+            raise ModelMemLimitError("Huihui r10.2 的上限不足以保留一个完整的 128k 会话与前缀缓存")
         if limit <= 0:
             return
         static = self.static_bytes(info)
@@ -2229,11 +2243,16 @@ class ModelManager:
         dev checkout.
         """
         reserve = npu_reserve_bytes()
+        serial = self._huihui_memory.applies(self, info)
+        if serial and reserve < NPU_RESERVE_DEFAULT_BYTES:
+            raise DeviceMemoryError("Huihui r10.2 需要至少 1024 MiB 的 NPU 安全预留")
         if reserve <= 0:
             return
         # Only the heap named ``npu`` is the subject; a reading that lists some
         # other heap must not be mistaken for "zero NPU free".
         free = self._npu_free_bytes()
+        if serial and free is None:
+            raise DeviceMemoryError("无法读取 NPU 堆余量，不能确认 Huihui r10.2 加载预算")
         if free is None:
             return
         # The footprint is what this load will take out of the free figure. Using
@@ -2681,6 +2700,8 @@ class ModelManager:
         Caller holds ``info``'s lifecycle lock -- see
         ``app/api/admin_api.update_model_settings`` for the ordering.
         """
+        if self._huihui_memory.applies(self, info) and limit_bytes < self.mem_limit_default_bytes(info):
+            raise DeviceMemoryError("Huihui r10.2 的上限不足以保留一个完整的 128k 会话与前缀缓存")
         old_limit_bytes = self.mem_limit_bytes(info)
         promise = await self.admit_limit_raise(info, limit_bytes)
         if promise is not None:
@@ -3052,6 +3073,8 @@ class ModelManager:
             missing = missing_required(model_id, Path(info.path))
             if missing:
                 raise RuntimeError(f"模型缺少必需文件：{', '.join(missing)}")
+            if self.backend_kind == "native":
+                await asyncio.to_thread(self._huihui_memory.verify, self, info)
         if self.backend_kind == "native":
             avail = mem_available_bytes()
             if avail is not None and avail < MIN_FREE_FOR_WORKER:

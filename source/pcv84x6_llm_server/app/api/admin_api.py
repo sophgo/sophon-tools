@@ -1257,6 +1257,9 @@ async def update_settings(body: SettingsBody, request: Request, _=Depends(requir
     """
     store = request.app.state.store
     mgr = request.app.state.models
+    if (body.max_concurrent_per_model is not None and body.max_concurrent_per_model > 1
+            and mgr.serial_concurrency_in_use()):
+        raise HTTPException(status_code=409, detail="请先卸载按单并发加载的 Huihui r10.2，再调整并发数")
     with store._lock:
         s = store.settings
         for f in _SETTING_FIELDS:

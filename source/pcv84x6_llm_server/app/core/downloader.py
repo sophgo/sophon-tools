@@ -278,7 +278,7 @@ CATALOG: list[dict] = [
         "required_files": list(REQUIRED_FILES[HUIHUI_ID]),
         "size_bytes": sum(size for _, size, _ in HUIHUI_ARTIFACTS),
         "vision": True,
-        "verified": False,
+        "verified": True,
         "context": 131072,
         "prefix_cache": True,
     },
