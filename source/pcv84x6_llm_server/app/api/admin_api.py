@@ -1318,7 +1318,7 @@ async def update_settings(body: SettingsBody, request: Request, _=Depends(requir
             continue
         try:
             applied[info.model_id] = await asyncio.wait_for(client.configure(
-                max_concurrent=s.max_concurrent_per_model, max_queue=s.max_queue,
+                max_concurrent=mgr.live_concurrency(info), max_queue=s.max_queue,
                 cache_entries=s.prefix_cache_entries,
                 cache_ttl_min=s.prefix_cache_ttl_min,
                 exact_tail=s.prefill_exact_tail), timeout=10)

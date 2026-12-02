@@ -131,6 +131,30 @@ def test_adopted_worker_keeps_its_actual_budget_after_link_and_live_change(tmp_p
             assert manager.static_bytes(info) == static
             assert manager._headroom_left(before["mem_runtime_budget_bytes"], 1) == -1
             client.post("/api/login", json={"password": "admin"}).raise_for_status()
+            # A replacement manager may restore different settings than those
+            # in force when this surviving worker was admitted.
+            with monkeypatch.context() as native:
+                native.setattr(manager, "backend_kind", "native")
+                assert manager.max_concurrent_per_model == 2
+                client.post("/api/settings", json={"max_queue": 6}).raise_for_status()
+                assert asyncio.run(stats())["max_concurrent"] == 1
+                assert client.post("/api/settings", json={"max_concurrent_per_model": 2}).status_code == 409
+                other_path = root.parent / "other-chat"
+                other_path.mkdir()
+                (other_path / "other.bmodel").write_bytes(b"other")
+                manager.refresh()
+                other = manager.get("other-chat")
+                floor = (1024 << 20) + before["mem_runtime_budget_bytes"] + manager._declared_claim_bytes(other)
+                native.setattr(manager, "_npu_free_bytes", lambda: floor)
+                manager._check_npu_reserve(other)
+                native.setattr(manager, "_npu_free_bytes", lambda: floor - 1)
+                with pytest.raises(DeviceMemoryError):
+                    manager._check_npu_reserve(other)
+                native.setenv("CV84X6_NPU_RESERVE_MB", "0")
+                with pytest.raises(DeviceMemoryError):
+                    manager._check_npu_reserve(other)
+                with pytest.raises(DeviceMemoryError):
+                    asyncio.run(manager.begin_limit_change(info, 26048 << 20))
             for mb in (25888, 25952):
                 client.put(f"/api/models/{model}/settings", json={"mem_limit_mb": mb}).raise_for_status()
                 assert manager.mem_limit_bytes(info) == mb << 20

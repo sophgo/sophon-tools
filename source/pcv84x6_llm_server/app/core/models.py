@@ -1218,6 +1218,16 @@ class ModelManager:
             return self.backend_kind == "native" and info.resident_budget.concurrency == 1
         return self._huihui_memory.applies(self, info)
 
+    def live_concurrency(self, info: ModelInfo) -> int:
+        """Keep the adopted worker's serial allocation when replaying global settings."""
+        return 1 if self._uses_serial_budget(info) else self.max_concurrent_per_model
+
+    def _admission_reserve(self, serial: bool) -> int:
+        reserve = npu_reserve_bytes()
+        if serial and reserve < NPU_RESERVE_DEFAULT_BYTES:
+            raise DeviceMemoryError("Huihui r10.2 需要至少 1024 MiB 的 NPU 安全预留")
+        return reserve
+
     def mem_limit_default_bytes(self, info: ModelInfo) -> int:
         """The derived default limit for ``info``, in bytes.
 
@@ -2262,10 +2272,8 @@ class ModelManager:
         dev checkout.
         """
         self._require_known_huihui_budget()
-        reserve = npu_reserve_bytes()
-        serial = self._huihui_memory.applies(self, info)
-        if serial and reserve < NPU_RESERVE_DEFAULT_BYTES:
-            raise DeviceMemoryError("Huihui r10.2 需要至少 1024 MiB 的 NPU 安全预留")
+        serial = self._uses_serial_budget(info) or self.serial_concurrency_in_use()
+        reserve = self._admission_reserve(serial)
         if reserve <= 0:
             return
         # Only the heap named ``npu`` is the subject; a reading that lists some
@@ -2667,7 +2675,7 @@ class ModelManager:
             # the last word -- it refuses a live reduction while requests run.
             return None
         self._require_known_huihui_budget()
-        reserve = npu_reserve_bytes()
+        reserve = self._admission_reserve(self.serial_concurrency_in_use())
         if reserve <= 0:
             # The operator switched the floor off: there is nothing to protect
             # and no number to check against, which is the documented meaning of
