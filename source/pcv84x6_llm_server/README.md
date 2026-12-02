@@ -13,7 +13,7 @@ Web 管理页 + VLM 图片输入 + 多会话并发 + 多模型/agent 进程管�
 ## 安装（arm64 deb）
 
 ```bash
-sudo apt install ./cv84x6-llm-server_0.6.40_arm64.deb
+sudo apt install ./cv84x6-llm-server_0.6.41_arm64.deb
 ```
 
 一条命令完成解包、Python 检查、数据目录初始化、systemd enable 与启动。包内自带 Web 依赖与引擎库，
@@ -38,6 +38,11 @@ sudo apt install ./cv84x6-llm-server_0.6.40_arm64.deb
 | 模型 | 上下文 | md5 |
 |---|---|---|
 | Qwen3.6-35B-A3B 128k（mask128 优化版） | 131072 | `76b3795892a6debc1159630c879ed05b` |
+| Huihui Qwen3.6-35B-A3B r10.2（无 MTP，带视觉） | 131072 | `0b33e5f4d03a0861effc7521b497695a` |
+
+在 28,000 MiB NPU 堆上使用 Huihui 时，先在「设置」将每模型并发数设为 1，再从「模型」页下载并加载。
+目录会同时安装 10 个配套配置文件。使用随包原生库和已验证的 libsophon 0.4.16 时，单并发默认上限为
+25,920 MiB，另需 1,024 MiB 安全预留及其他模型已承诺的空间。
 
 「Agent」页可一键安装、配置、启停、重置、卸载 **PicoClaw / opencode / OpenClaw**，支持离线安装，
 也可经本服务同源代理（`/agents/<id>/`）内嵌或外开。三个 agent 的端口、内存与默认配置见服务内「文档」页。
@@ -106,7 +111,7 @@ cd source/pcv84x6_llm_server && bash release.sh arm64   # 宿主直接调用（�
 - 引擎库与 qwen3_5 基础配置是**固定输入**（`build/inputs/`，SHA256 校验，来源与重建方式见
   [`build/README.md`](build/README.md)）；Web 控制台从 `web/` 源码 + lockfile 现场构建；
   vendored Python 依赖按 `requirements-vendor-lock.txt` 锁定（= 官方 v0.6.38 实发版本）。
-- **版本号唯一来源**：包版本来自 `app/__init__.py`（0.6.40），`release.sh` 只校验不修改。
+- **版本号唯一来源**：包版本来自 `app/__init__.py`（0.6.41），`release.sh` 只校验不修改。
 - 源码来源：本目录自 v0.6.38 起就是**本仓库的源码**，不再是私有仓库的快照。
   `build/source-commit.txt` 记录构建所用提交（指向本仓库 `sophgo/sophon-tools`），
   包内 `COMMIT` 与之一致；历史上游导入来源见 [`build/README.md`](build/README.md)。

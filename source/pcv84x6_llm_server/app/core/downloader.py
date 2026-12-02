@@ -183,6 +183,35 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
     return missing_required(model_id, directory)
 
 
+HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
+HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
+# Fixed DFSS paths for the r10.2 release. Config paths are relative to the model.
+HUIHUI_ARTIFACTS = (
+    ("huihui-qwen3.6-35b-a3b-abliterated-ggml-model-q4_k.gguf_w4bf16_seq131072_cv84x6_4core_history_dynamic_20261201_141501.bmodel",
+     20_609_159_168, "0b33e5f4d03a0861effc7521b497695a"),
+    ("config/added_tokens.json",
+     6_978, "08e474101d2ba6646ec777d6361f44b2"),
+    ("config/chat_template.json",
+     8_033, "83622974280972a3697f19ee5b5236af"),
+    ("config/config.json",
+     3_932, "2d88f5a8df0df8385e507f2bb42d531d"),
+    ("config/configuration.json",
+     76, "5fe4ea05313adfc3e8f6c194d380f6a9"),
+    ("config/generation_config.json",
+     255, "29adb976018d5749e590a1e30bdb00f0"),
+    ("config/merges.txt",
+     3_353_273, "bd17bd0b57c77f705585def89144c2a8"),
+    ("config/special_tokens_map.json",
+     913, "4f6dfd0936e2f339ad713a589bf17cea"),
+    ("config/tokenizer_config.json",
+     58_671, "ccd9fba0517e5d944f519d4748a6a430"),
+    ("config/tokenizer.json",
+     21_009_846, "637fa32684030002084b262ab42eb3e0"),
+    ("config/vocab.json",
+     9_813_145, "70f9ced1d306384c8ad9eb989af8d383"),
+)
+
+
 #: What a catalogue entry needs on disk before it counts as installed, beyond
 #: the bmodel the scanner already requires. Keyed by catalogue id; a path is
 #: relative to ``models/<id>/``. This is the "three pieces or none" rule for a
@@ -196,6 +225,7 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
 #: ``required_files`` list also declares matching ``install_as`` paths, so the
 #: two cannot disagree about where a file lands.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
+    HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
 
@@ -203,8 +233,8 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
 def missing_required(model_id: str, directory: Path) -> list[str]:
     """Which of ``model_id``'s required pieces are absent from ``directory``.
 
-    Empty for every catalogue entry that only needs its bmodel -- which is all
-    of them but Valen. Returned rather than raised so both the catalogue row and
+    Empty for entries without a pinned installation layout.
+    Returned rather than raised so both the catalogue row and
     the load refusal can say what is missing instead of "not installed".
     """
     required = REQUIRED_FILES.get(model_id) or ()
@@ -230,6 +260,23 @@ CATALOG: list[dict] = [
         # not check a single-file entry's md5, so the swap is invisible to them.
         "md5": "76b3795892a6debc1159630c879ed05b",
         "size_bytes": 20681019392,
+        "vision": True,
+        "verified": True,
+        "context": 131072,
+        "prefix_cache": True,
+    },
+    {
+        "id": HUIHUI_ID,
+        "kind": "chat",
+        "title": "Huihui Qwen3.6-35B-A3B r10.2（128k，无 MTP）",
+        "dfss": HUIHUI_PREFIX + HUIHUI_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": HUIHUI_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in HUIHUI_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[HUIHUI_ID]),
+        "size_bytes": sum(size for _, size, _ in HUIHUI_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,

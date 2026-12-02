@@ -352,6 +352,8 @@ def create_app(
     app.state.downloads = DownloadManager(models_dir, root / "downloads" / "models")
     # Read through app.state on every call: a storage move swaps the download
     # manager, and the hook must follow it.
+    app.state.models.check_catalog_bundle = (
+        lambda entry, path: app.state.downloads.check_catalog_bundle(entry, path))
     app.state.models.is_downloading = (
         lambda model_id: model_id in app.state.downloads.active_names())
     # The idle sweep's second question after "long enough idle": is the worker
