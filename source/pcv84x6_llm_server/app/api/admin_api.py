@@ -604,7 +604,7 @@ async def _change_mem_limit(request: Request, model_id: str, info, entry,
             # The worker holds the limit this retry is asking for. The file is
             # the only thing still behind, so finish the transaction it started.
             store.set_model_settings(model_id, entry)
-            mgr.finish_operation(mgr.pending_settlement(model_id) or previous)
+            mgr.finish_applied_limit(info, mgr.pending_settlement(model_id) or previous)
             logger.info(
                 "settled %s's unpaid limit change on retry: worker and store both "
                 "at a %d MiB limit", model_id, wanted // 2**20)
@@ -696,7 +696,7 @@ async def _commit_mem_limit(request: Request, model_id: str, info, entry,
                 status_code=500,
                 detail=f"新的内存额度已推送到 worker，但保存设置失败：{exc}；"
                        "已把 worker 恢复到原额度") from exc
-        mgr.finish_operation(operation)
+        mgr.finish_applied_limit(info, operation)
         return dict(_settings_view_for(mgr, info), applied=reply)
 
 
@@ -771,7 +771,7 @@ async def _settle_unknown(request: Request, model_id: str, info, entry,
             # forgotten.
             _mark_in_doubt(mgr, in_doubt, phase="settling")
             raise _settlement_refusal("unknown", model_id, actual, in_doubt) from None
-        mgr.finish_operation(mgr.pending_settlement(model_id) or in_doubt)
+        mgr.finish_applied_limit(info, mgr.pending_settlement(model_id) or in_doubt)
         # The write *did* succeed -- only its reply was lost, and the read
         # confirmed it. Reporting an error here would be as wrong as reporting
         # success for a change that never happened.
@@ -876,11 +876,18 @@ async def _apply_mem_limit(request: Request, info, *, limit_bytes: int | None = 
         return None
     mgr = request.app.state.models
     try:
-        return await asyncio.wait_for(
+        reply = await asyncio.wait_for(
             client.configure(mem_limit_mb=(mgr.mem_limit_bytes(info) if limit_bytes is None
                                            else limit_bytes) >> 20,
                              mem_static_bytes=mgr.static_bytes(info)),
             timeout=10)
+        if not isinstance(reply, dict):
+            raise WorkerTransportError("worker 未返回配置确认")
+        if info.resident_budget is not None and limit_bytes is not None and "error" not in reply:
+            expected = max(0, limit_bytes - info.resident_budget.static)
+            if reply.get("mem_runtime_budget_bytes") != expected:
+                raise WorkerTransportError("worker 未确认请求的运行时额度")
+        return reply
     except WorkerTransportError:
         # Not a refusal: the worker may have applied it. The caller settles this
         # by reading the worker's own budget.

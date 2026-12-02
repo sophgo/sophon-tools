@@ -348,6 +348,7 @@ class ModelInfo:
     #: estimate over-declares dynamic IO badly enough to derive a default limit
     #: larger than the whole board. None until this process has loaded the model.
     measured_static_bytes: int | None = None
+    resident_budget: huihui_memory.ResidentBudget | None = None
 
     def public(self, *, idle_unload_at: float | None = None) -> dict:
         """The wire form.
@@ -1120,6 +1121,8 @@ class ModelManager:
         """
         from . import mem_limit
 
+        if info.resident_budget is not None:
+            return info.resident_budget.static
         if self._huihui_memory.applies(self, info):
             return max(huihui_memory.STATIC_BYTES, int(info.measured_static_bytes or 0))
         key = info.model_id
@@ -1204,9 +1207,16 @@ class ModelManager:
     def serial_concurrency_in_use(self) -> bool:
         """A resident or starting r10.2 worker was admitted for one session."""
         info = self.get(HUIHUI_ID)
+        if info is not None and info.resident_budget is not None:
+            return self._uses_serial_budget(info)
         return (info is not None and self.backend_kind == "native"
                 and self.max_concurrent_per_model == 1
                 and (info.loaded or HUIHUI_ID in self._loads))
+
+    def _uses_serial_budget(self, info: ModelInfo) -> bool:
+        if info.resident_budget is not None:
+            return self.backend_kind == "native" and info.resident_budget.concurrency == 1
+        return self._huihui_memory.applies(self, info)
 
     def mem_limit_default_bytes(self, info: ModelInfo) -> int:
         """The derived default limit for ``info``, in bytes.
@@ -1217,7 +1227,7 @@ class ModelManager:
         """
         from . import mem_limit
 
-        if self._huihui_memory.applies(self, info):
+        if self._uses_serial_budget(info):
             return mem_limit.round_up(self.static_bytes(info) + huihui_memory.RUNTIME_BYTES)
         return mem_limit.default_limit_bytes(
             info, max_concurrent=self.max_concurrent_for_limits,
@@ -1225,6 +1235,8 @@ class ModelManager:
 
     def mem_limit_bytes(self, info: ModelInfo) -> int:
         """The limit in force for ``info``: its own, or the derived default."""
+        if info.resident_budget is not None:
+            return info.resident_budget.limit
         entry = self._entry(info.model_id)
         if entry is not None and entry.mem_limit_mb is not None:
             return int(entry.mem_limit_mb) * 1024 * 1024
@@ -1808,7 +1820,9 @@ class ModelManager:
                 # worker knows better, and a worker that cannot answer stats is
                 # not initialised enough to take over.
                 try:
-                    await self._probe_capabilities(port, info)
+                    stats = await self._probe_capabilities(port, info)
+                    if info.model_id == HUIHUI_ID:
+                        info.resident_budget = huihui_memory.ResidentBudget.from_stats(stats)
                 except Exception as exc:
                     info.conflict = (
                         f"pid {cand.pid} 是 {info.model_id} 的 worker，但能力探测失败"
@@ -2021,7 +2035,7 @@ class ModelManager:
         info.load_error = message
 
     async def _probe_capabilities(self, port: int, info: ModelInfo,
-                                  settle_timeout: float = 30.0) -> None:
+                                  settle_timeout: float = 30.0) -> dict:
         """Confirm the worker finished initialising and read its capabilities.
 
         Raises on anything less than a fully initialised worker: a socket that
@@ -2091,7 +2105,7 @@ class ModelManager:
                     info.kind = stated
                 if health.get("hidden_size"):
                     info.hidden_size = int(health["hidden_size"])
-                return
+                return caps
             finally:
                 with contextlib.suppress(Exception):
                     await probe.close()
@@ -2247,6 +2261,7 @@ class ModelManager:
         there is no number to subtract, and inventing a refusal would break every
         dev checkout.
         """
+        self._require_known_huihui_budget()
         reserve = npu_reserve_bytes()
         serial = self._huihui_memory.applies(self, info)
         if serial and reserve < NPU_RESERVE_DEFAULT_BYTES:
@@ -2317,6 +2332,11 @@ class ModelManager:
     # one place because the defect this replaces was a second, weaker copy of it
     # on the settings path.
 
+    def _require_known_huihui_budget(self) -> None:
+        info = self._models.get(HUIHUI_ID)
+        if info is not None and (info.conflict or (info.loaded and info.resident_budget is None)):
+            raise DeviceBudgetUnverifiable("无法确认驻留 Huihui worker 的额度，请先核对或卸载该 worker")
+
     def _committed_runtime_bytes(self) -> int:
         """Runtime budget already spoken for by loaded growing models.
 
@@ -2341,6 +2361,7 @@ class ModelManager:
         previous worker is gone, so the incoming model is not in this sum at all,
         and its whole footprint is the claim instead.
         """
+        self._require_known_huihui_budget()
         total = 0
         for m in self._models.values():
             if m.loaded and m.kind in GROWING_KINDS:
@@ -2645,6 +2666,7 @@ class ModelManager:
             # A reduction (or a no-op) never needs headroom. The worker still has
             # the last word -- it refuses a live reduction while requests run.
             return None
+        self._require_known_huihui_budget()
         reserve = npu_reserve_bytes()
         if reserve <= 0:
             # The operator switched the floor off: there is nothing to protect
@@ -2705,7 +2727,7 @@ class ModelManager:
         Caller holds ``info``'s lifecycle lock -- see
         ``app/api/admin_api.update_model_settings`` for the ordering.
         """
-        if self._huihui_memory.applies(self, info) and limit_bytes < self.mem_limit_default_bytes(info):
+        if self._uses_serial_budget(info) and limit_bytes < self.mem_limit_default_bytes(info):
             raise DeviceMemoryError("Huihui r10.2 的上限不足以保留一个完整的 128k 会话与前缀缓存")
         old_limit_bytes = self.mem_limit_bytes(info)
         promise = await self.admit_limit_raise(info, limit_bytes)
@@ -2754,6 +2776,13 @@ class ModelManager:
         self.device_promises = tuple(
             wanted if p.token == token else p for p in self.device_promises)
         return wanted
+
+    def finish_applied_limit(self, info: ModelInfo, operation: BudgetPromise) -> None:
+        if info.resident_budget is not None:
+            static = info.resident_budget.static
+            info.resident_budget = huihui_memory.ResidentBudget(
+                static, max(0, operation.pending_limit_bytes - static), info.resident_budget.concurrency)
+        self.finish_operation(operation)
 
     def finish_operation(self, promise: BudgetPromise | None) -> None:
         """Drop a configuration operation whose outcome is settled.
@@ -3205,6 +3234,8 @@ class ModelManager:
             return 0
         limit_bytes = self.mem_limit_bytes(info)
         if limit_bytes <= 0:
+            if info.model_id == HUIHUI_ID:
+                raise DeviceBudgetUnverifiable("无法确认 Huihui worker 的运行时额度")
             # No limit in force (only reachable from a hand-edited state file):
             # the worker keeps the device-derived budget it started with, which is
             # what ``mem_limit_bytes`` reports as "no ceiling" anyway.
@@ -3346,8 +3377,9 @@ class ModelManager:
         # here: they are this run's settings, not part of what makes the process
         # recognisable as this model's worker.
         cmd = self._worker_cmdline(info, port)
+        spawn_concurrency = self.max_concurrent_per_model
         cmd += [
-            "--max-concurrent", str(self.max_concurrent_per_model),
+            "--max-concurrent", str(spawn_concurrency),
             "--cache-entries", str(self.cache_entries),
             "--cache-ttl-min", str(self.cache_ttl_min),
             "--max-queue", str(self.max_queue),
@@ -3465,7 +3497,7 @@ class ModelManager:
             # 详见 worker 日志" would hide a refusal this specific.
             try:
                 self._check_final_mem_limit(info, final_static)
-                await self._sync_worker_budget(info, port, final_static)
+                runtime = await self._sync_worker_budget(info, port, final_static)
                 # The load is re-admitted on the footprint it really took, and the
                 # claim is restated to what is still to be promised. This is the
                 # last thing that can refuse, and it happens while the model is
@@ -3482,6 +3514,8 @@ class ModelManager:
             # Everything is proven. Publish `loaded` and hand the client over in
             # one event-loop step: from this statement on a request may use the
             # model, so the RPC client must already exist.
+            if model_id == HUIHUI_ID:
+                info.resident_budget = huihui_memory.ResidentBudget(final_static, runtime, spawn_concurrency)
             info.loaded = True
             info.loaded_at = time.time()
             info.load_seconds = round(time.monotonic() - t0, 1)
@@ -3796,6 +3830,7 @@ class ModelManager:
         self.clear_load_claims(info.model_id)
         self._procs.pop(info.model_id, None)
         self._workers.pop(info.model_id, None)
+        info.resident_budget = None
         info.loaded = False
         info.adopted = False
         info.pid = None

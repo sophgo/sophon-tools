@@ -1,4 +1,5 @@
 """Serial r10.2 allocation on the release's CV84X6 native runtime."""
+from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
@@ -20,6 +21,29 @@ STATIC_BYTES = 20_596_031_488 + 38_078_976 + 432_070_656 + 2_720_768_000 + 64_22
 # A parked full-context session, linear state and the prefix cache with 10% headroom.
 _RUNTIME = 131_072 * 20_480 + 33_423_360 + (256 << 20)
 RUNTIME_BYTES = (_RUNTIME * 110 + 99) // 100
+
+
+@dataclass(frozen=True)
+class ResidentBudget:
+    """The scheduler's confirmed allocation for one live worker."""
+    static: int
+    runtime: int
+    concurrency: int
+
+    @classmethod
+    def from_stats(cls, stats):
+        static = stats.get("mem_static_bytes")
+        runtime = stats.get("mem_runtime_budget_bytes")
+        if type(static) is not int or static < 0 or type(runtime) is not int or runtime < 0:
+            raise ValueError("Huihui worker 未报告可确认的静态和运行时额度")
+        concurrency = stats.get("max_concurrent")
+        if type(concurrency) is not int or concurrency < 1:
+            raise ValueError("Huihui worker 未报告可确认的并发数")
+        return cls(static, runtime, concurrency)
+
+    @property
+    def limit(self):
+        return self.static + self.runtime
 
 
 def _signature(manager, info):

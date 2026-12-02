@@ -77,3 +77,66 @@ def test_verified_serial_allocation_and_admission(tmp_path, monkeypatch):
         path.write_bytes(body)
         manager._huihui_memory.verify(manager, info)
         assert manager.static_bytes(info) == profile.STATIC_BYTES + 1024
+
+
+def test_adopted_worker_keeps_its_actual_budget_after_link_and_live_change(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.core.client import WorkerClient
+    from app.main import create_app
+    from tests.test_process_takeover_models import free_port, spawn_worker, worker_alive_on
+
+    model = downloader.HUIHUI_ID
+    root = tmp_path / "models" / model
+    (root / "config").mkdir(parents=True)
+    (root / "config/config.json").write_text("{}")
+    graph = root / downloader.HUIHUI_ARTIFACTS[0][0]
+    graph.write_bytes(b"worker identity")
+    port = free_port()
+    static = 23_851_172_374
+    worker = spawn_worker(root.parent, model, port, extra=[
+        "--max-concurrent", "1", "--mem-limit-mb", "25920", "--mem-static-bytes", str(static)])
+
+    async def stats():
+        client = WorkerClient(port)
+        try:
+            return await client.stats()
+        finally:
+            await client.close()
+
+    try:
+        assert worker_alive_on(port, model)
+        before = asyncio.run(stats())
+        # A healthy socket without a verifiable scheduler allocation must keep
+        # its claim on the device until the worker exits or can be adopted.
+        from app.core.models import DeviceBudgetUnverifiable
+        from unittest.mock import AsyncMock
+
+        uncertain = ModelManager(root.parent, data_root=tmp_path, backend_kind="mock")
+        uncertain.refresh()
+        with monkeypatch.context() as patch:
+            patch.setattr(uncertain, "_probe_capabilities", AsyncMock(return_value={}))
+            assert not asyncio.run(uncertain.adopt())
+            assert uncertain.get(model).conflict
+            with pytest.raises(DeviceBudgetUnverifiable):
+                uncertain._check_npu_reserve(uncertain.get(model))
+        app = create_app(data_root=tmp_path, backend_kind="mock")
+        with TestClient(app) as client:
+            manager = app.state.models
+            info = manager.get(model)
+            assert info.adopted and info.pid == worker.pid
+            assert manager._committed_runtime_bytes() == before["mem_runtime_budget_bytes"]
+            (tmp_path / "backup.bmodel").hardlink_to(graph)
+            manager.refresh()
+            assert manager.static_bytes(info) == static
+            assert manager._headroom_left(before["mem_runtime_budget_bytes"], 1) == -1
+            client.post("/api/login", json={"password": "admin"}).raise_for_status()
+            for mb in (25888, 25952):
+                client.put(f"/api/models/{model}/settings", json={"mem_limit_mb": mb}).raise_for_status()
+                assert manager.mem_limit_bytes(info) == mb << 20
+                assert manager._committed_runtime_bytes() == asyncio.run(stats())["mem_runtime_budget_bytes"]
+            client.post(f"/api/models/{model}/unload").raise_for_status()
+            assert manager._committed_runtime_bytes() == 0
+    finally:
+        worker.terminate()
+        worker.wait(timeout=30)
