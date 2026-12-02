@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from .downloader import HUIHUI_ID, missing_required
 from . import procs
 from .procs import PopenLike
 
@@ -3047,6 +3048,10 @@ class ModelManager:
         Caller holds the lock.
         """
         model_id = info.model_id
+        if model_id == HUIHUI_ID:
+            missing = missing_required(model_id, Path(info.path))
+            if missing:
+                raise RuntimeError(f"模型缺少必需文件：{', '.join(missing)}")
         if self.backend_kind == "native":
             avail = mem_available_bytes()
             if avail is not None and avail < MIN_FREE_FOR_WORKER:

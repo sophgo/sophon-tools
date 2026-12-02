@@ -270,14 +270,7 @@ def test_playground_chat_counts_toward_usage(client):
 
 
 def test_catalog_lists_the_release_models(client):
-    """The four self-built 32k/128k chat models, plus the two auxiliary ones.
-
-    The two sophon-demo seq2048 builds used to be listed here; 2k context cannot
-    hold the prompts this service exists for, so the chat downloads are those
-    four. The embedding and rerank builds sit beside them and are labelled with
-    their own ``kind`` -- they are not chat models, and the console uses that
-    field rather than the position in this list to tell them apart.
-    """
+    """The console exposes the release models grouped by kind."""
     assert client.get("/api/catalog").status_code == 401
     login(client)
     r = client.get("/api/catalog")
@@ -286,18 +279,23 @@ def test_catalog_lists_the_release_models(client):
     chat = [m for m in models if m.get("kind") == "chat"]
     assert [m["id"] for m in chat] == [
         "qwen3.6-35b-a3b-128k",
+        "huihui-qwen3.6-35b-a3b-128k-r10",
         # MYS-2754: the dense sizes. They exist for the boards that cannot give a
         # chat model 23 GB of NPU, which is most of them once the auxiliary
         # models are resident (docs/qwen35-small.md).
         "qwen3.5-9b-128k",
         "qwen3.5-4b-128k",
-    ], "the chat download list is the 35B plus the dense Qwen3.5 9B / 4B w4 (4B bf16 dropped in v0.6.32)"
+    ]
     assert {m["context"] for m in chat} == {131072}
     assert chat[0]["md5"] == "76b3795892a6debc1159630c879ed05b", "the mask128 build (MYS-2588)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-        assert "installed" in m and m["verified"] is True and m["prefix_cache"] is True
-        assert m["md5"] and m["size_bytes"]
+        assert "installed" in m and m["prefix_cache"] is True
+        assert m["size_bytes"]
+        if m["id"] == "huihui-qwen3.6-35b-a3b-128k-r10":
+            assert all(f["md5"] for f in m["files"])
+        else:
+            assert m["verified"] is True and m["md5"]
 
     aux = {m["id"]: m for m in models if m.get("kind") != "chat"}
     assert set(aux) == {

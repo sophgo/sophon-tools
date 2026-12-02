@@ -127,7 +127,7 @@ def _fake_transport(monkeypatch, payloads, *, corrupt: set[str] = frozenset(),
 
 def _download(client, entry, *, expect_state="done"):
     response = client.post("/api/downloads", json={
-        "url": entry["dfss"], "name": MODEL_ID, "kind": "dfss",
+        "url": entry["dfss"], "name": entry["id"], "kind": "dfss",
         "expected_bytes": entry["size_bytes"]})
     assert response.status_code == 200, response.text
     job_id = response.json()["job"]["id"]
