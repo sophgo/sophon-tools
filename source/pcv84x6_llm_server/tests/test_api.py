@@ -531,10 +531,13 @@ def test_the_cache_ceiling_follows_the_model_limit_and_not_a_global_setting(clie
 
 def test_full_queue_answers_429_not_an_error(client):
     import concurrent.futures
+    import time
 
     login(client)
+    # Keep the first mock generation alive while the other requests arrive.
+    client.app.state.models.decode_delay_ms = 50
     assert client.post("/api/models/test-model/load").status_code == 200
-    client.post("/api/settings", json={"max_queue": 0, "max_concurrent_per_model": 1})
+    client.post("/api/settings", json={"max_queue": 0, "max_concurrent_per_model": 1}).raise_for_status()
     raw = client.post("/api/keys", json={"name": "q"}).json()["key"]
     h = {"Authorization": f"Bearer {raw}"}
 
@@ -543,7 +546,12 @@ def test_full_queue_answers_429_not_an_error(client):
             "model": "test-model", "max_tokens": 64,
             "messages": [{"role": "user", "content": "count slowly"}]}).status_code
     with concurrent.futures.ThreadPoolExecutor(6) as ex:
-        codes = list(ex.map(one, range(6)))
+        first = ex.submit(one, 0)
+        deadline = time.monotonic() + 10
+        while not client.get("/api/stats").json()["workers"]["test-model"]["inflight"]:
+            assert not first.done() and time.monotonic() < deadline, "first request never occupied the slot"
+            time.sleep(0.01)
+        codes = list(ex.map(one, range(1, 6))) + [first.result()]
     assert set(codes) <= {200, 429} and 429 in codes and 200 in codes, codes
     client.post("/api/settings", json={"max_queue": 16, "max_concurrent_per_model": 3})
     assert client.post("/api/models/test-model/unload").status_code == 200
