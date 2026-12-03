@@ -1,5 +1,5 @@
 // Package ota 实现 OTA 系统升级，按设备模式分发：
-//   - SOC（SE5/SE7/SE9）走 pota_update ota.sh 方案（embed 资源）
+//   - SOC（SE5/SE7/SE9）执行已确认刷机包的 local_update.sh
 //   - PCIE（SC5/SC7）走 bm_firmware_update
 //   - 多节点（SE6/SE8）走 local_update.sh / 远程 ssh
 //
@@ -64,7 +64,7 @@ type Workflow struct {
 	Step           string    `gorm:"column:step" json:"step"`
 	CmdFlag        string    `gorm:"column:cmd_flag" json:"cmdFlag"`
 	Version        string    `gorm:"column:version" json:"version"`
-	FlashData      bool      `gorm:"-" json:"flashData"`
+	SHA256         string    `gorm:"column:sha256" json:"sha256,omitempty"`
 	CreateTime     time.Time `gorm:"column:create_time" json:"createTime"`
 	LastRebootTime time.Time `gorm:"column:last_reboot_time" json:"lastRebootTime"`
 

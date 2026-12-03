@@ -2,8 +2,10 @@ package compat
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -66,11 +68,8 @@ func setupCompatTest(t *testing.T) *gin.Engine {
 	otaPaths.PCIEBackupDir = otaTmp
 	otaPaths.PCIEBootromDir = otaTmp
 	otaPaths.PCIEFirmwareDir = otaTmp
-	otaPaths.SuccessFlag = filepath.Join(otaTmp, "success")
-	otaPaths.ErrorFlag = filepath.Join(otaTmp, "error")
-	otaPaths.ShellLog = filepath.Join(otaTmp, "log")
 	otaPaths.DiskCheckPath = otaTmp
-	otaEngine := ota.NewEngine(db, noopRunner, nil, true, otaPaths)
+	otaEngine := ota.NewEngine(db, noopRunner, true, otaPaths)
 	otaEngine.Start()
 	t.Cleanup(func() { otaEngine.Stop() })
 
@@ -800,7 +799,7 @@ func TestCompatHazardBlockDuringFlashWindow(t *testing.T) {
 	// 注意 confirm 码要在每个请求体内现取：NewConfirmCode 会覆盖全局码，
 	// 先取后发的码会因被下一次生成替换而失效（403）。
 	for _, path := range []string{"/api/v1/ota/upgrade", "/api/v1/ota/rollback"} {
-		w := postSsm(path, OtaVersion{Product: "SE7", FileName: "fw.tgz", Confirm: hazard.NewConfirmCode()})
+		w := postSsm(path, OtaVersion{Product: "SE7", FileName: "fw.tgz", SHA256: testFirmwareDigest, Confirm: hazard.NewBoundConfirmCode("admin/" + testFirmwareDigest)})
 		if w.Code != http.StatusConflict {
 			t.Errorf("%s during flash window = %d, want 409, body=%s", path, w.Code, w.Body.String())
 		} else if !strings.Contains(w.Body.String(), ota.HazardHolderFlash) {
@@ -816,7 +815,7 @@ func TestCompatHazardBlockDuringFlashWindow(t *testing.T) {
 
 	// 窗口结束（flow 终态、锁释放）→ upgrade 恢复 200 "add workflow success"
 	guard.Release()
-	body, _ := json.Marshal(OtaVersion{Product: "SE7", FileName: "fw.tgz", Confirm: hazard.NewConfirmCode()})
+	body, _ := json.Marshal(OtaVersion{Product: "SE7", FileName: "fw.tgz", SHA256: testFirmwareDigest, Confirm: hazard.NewBoundConfirmCode("admin/" + testFirmwareDigest)})
 	w = httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ota/upgrade", bytes.NewBuffer(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -866,6 +865,9 @@ func TestCompatUploadFirmware(t *testing.T) {
 	if !ok {
 		t.Fatalf("upload result not a map: %T", resp.Result)
 	}
+	if got, want := m["sha256"], fmt.Sprintf("%x", sha256.Sum256([]byte("fake-tgz-content"))); got != want {
+		t.Fatalf("uploaded sha256 = %v, want %s", got, want)
+	}
 	if m["fileName"] != "soc_fw.tgz" {
 		t.Errorf("fileName = %v", m["fileName"])
 	}
@@ -900,13 +902,15 @@ func TestCompatUploadFirmwareMissingFile(t *testing.T) {
 	assertSsmErr(t, w.Body.Bytes(), "upload missing file")
 }
 
+const testFirmwareDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 func TestCompatExecuteUpgrade(t *testing.T) {
 	r := setupCompatTest(t)
 	token := getNormalToken(t, r)
 
 	body, _ := json.Marshal(OtaVersion{
 		Product: "SE7", ModuleName: "soc", FileName: "soc_fw.tgz", Name: "up-test", Version: "1.0.0",
-		Confirm: hazard.NewConfirmCode(),
+		SHA256: testFirmwareDigest, Confirm: hazard.NewBoundConfirmCode("admin/" + testFirmwareDigest),
 	})
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ota/upgrade", bytes.NewBuffer(body))
@@ -937,7 +941,7 @@ func TestCompatListAndQueryWorkflow(t *testing.T) {
 
 	body, _ := json.Marshal(OtaVersion{
 		Product: "SE7", FileName: "fw.tgz", Name: "list-test",
-		Confirm: hazard.NewConfirmCode(),
+		SHA256: testFirmwareDigest, Confirm: hazard.NewBoundConfirmCode("admin/" + testFirmwareDigest),
 	})
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ota/upgrade", bytes.NewBuffer(body))
@@ -1159,7 +1163,7 @@ func TestCompatExecuteUpgradeNoSelfLock(t *testing.T) {
 
 	body, _ := json.Marshal(OtaVersion{
 		Product: "SE7", ModuleName: "soc", FileName: "soc_fw.tgz", Name: "race-test",
-		Version: "1.0.0", Confirm: hazard.NewConfirmCode(),
+		Version: "1.0.0", SHA256: testFirmwareDigest, Confirm: hazard.NewBoundConfirmCode("admin/" + testFirmwareDigest),
 	})
 	w := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ota/upgrade", bytes.NewBuffer(body))

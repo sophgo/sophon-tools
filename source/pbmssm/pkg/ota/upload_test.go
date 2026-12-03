@@ -42,7 +42,7 @@ func TestIsValidOTAPkg(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestModuleDestDir(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	cases := []struct {
 		module string
 		want   string
@@ -72,7 +72,7 @@ func TestModuleDestDir(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestOTAUploadSOC(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 
 	// 准备源文件
@@ -98,7 +98,7 @@ func TestOTAUploadSOC(t *testing.T) {
 }
 
 func TestOTAUploadCore(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.CoreTftpDir = t.TempDir()
 	src := filepath.Join(t.TempDir(), "tmp_core.tgz")
 	os.WriteFile(src, []byte("core-pkg"), 0o644)
@@ -116,7 +116,7 @@ func TestOTAUploadCore(t *testing.T) {
 }
 
 func TestOTAUploadInvalidModule(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	src := filepath.Join(t.TempDir(), "x.tgz")
 	os.WriteFile(src, []byte("x"), 0o644)
 	_, err := e.OTAUpload("bogus", "fw.tgz", src, 1)
@@ -126,7 +126,7 @@ func TestOTAUploadInvalidModule(t *testing.T) {
 }
 
 func TestOTAUploadInvalidPkg(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	src := filepath.Join(t.TempDir(), "x")
 	os.WriteFile(src, []byte("x"), 0o644)
@@ -137,7 +137,7 @@ func TestOTAUploadInvalidPkg(t *testing.T) {
 }
 
 func TestOTAUploadPathTraversal(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	src := filepath.Join(t.TempDir(), "x")
 	os.WriteFile(src, []byte("x"), 0o644)
@@ -148,7 +148,7 @@ func TestOTAUploadPathTraversal(t *testing.T) {
 }
 
 func TestOTAUploadDiskFull(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	e.diskUsageFn = func(string) (float64, error) { return 0.99, nil }
 
@@ -165,7 +165,7 @@ func TestOTAUploadDiskFull(t *testing.T) {
 }
 
 func TestOTAUploadMissingSrc(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	_, err := e.OTAUpload("soc", "fw.tgz", "/nonexistent/src.tgz", 1)
 	if err == nil {

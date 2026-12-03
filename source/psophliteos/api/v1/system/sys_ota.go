@@ -2,6 +2,7 @@ package system
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -48,10 +49,11 @@ var otaMu sync.Mutex
 // 已上传成功的升级包状态（"已上传"= 合并校验通过、磁盘真实存在）。
 // 仅在校验通过后置位；失败路径清空，保证 OtaFileList 与磁盘一致。
 var (
-	ctrlFileName string
-	coreFileName string
-	ctrlFileMd5  string
-	coreFileMd5  string
+	ctrlFileName   string
+	coreFileName   string
+	ctrlFileSHA256 string
+	ctrlFileMd5    string
+	coreFileMd5    string
 )
 
 // 分片上传会话状态（otaMu 串行保护）。会话与"已上传"状态分离：
@@ -66,7 +68,7 @@ var (
 // 分片目录/合并目录（变量便于测试注入临时目录；生产为 /data 下固定路径）。
 var (
 	otaUploadDir = "/data/sophliteos/upload"
-	otaFinalDir  = "/data/ota"
+	otaFinalDir  = "/data/ota-upload"
 )
 
 func (b *OtaApi) OtaFileChunked(c *gin.Context) {
@@ -366,7 +368,7 @@ func mergeChunked(name, md5Value string, total int) (string, error) {
 		return "", err
 	}
 
-	md5String, err := calculateFileMD5(tmpPath)
+	md5String, sha, err := fileDigests(tmpPath)
 	if err != nil {
 		os.Remove(tmpPath)
 		return "", err
@@ -386,6 +388,7 @@ func mergeChunked(name, md5Value string, total int) (string, error) {
 		os.Remove(tmpPath)
 		return "", err
 	}
+	ctrlFileSHA256 = sha
 	return md5String, nil
 }
 
@@ -408,14 +411,24 @@ func (b *OtaApi) OtaFile(c *gin.Context) {
 	// 不再无条件清空 /data/ota（会误删另一模块已暂存的合法升级包）。
 	// "已上传"状态仅在保存成功且校验通过后置位；失败路径不动既有状态与磁盘，
 	// 保证 OtaFileList 与磁盘一致。
-	otaFile, err := saveFile(c.Request, otaFinalDir+"/")
+	if err := os.MkdirAll(otaUploadDir, 0755); err != nil {
+		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
+		return
+	}
+	tempDir, err := os.MkdirTemp(otaUploadDir, "whole-*")
+	if err != nil {
+		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
+		return
+	}
+	defer os.RemoveAll(tempDir)
+	otaFile, err := saveFile(c.Request, tempDir)
 	if err != nil {
 		logger.Error("update failed %v", err)
 		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
 		return
 	}
 
-	md5String, err := calculateFileMD5(filepath.Join(otaFinalDir, otaFile))
+	md5String, sha, err := fileDigests(filepath.Join(tempDir, otaFile))
 	if err != nil {
 		logger.Error("update failed %v", err)
 		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
@@ -430,11 +443,20 @@ func (b *OtaApi) OtaFile(c *gin.Context) {
 		c.JSON(http.StatusOK, mvc.FailWithMsg(-1, "文件上传失败:MD5值不一致"))
 		return
 	}
+	if err := os.MkdirAll(otaFinalDir, 0755); err != nil {
+		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
+		return
+	}
+	if err := os.Rename(filepath.Join(tempDir, otaFile), filepath.Join(otaFinalDir, otaFile)); err != nil {
+		c.JSON(http.StatusOK, mvc.FailWithMsg(error2.UpgradeErr, "文件上传失败"))
+		return
+	}
 	switch module {
 	case Core:
 		coreFileName = otaFile
 		coreFileMd5 = md5String
 	case Ctrl:
+		ctrlFileSHA256 = sha
 		ctrlFileName = otaFile
 		ctrlFileMd5 = md5String
 	}
@@ -455,31 +477,24 @@ func (b *OtaApi) OtaFileList(c *gin.Context) {
 }
 
 type OtaFileInfo struct {
-	CtrlName string `json:"ctrlName"`
-	CtrlMd5  string `json:"ctrlMd5"`
-	CoreName string `json:"coreName"`
-	CoreMd5  string `json:"coreMd5"`
+	CtrlSHA256 string `json:"ctrlSha256"`
+	CtrlName   string `json:"ctrlName"`
+	CtrlMd5    string `json:"ctrlMd5"`
+	CoreName   string `json:"coreName"`
+	CoreMd5    string `json:"coreMd5"`
 }
 
-func calculateFileMD5(filePath string) (string, error) {
-
-	file, err := os.Open(filePath)
+func fileDigests(path string) (string, string, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		logger.Error("无法打开文件: %v", err)
-		return "", err
+		return "", "", err
 	}
-	defer file.Close()
-
-	hash := md5.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		logger.Error("无法读取文件: %v", err)
-		return "", err
+	defer f.Close()
+	md, sha := md5.New(), sha256.New()
+	if _, err := io.Copy(io.MultiWriter(md, sha), f); err != nil {
+		return "", "", err
 	}
-
-	hashInBytes := hash.Sum(nil)
-	md5String := hex.EncodeToString(hashInBytes)
-
-	return md5String, nil
+	return hex.EncodeToString(md.Sum(nil)), hex.EncodeToString(sha.Sum(nil)), nil
 }
 
 // getFileName 组装已上传文件列表；仅展示磁盘真实存在的文件（宕机/旧残留兜底），
@@ -488,11 +503,13 @@ func getFileName() OtaFileInfo {
 	var fileInfo OtaFileInfo
 	if ctrlFileName != "" {
 		if _, err := os.Stat(filepath.Join(otaFinalDir, ctrlFileName)); err == nil {
+			fileInfo.CtrlSHA256 = ctrlFileSHA256
 			fileInfo.CtrlName = ctrlFileName
 			fileInfo.CtrlMd5 = ctrlFileMd5
 		} else {
 			ctrlFileName = ""
 			ctrlFileMd5 = ""
+			ctrlFileSHA256 = ""
 		}
 	}
 	if coreFileName != "" {

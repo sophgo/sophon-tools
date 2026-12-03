@@ -53,7 +53,11 @@ func extractTarGz(filePath, destDir string) error {
 	}
 	defer f.Close()
 
-	gzReader, err := gzip.NewReader(f)
+	return extractArchive(f, destDir)
+}
+
+func extractArchive(src io.Reader, destDir string) error {
+	gzReader, err := gzip.NewReader(src)
 	if err != nil {
 		return fmt.Errorf("gzip reader: %w", err)
 	}
@@ -84,7 +88,8 @@ func extractTarGz(filePath, destDir string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			out, err := os.Create(target)
+			mode := os.FileMode(0600) | os.FileMode(header.Mode)&0100
+			out, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 			if err != nil {
 				return err
 			}
@@ -93,7 +98,10 @@ func extractTarGz(filePath, destDir string) error {
 			// 超过上限并返回 nil（达到 limit），据此报错而非静默截断为 1GiB
 			// （旧实现还会把剩余数据吞掉导致后续条目解析错乱）。
 			n, err := io.CopyN(out, tarReader, maxExtractSize+1)
-			out.Close()
+			closeErr := out.Close()
+			if closeErr != nil {
+				return closeErr
+			}
 			if err != nil && err != io.EOF {
 				return err
 			}

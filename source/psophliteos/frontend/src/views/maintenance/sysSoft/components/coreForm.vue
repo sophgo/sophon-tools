@@ -276,7 +276,6 @@
         moduleName: 'core',
         cmdFlag: '',
         version: '',
-        flashData: false,
       };
       try {
         // OTA 执行属高危操作（MYS-389）：executeHazard 自动取二次确认码携带 confirm，

@@ -82,14 +82,17 @@ const (
 )
 
 var (
-	confirmMu     sync.Mutex
-	confirmCode   string
-	confirmExpire time.Time
+	confirmMu      sync.Mutex
+	confirmBinding string
+	confirmCode    string
+	confirmExpire  time.Time
 )
 
 // NewConfirmCode 生成新的一次性确认码（替换旧码），返回明文。
 // 高危操作前调用：GET /api/v1/hazard/challenge。
-func NewConfirmCode() string {
+func NewConfirmCode() string { return NewBoundConfirmCode("") }
+
+func NewBoundConfirmCode(binding string) string {
 	buf := make([]byte, confirmCodeLen)
 	if _, err := rand.Read(buf); err != nil {
 		// crypto/rand 失败近乎不可能；退化为时间戳派生，仍能防误触。
@@ -100,6 +103,7 @@ func NewConfirmCode() string {
 	}
 	confirmMu.Lock()
 	defer confirmMu.Unlock()
+	confirmBinding = binding
 	confirmCode = string(buf)
 	confirmExpire = time.Now().Add(confirmTTL)
 	return confirmCode
@@ -107,10 +111,12 @@ func NewConfirmCode() string {
 
 // VerifyConfirmCode 校验确认码：TTL 窗口内（默认 2 分钟）可复用；
 // 窗口过期后自动失效（防重放靠短窗口 + 每次高危动作前重新取码）。
-func VerifyConfirmCode(code string) bool {
+func VerifyConfirmCode(code string) bool { return VerifyBoundConfirmCode(code, "") }
+
+func VerifyBoundConfirmCode(code, binding string) bool {
 	confirmMu.Lock()
 	defer confirmMu.Unlock()
-	if confirmCode == "" || code == "" || code != confirmCode {
+	if confirmCode == "" || code == "" || code != confirmCode || binding != confirmBinding {
 		return false
 	}
 	if time.Now().After(confirmExpire) {

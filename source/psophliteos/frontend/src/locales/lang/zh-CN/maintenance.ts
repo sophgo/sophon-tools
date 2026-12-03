@@ -1,11 +1,13 @@
 export default {
-  flashData: '烧录data分区',
   appSoftUpdate: '应用软件升级',
   sysSoftUpdate: '系统软件升级',
   updatedFiles: '文件已就绪',
   UnupdateFiles: '文件未上传',
   upgradePackage: '已上传升级包',
   systemUpdate: {
+    confirmPreserveData: '确认升级并保留 DATA',
+    selectVerifiedFile: '请重新选择已校验的升级包',
+    upgradeCancelled: '已取消升级',
     systemUpdate: '控制板升级',
     coreBoardUpdate: '核心板升级',
     localUpdate1: '本地升级',

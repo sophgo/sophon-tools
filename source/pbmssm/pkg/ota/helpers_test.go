@@ -43,61 +43,10 @@ func (r *recordingRunner) calls_() []runnerCall {
 	return out
 }
 
-// fakeFlags 内存 flag 检查器，按 PathConfig 的标志路径比对，可预设 success/error。
-// 用指针接收者，便于用例在运行中翻转标志（模拟 ota.sh 写入 /dev/shm 标志）。
-// 字段经 mu 保护：poll 协程（Exists/ReadTail/ReadPanicLine）与翻转标志的测试
-// 协程并发访问，不保护会被 -race 抓到。
-type fakeFlags struct {
-	mu        sync.Mutex
-	success   bool
-	error     bool
-	logTail   string
-	panicLine string
-	paths     PathConfig
-}
-
-// mark 线程安全地更新 success/error 标志（测试协程调用，模拟 ota.sh 写入标志）。
-func (f *fakeFlags) mark(success, error bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.success = success
-	f.error = error
-}
-
-func (f *fakeFlags) Exists(path string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if path == f.paths.SuccessFlag {
-		return f.success
-	}
-	if path == f.paths.ErrorFlag {
-		return f.error
-	}
-	return false
-}
-
-func (f *fakeFlags) ReadTail(path string, n int) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if path == f.paths.ShellLog {
-		return f.logTail
-	}
-	return ""
-}
-
-func (f *fakeFlags) ReadPanicLine(path string) string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if path == f.paths.ShellLog {
-		return f.panicLine
-	}
-	return ""
-}
-
 // newTestEngine 构造带临时 DB 与可注入依赖的引擎。
 // flag 标志路径重定向到临时目录，避免触碰真实 /dev/shm。
 // 返回 flags 指针便于用例在运行中翻转 success/error 标志。
-func newTestEngine(t *testing.T, dryRun bool) (*Engine, *recordingRunner, *fakeFlags, PathConfig) {
+func newTestEngine(t *testing.T, dryRun bool) (*Engine, *recordingRunner, PathConfig) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	db, err := database.InitDB(dbPath)
@@ -111,14 +60,10 @@ func newTestEngine(t *testing.T, dryRun bool) (*Engine, *recordingRunner, *fakeF
 
 	runner := &recordingRunner{}
 	paths := DefaultPathConfig()
-	tmp := t.TempDir()
-	paths.SuccessFlag = filepath.Join(tmp, "ota_success_flag")
-	paths.ErrorFlag = filepath.Join(tmp, "ota_error_flag")
-	paths.ShellLog = filepath.Join(tmp, "ota_shell.sh.log")
-	flags := &fakeFlags{paths: paths}
-	e := NewEngine(db, runner.run, flags, dryRun, paths)
-	e.pollInterval = 5 * time.Millisecond
-	return e, runner, flags, paths
+	paths.SOCExecDir = filepath.Join(t.TempDir(), "ota")
+	e := NewEngine(db, runner.run, dryRun, paths)
+	e.diskUsageFn = func(string) (float64, error) { return 0.25, nil }
+	return e, runner, paths
 }
 
 // waitForStatus 轮询 workflow 状态直到匹配或超时。

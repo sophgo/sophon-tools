@@ -1,10 +1,12 @@
 export default {
-  flashData: 'Flash data partition',
   appSoftUpdate: 'Application Upgrade',
   sysSoftUpdate: 'System Upgrade',
   updatedFiles: 'Uploaded File',
   upgradePackage: 'Upgrade Package',
   systemUpdate: {
+    confirmPreserveData: 'Confirm upgrade and keep DATA',
+    selectVerifiedFile: 'Select a verified firmware package',
+    upgradeCancelled: 'Upgrade cancelled',
     systemUpdate: 'Control Board',
     coreBoardUpdate: 'Core Board',
     localUpdate1: 'Local Upgrade',

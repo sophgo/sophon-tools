@@ -106,6 +106,20 @@ func (s *SoftwareService) GetMaxSize() int64 {
 	return s.maxSize
 }
 
+// GetFirmwareMaxSize keeps an explicitly configured upload limit. The default
+// matches the chunked OTA endpoint so a vendor sdcard.tgz fits either route.
+func (s *SoftwareService) GetFirmwareMaxSize() int64 {
+	config.Conf.RLock()
+	defer config.Conf.RUnlock()
+	if v := config.Conf.GetViper(); v != nil && v.GetInt64("software.maxSize") > 0 {
+		return v.GetInt64("software.maxSize")
+	}
+	if s.maxSize > 0 && s.maxSize != DefaultMaxSize {
+		return s.maxSize
+	}
+	return 4 << 30
+}
+
 // GetOTADir 返回 OTA 固件暂存目录。
 func (s *SoftwareService) GetOTADir() string {
 	return s.otaDir
