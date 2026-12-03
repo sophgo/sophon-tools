@@ -47,7 +47,7 @@ func TestPcieFull(t *testing.T) {
 }
 
 func TestPcieFilePath(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	// upgrade a53 → bootrom
 	p, err := e.pcieFilePath(Workflow{FileName: "fw.bin", Type: TypeUpgrade}, "a53")
 	if err != nil {
@@ -75,7 +75,7 @@ func TestPcieFilePath(t *testing.T) {
 }
 
 func TestPcieFilePathTraversal(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	// 路径穿越应返回空（sanitizeFileName 截断 base 后白名单不匹配或返回 ""）
 	p, err := e.pcieFilePath(Workflow{FileName: "../../etc/passwd", Type: TypeUpgrade}, "a53")
 	if err == nil {
@@ -88,7 +88,7 @@ func TestPcieFilePathTraversal(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestRunPCIEUpgradeA53(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC5", ModuleName: "a53", FileName: "fw.bin", Type: TypeUpgrade}
 	if err := e.runPCIE(flow); err != nil {
 		t.Fatalf("runPCIE: %v", err)
@@ -104,7 +104,7 @@ func TestRunPCIEUpgradeA53(t *testing.T) {
 }
 
 func TestRunPCIEMcuFirmware(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC7", ModuleName: "mcu", FileName: "fw.bin", Type: TypeUpgrade}
 	if err := e.runPCIE(flow); err != nil {
 		t.Fatalf("runPCIE: %v", err)
@@ -122,7 +122,7 @@ func TestRunPCIEMcuFirmware(t *testing.T) {
 }
 
 func TestRunPCIERollbackBackup(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC5", ModuleName: "a53", FileName: "fw.bin", Type: TypeRollback}
 	if err := e.runPCIE(flow); err != nil {
 		t.Fatalf("runPCIE: %v", err)
@@ -134,7 +134,7 @@ func TestRunPCIERollbackBackup(t *testing.T) {
 }
 
 func TestRunPCIEFullFlag(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC5", ModuleName: "a53", FileName: "fw.bin", Type: TypeUpgrade, CmdFlag: "--full"}
 	if err := e.runPCIE(flow); err != nil {
 		t.Fatalf("runPCIE: %v", err)
@@ -146,7 +146,7 @@ func TestRunPCIEFullFlag(t *testing.T) {
 }
 
 func TestRunPCIEFail(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	runner.fail = true
 	flow := Workflow{Product: "SC5", FileName: "fw.bin", Type: TypeUpgrade}
 	if err := e.runPCIE(flow); err == nil {
@@ -155,7 +155,7 @@ func TestRunPCIEFail(t *testing.T) {
 }
 
 func TestRunPCIEInvalidCmdFlag(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC5", FileName: "fw.bin", Type: TypeUpgrade, CmdFlag: "rm -rf /"}
 	if err := e.runPCIE(flow); err == nil {
 		t.Fatal("expected error for invalid cmdFlag in pcie")
@@ -163,7 +163,7 @@ func TestRunPCIEInvalidCmdFlag(t *testing.T) {
 }
 
 func TestRunPCIEInvalidFileName(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SC5", FileName: "../../etc/passwd", Type: TypeUpgrade}
 	if err := e.runPCIE(flow); err == nil {
 		t.Fatal("expected error for path traversal in fileName")
@@ -175,7 +175,7 @@ func TestRunPCIEInvalidFileName(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestPCIEFlowRebootSuccess(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.Start()
 	defer e.Stop()
 

@@ -48,7 +48,7 @@ func TestProductClass(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEngineDryRunFlashSuccess(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, true)
+	e, runner, _ := newTestEngine(t, true)
 	e.Start()
 	defer e.Stop()
 
@@ -84,7 +84,7 @@ func TestEngineDryRunFlashSuccess(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEngineUnknownProductFail(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.Start()
 	defer e.Stop()
 
@@ -113,7 +113,7 @@ func TestEngineUnknownProductFail(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEngineQueryNotFound(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, true)
+	e, _, _ := newTestEngine(t, true)
 	_, err := e.Query("nonexistent")
 	if err == nil {
 		t.Fatal("Query nonexistent should error")
@@ -121,7 +121,7 @@ func TestEngineQueryNotFound(t *testing.T) {
 }
 
 func TestEngineQueryAllEmpty(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, true)
+	e, _, _ := newTestEngine(t, true)
 	flows, err := e.QueryAll()
 	if err != nil {
 		t.Fatalf("QueryAll: %v", err)
@@ -136,7 +136,7 @@ func TestEngineQueryAllEmpty(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEnqueueFlowDefaults(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, true)
+	e, _, _ := newTestEngine(t, true)
 	// 不启动 worker goroutine，仅测试 EnqueueFlow 的默认值补全逻辑，避免竞态。
 
 	// 只给 Product，其余由 EnqueueFlow 补全
@@ -173,7 +173,7 @@ func TestEnqueueFlowDefaults(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEnqueueFlowRollback(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, true)
+	e, _, _ := newTestEngine(t, true)
 	// 不启动 worker goroutine，仅测试 EnqueueFlow 的类型保留逻辑，避免竞态。
 
 	flow := Workflow{Product: "SE7", Type: TypeRollback}
@@ -191,7 +191,7 @@ func TestEnqueueFlowRollback(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestEngineDryRunRollbackSuccess(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, true)
+	e, _, _ := newTestEngine(t, true)
 	e.Start()
 	defer e.Stop()
 

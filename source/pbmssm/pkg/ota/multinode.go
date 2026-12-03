@@ -26,7 +26,7 @@ func (e *Engine) runMultiNode(flow Workflow) error {
 }
 
 // runMultiNodeCtrl 对齐 bmssm UpgradeCtrl：df 查根盘不满，chmod +x local_update.sh，
-// 跑 cmd（默认 /data/ota/local_update.sh md5.txt 0）。
+// 跑 cmd（默认 /data/ota/local_update.sh /data/ota/md5.txt）。
 func (e *Engine) runMultiNodeCtrl(flow Workflow) error {
 	used, err := e.diskUsageFn(e.paths.DiskCheckPath)
 	if err != nil {
@@ -46,7 +46,7 @@ func (e *Engine) runMultiNodeCtrl(flow Workflow) error {
 	var args []string
 	if cmd == "" {
 		// 默认命令：本机 local_update.sh（内部可信路径，已 chmod +x），参数化执行。
-		args = []string{localSh, "md5.txt", "0"}
+		args = []string{localSh, filepath.Join(e.paths.CtrlOTADir, "md5.txt")}
 	} else {
 		var err error
 		args, err = splitCmdFlag(cmd)
@@ -68,7 +68,7 @@ func (e *Engine) runMultiNodeCore(flow Workflow) error {
 	cmd := flow.CmdFlag
 	var args []string
 	if cmd == "" {
-		args = []string{"/data/ota/local_update.sh", "md5.txt", "0"}
+		args = []string{"/data/ota/local_update.sh", "/data/ota/md5.txt"}
 	} else {
 		var err error
 		args, err = splitCmdFlag(cmd)
@@ -135,6 +135,23 @@ func splitCmdFlag(cmd string) ([]string, error) {
 		if !ok {
 			return nil, fmt.Errorf("ssh cmdFlag: remote command %q not allowed", remote)
 		}
+	}
+	// Older clients can send the previous default with a trailing zero.
+	// Normalize it before invoking the SDK: any nonempty second argument
+	// changes the rebuild behavior on CV84X6.
+	command := 0
+	if name == "ssh" {
+		command = 2
+	}
+	if fields[command] == "/data/ota/local_update.sh" {
+		args := fields[command+1:]
+		if len(args) == 2 && args[1] == "0" {
+			args = args[:1]
+		}
+		if len(args) > 1 || (len(args) == 1 && args[0] != "md5.txt" && args[0] != "/data/ota/md5.txt") {
+			return nil, fmt.Errorf("local_update.sh requires only /data/ota/md5.txt")
+		}
+		return append(fields[:command+1], "/data/ota/md5.txt"), nil
 	}
 	return fields, nil
 }

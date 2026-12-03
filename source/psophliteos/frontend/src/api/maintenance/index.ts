@@ -248,8 +248,8 @@ export interface HazardChallenge {
 }
 
 // 高危操作二次确认码（GET /v1/hazard/challenge，经反代到 bmssm）。
-export function getHazardChallenge() {
-  return defHttp.get<HazardChallenge>({ url: '/v1/hazard/challenge' }, { errorMessageMode: 'none' });
+export function getHazardChallenge(sha256?: string) {
+  return defHttp.get<HazardChallenge>({ url: '/v1/hazard/challenge', params: sha256 ? { sha256 } : {} }, { errorMessageMode: 'none' });
 }
 
 // executeHazard MYS-389 高危操作二次确认执行：取一次性确认码 → 带 confirm 调用 apiFn。
@@ -263,7 +263,7 @@ export async function executeHazard(
   for (;;) {
     let code = '';
     try {
-      const ch = await getHazardChallenge();
+      const ch = await getHazardChallenge(execBody.sha256);
       code = ch?.code || '';
     } catch (e) {
       throw e;

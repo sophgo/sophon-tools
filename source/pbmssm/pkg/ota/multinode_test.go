@@ -34,7 +34,7 @@ func TestDiskUsageNonExistent(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestRunMultiNodeCtrlDefault(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.paths.CtrlOTADir = t.TempDir()
 	// 创建 local_update.sh 供 chmod
 	localSh := filepath.Join(e.paths.CtrlOTADir, "local_update.sh")
@@ -48,18 +48,18 @@ func TestRunMultiNodeCtrlDefault(t *testing.T) {
 	if len(calls) != 1 || calls[0].Name != localSh {
 		t.Fatalf("expected 1 call to %s, got %+v", localSh, calls)
 	}
-	want := []string{"md5.txt", "0"}
-	if len(calls[0].Args) != 2 || calls[0].Args[0] != "md5.txt" || calls[0].Args[1] != "0" {
+	want := filepath.Join(e.paths.CtrlOTADir, "md5.txt")
+	if len(calls[0].Args) != 1 || calls[0].Args[0] != want {
 		t.Errorf("args = %+v, want %v", calls[0].Args, want)
 	}
 }
 
 func TestRunMultiNodeCtrlCmdFlag(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.paths.CtrlOTADir = t.TempDir()
 	os.WriteFile(filepath.Join(e.paths.CtrlOTADir, "local_update.sh"), []byte("x"), 0o644)
 
-	flow := Workflow{Product: "SE6", ModuleName: "ctrl", CmdFlag: "/data/ota/local_update.sh arg1"}
+	flow := Workflow{Product: "SE6", ModuleName: "ctrl", CmdFlag: "/data/ota/local_update.sh md5.txt 0"}
 	if err := e.runMultiNode(flow); err != nil {
 		t.Fatalf("runMultiNode: %v", err)
 	}
@@ -70,13 +70,13 @@ func TestRunMultiNodeCtrlCmdFlag(t *testing.T) {
 	if calls[0].Name != "/data/ota/local_update.sh" {
 		t.Errorf("cmd name = %q, want /data/ota/local_update.sh", calls[0].Name)
 	}
-	if len(calls[0].Args) != 1 || calls[0].Args[0] != "arg1" {
-		t.Errorf("args = %+v, want [arg1]", calls[0].Args)
+	if len(calls[0].Args) != 1 || calls[0].Args[0] != "/data/ota/md5.txt" {
+		t.Errorf("args = %+v, want [/data/ota/md5.txt]", calls[0].Args)
 	}
 }
 
 func TestRunMultiNodeCtrlCmdFlagRejected(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.CtrlOTADir = t.TempDir()
 	os.WriteFile(filepath.Join(e.paths.CtrlOTADir, "local_update.sh"), []byte("x"), 0o644)
 
@@ -88,7 +88,7 @@ func TestRunMultiNodeCtrlCmdFlagRejected(t *testing.T) {
 }
 
 func TestRunMultiNodeCtrlDiskFull(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.paths.CtrlOTADir = t.TempDir()
 	e.diskUsageFn = func(string) (float64, error) { return 0.99, nil }
 
@@ -108,7 +108,7 @@ func TestRunMultiNodeCtrlDiskFull(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestRunMultiNodeCoreCmdFlag(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SE8", ModuleName: "core", CmdFlag: "ssh root@192.168.1.10 mk_bootscr.sh"}
 	if err := e.runMultiNode(flow); err != nil {
 		t.Fatalf("runMultiNode: %v", err)
@@ -123,7 +123,7 @@ func TestRunMultiNodeCoreCmdFlag(t *testing.T) {
 }
 
 func TestRunMultiNodeCoreCmdFlagRejected(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SE8", ModuleName: "core", CmdFlag: "rm -rf /"}
 	err := e.runMultiNode(flow)
 	if err == nil {
@@ -132,7 +132,7 @@ func TestRunMultiNodeCoreCmdFlagRejected(t *testing.T) {
 }
 
 func TestRunMultiNodeCoreDefault(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SE8", ModuleName: "core"}
 	if err := e.runMultiNode(flow); err != nil {
 		t.Fatalf("runMultiNode: %v", err)
@@ -144,13 +144,13 @@ func TestRunMultiNodeCoreDefault(t *testing.T) {
 	if calls[0].Name != "/data/ota/local_update.sh" {
 		t.Errorf("default core cmd name = %q, want /data/ota/local_update.sh", calls[0].Name)
 	}
-	if len(calls[0].Args) != 2 || calls[0].Args[0] != "md5.txt" || calls[0].Args[1] != "0" {
-		t.Errorf("default core args = %+v, want [md5.txt 0]", calls[0].Args)
+	if len(calls[0].Args) != 1 || calls[0].Args[0] != "/data/ota/md5.txt" {
+		t.Errorf("default core args = %+v, want [/data/ota/md5.txt]", calls[0].Args)
 	}
 }
 
 func TestRunMultiNodeUnknownModule(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	flow := Workflow{Product: "SE6", ModuleName: "unknown"}
 	if err := e.runMultiNode(flow); err == nil {
 		t.Fatal("expected error for unknown module")
@@ -162,7 +162,7 @@ func TestRunMultiNodeUnknownModule(t *testing.T) {
 // ---------------------------------------------------------------
 
 func TestMultiNodeFlowRebootSuccess(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.paths.CtrlOTADir = t.TempDir()
 	os.WriteFile(filepath.Join(e.paths.CtrlOTADir, "local_update.sh"), []byte("#!/bin/sh\n"), 0o644)
 	e.Start()
@@ -188,7 +188,7 @@ func TestMultiNodeFlowRebootSuccess(t *testing.T) {
 
 // 多节点 core 失败 → Fail
 func TestMultiNodeFlowCoreFail(t *testing.T) {
-	e, runner, _, _ := newTestEngine(t, false)
+	e, runner, _ := newTestEngine(t, false)
 	e.Start()
 	defer e.Stop()
 	runner.fail = true

@@ -97,6 +97,8 @@ bmssm(:9779)为后端,sophliteos(:8080)反代 `/api/v1/*` 到 bmssm 并补充少
 | GET | `/ota/workflow[/:id]` | OTA 工作流列表/详情 |
 | GET | `/ota/download/:id` | OTA 下载(旧) |
 
+单板 SoC 固件上传成功后，`/ota/upload` 返回 `fileName` 和 `sha256`。SophLiteOS 分片上传后可从 `/api/device/ota/list` 取得 `ctrlName` 和 `ctrlSha256`。管理员确认所选文件后，请求 `GET /api/v1/hazard/challenge?sha256=<digest>`，再将同一 `sha256` 和返回的 `confirm` 一并提交升级或回滚。通过 `/ota/workflow` 查看执行结果。在 `/data/ota` 执行包内的 `./local_update.sh /data/ota/md5.txt`，只传 MD5 清单。DATA 默认保留，旧请求中的 `flashData` 不参与执行。
+
 **硬件 / 设备信息**
 
 | 方法 | 路径 | 说明 |

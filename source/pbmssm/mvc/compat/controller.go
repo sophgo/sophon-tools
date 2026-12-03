@@ -79,10 +79,10 @@ func (ctrl *Controller) auditWrite(c *gin.Context, username, action, resource, r
 
 // requireHazardGuard 校验二次确认码并占用高危互斥锁（MYS-389）。
 // 返回 guard 与 bool：false 时已写出错误响应，直接 return。
-func (ctrl *Controller) requireHazardGuard(c *gin.Context, holder, action, resource, confirm string) (*hazard.Guard, bool) {
+func (ctrl *Controller) requireHazardGuard(c *gin.Context, holder, action, resource, confirm, binding string) (*hazard.Guard, bool) {
 	username, _ := c.Get("user")
 	uname, _ := username.(string)
-	if !hazard.VerifyConfirmCode(confirm) {
+	if !hazard.VerifyBoundConfirmCode(confirm, binding) {
 		ctrl.auditWrite(c, uname, action, resource, "confirmation_failed")
 		c.JSON(http.StatusForbidden, response.Fail("confirmation required: fetch /api/v1/hazard/challenge first"))
 		return nil, false
@@ -271,7 +271,7 @@ func (ctrl *Controller) Shutdown(c *gin.Context) {
 	}
 
 	// MYS-389：二次确认 + 高危互斥 + 审计
-	guard, ok := ctrl.requireHazardGuard(c, "shutdown", "shutdown", "hardware", req.Confirm)
+	guard, ok := ctrl.requireHazardGuard(c, "shutdown", "shutdown", "hardware", req.Confirm, "")
 	if !ok {
 		return
 	}
@@ -452,6 +452,8 @@ func (ctrl *Controller) GetAlarm(c *gin.Context) {
 func (ctrl *Controller) UploadFirmware(c *gin.Context) {
 	// MYS-389：OTA 上传记审计
 	ctrl.auditWrite(c, uname(c), "ota.upload", "ota", "attempted")
+	limit := ctrl.swSvc.GetFirmwareMaxSize()
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit+(1<<20))
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
 		c.JSON(http.StatusBadRequest, response.Fail("missing file field"))
@@ -461,8 +463,8 @@ func (ctrl *Controller) UploadFirmware(c *gin.Context) {
 
 	origName := header.Filename
 	// 大小限制
-	if ctrl.swSvc.GetMaxSize() > 0 && header.Size > ctrl.swSvc.GetMaxSize() {
-		c.JSON(http.StatusBadRequest, response.Fail(fmt.Sprintf("file too large: %d bytes (max %d)", header.Size, ctrl.swSvc.GetMaxSize())))
+	if header.Size > limit {
+		c.JSON(http.StatusBadRequest, response.Fail(fmt.Sprintf("file too large: %d bytes (max %d)", header.Size, limit)))
 		return
 	}
 
@@ -471,14 +473,7 @@ func (ctrl *Controller) UploadFirmware(c *gin.Context) {
 		module = "soc"
 	}
 
-	// 落盘到 OTA 临时路径（复用 SoftwareService 的 otaDir 作暂存）
-	savePath := filepath.Join(ctrl.swSvc.GetOTADir(), "tmp_"+filepath.Base(origName))
-	if err := c.SaveUploadedFile(header, savePath); err != nil {
-		c.JSON(http.StatusInternalServerError, response.Fail("save file failed"))
-		return
-	}
-	savedPath, err := ctrl.otaEngine.OTAUpload(module, origName, savePath, header.Size)
-	_ = os.Remove(savePath) // 清理临时文件
+	savedPath, digest, err := ctrl.otaEngine.SaveUpload(module, origName, file, header.Size)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, response.Fail(err.Error()))
 		return
@@ -489,6 +484,7 @@ func (ctrl *Controller) UploadFirmware(c *gin.Context) {
 		"path":     savedPath,
 		"module":   module,
 		"fileSize": header.Size,
+		"sha256":   digest,
 	}))
 }
 
@@ -506,7 +502,19 @@ func (ctrl *Controller) ExecuteUpgrade(c *gin.Context) {
 	}
 
 	// MYS-389：二次确认 + 高危互斥 + 审计
-	guard, ok := ctrl.requireHazardGuard(c, "ota.upgrade", "ota.upgrade", "ota", req.Confirm)
+	product := req.Product
+	if strings.TrimSpace(product) == "" {
+		product = global.DeviceTypeEx
+	}
+	binding := ""
+	if ota.IsSOC(product) {
+		if !ota.ValidDigest(req.SHA256) {
+			c.JSON(http.StatusForbidden, response.Fail("confirmation required for firmware SHA-256"))
+			return
+		}
+		binding = c.GetString("user") + "/" + req.SHA256
+	}
+	guard, ok := ctrl.requireHazardGuard(c, "ota.upgrade", "ota.upgrade", "ota", req.Confirm, binding)
 	if !ok {
 		return
 	}
@@ -520,10 +528,6 @@ func (ctrl *Controller) ExecuteUpgrade(c *gin.Context) {
 	defer guard.Release()
 	// Product 为空时用设备实际型号兜底（global.DeviceTypeEx 形如 "SE7 V01"），
 	// 否则 productClass 识别不到会返回 "ota: path not implemented"。
-	product := req.Product
-	if strings.TrimSpace(product) == "" {
-		product = global.DeviceTypeEx
-	}
 	flow := ota.Workflow{
 		Product:    product,
 		ModuleName: req.ModuleName,
@@ -532,7 +536,7 @@ func (ctrl *Controller) ExecuteUpgrade(c *gin.Context) {
 		Version:    req.Version,
 		Name:       req.Name,
 		Type:       ota.TypeUpgrade,
-		FlashData:  req.FlashData,
+		SHA256:     req.SHA256,
 	}
 	if err := ctrl.otaEngine.EnqueueFlow(&flow); err != nil {
 		ctrl.auditWrite(c, uname(c), "ota.upgrade", "ota", "failed")
@@ -553,7 +557,19 @@ func (ctrl *Controller) Rollback(c *gin.Context) {
 	}
 
 	// MYS-389：二次确认 + 高危互斥 + 审计
-	guard, ok := ctrl.requireHazardGuard(c, "ota.rollback", "ota.rollback", "ota", req.Confirm)
+	product := req.Product
+	if strings.TrimSpace(product) == "" {
+		product = global.DeviceTypeEx
+	}
+	binding := ""
+	if ota.IsSOC(product) {
+		if !ota.ValidDigest(req.SHA256) {
+			c.JSON(http.StatusForbidden, response.Fail("confirmation required for firmware SHA-256"))
+			return
+		}
+		binding = c.GetString("user") + "/" + req.SHA256
+	}
+	guard, ok := ctrl.requireHazardGuard(c, "ota.rollback", "ota.rollback", "ota", req.Confirm, binding)
 	if !ok {
 		return
 	}
@@ -562,10 +578,6 @@ func (ctrl *Controller) Rollback(c *gin.Context) {
 	guard.Release()
 	defer guard.Release()
 
-	product := req.Product
-	if strings.TrimSpace(product) == "" {
-		product = global.DeviceTypeEx
-	}
 	flow := ota.Workflow{
 		Product:    product,
 		ModuleName: req.ModuleName,
@@ -574,7 +586,7 @@ func (ctrl *Controller) Rollback(c *gin.Context) {
 		Version:    req.Version,
 		Name:       req.Name,
 		Type:       ota.TypeRollback,
-		FlashData:  req.FlashData,
+		SHA256:     req.SHA256,
 	}
 	if err := ctrl.otaEngine.EnqueueFlow(&flow); err != nil {
 		ctrl.auditWrite(c, uname(c), "ota.rollback", "ota", "failed")

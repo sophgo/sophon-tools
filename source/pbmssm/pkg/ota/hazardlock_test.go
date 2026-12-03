@@ -79,20 +79,24 @@ func (r *blockingRunner) run(name string, args ...string) (string, string, error
 // TestFlashWindowHoldsHazardLock 覆盖：
 //  1. SOC 刷机中（flow Running、worker 已持锁）→ reboot / 再次 upgrade 的
 //     TryAcquire 均被拒，冲突错误点名持有者 HazardHolderFlash
-//  2. flow 到达终态（success 标志出现，pollSOC 判定）→ 锁释放 → reboot 可正常申请
+//  2. flow 到达终态（包脚本退出）→ 锁释放 → reboot 可正常申请
 func TestFlashWindowHoldsHazardLock(t *testing.T) {
-	e, _, flags, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	e.paths.SOCWorkRoot = t.TempDir()
 	e.Start()
 	defer e.Stop()
 	t.Cleanup(hazard.HazardOps.Release) // 兜底：断言失败也不把锁泄漏给后续用例
 
-	createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x\n"})
-	// 无 success/error 标志 → flow 保持 Running（ota.sh 异步执行中）
-	flags.mark(false, false)
+	pkg := createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x", "local_update.sh": "#!/bin/sh\nexit 0"})
+	digest := testDigest(t, pkg)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	e.runPackage = func(string) error { <-release; return nil }
+	// 无 success/error 标志 → flow 保持 Running（包脚本执行中）
 
-	flow := Workflow{Product: "SE7", FileName: "fw.tgz"}
+	flow := Workflow{Product: "SE7", FileName: "fw.tgz", SHA256: digest}
 	if err := e.EnqueueFlow(&flow); err != nil {
 		t.Fatalf("EnqueueFlow: %v", err)
 	}
@@ -109,8 +113,8 @@ func TestFlashWindowHoldsHazardLock(t *testing.T) {
 		t.Fatal("another upgrade should be blocked while flash window open")
 	}
 
-	// 刷机终态（success 标志出现）→ pollSOC 判定终态并释放锁
-	flags.mark(true, false)
+	// 刷机终态（包脚本退出）→ 判定终态并释放锁
+	finish()
 	waitForStatus(t, e, flow.WorkflowID, StatusSuccess, 3*time.Second)
 	waitHazardFree(t, 3*time.Second)
 
@@ -130,25 +134,29 @@ func TestFlashWindowHoldsHazardLock(t *testing.T) {
 // 已有 Running/刷机中的流持锁时，新 upgrade/rollback 流到执行点
 // （controller 入队已放行的场景）TryAcquire 失败 → 快速标 Fail，不并发刷机。
 func TestSecondFlowRejectedWhileFlashRunning(t *testing.T) {
-	e, _, flags, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	e.paths.SOCWorkRoot = t.TempDir()
 	e.Start()
 	defer e.Stop()
 	t.Cleanup(hazard.HazardOps.Release)
 
-	createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x\n"})
-	flags.mark(false, false)
+	pkg := createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x", "local_update.sh": "#!/bin/sh\nexit 0"})
+	digest := testDigest(t, pkg)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	e.runPackage = func(string) error { <-release; return nil }
 
 	// flow A：SOC 刷机中（持锁）
-	a := Workflow{Product: "SE7", FileName: "fw.tgz", Name: "flash-A"}
+	a := Workflow{Product: "SE7", FileName: "fw.tgz", SHA256: digest, Name: "flash-A"}
 	if err := e.EnqueueFlow(&a); err != nil {
 		t.Fatalf("EnqueueFlow A: %v", err)
 	}
 	waitForStatus(t, e, a.WorkflowID, StatusRunning, 3*time.Second)
 
 	// flow B：另一个升级，到执行点时锁仍在 → StatusFail，Info 点名 ota.flash
-	b := Workflow{Product: "SE7", FileName: "fw.tgz", Name: "flash-B"}
+	b := Workflow{Product: "SE7", FileName: "fw.tgz", SHA256: digest, Name: "flash-B"}
 	if err := e.EnqueueFlow(&b); err != nil {
 		t.Fatalf("EnqueueFlow B: %v", err)
 	}
@@ -166,7 +174,7 @@ func TestSecondFlowRejectedWhileFlashRunning(t *testing.T) {
 	waitForStatus(t, e, c.WorkflowID, StatusFail, 3*time.Second)
 
 	// A 终态后锁释放，后续 flow 恢复执行（这里 A 走 SOC success 终态）
-	flags.mark(true, false)
+	finish()
 	waitForStatus(t, e, a.WorkflowID, StatusSuccess, 3*time.Second)
 	waitHazardFree(t, 3*time.Second)
 }
@@ -179,7 +187,7 @@ func TestSecondFlowRejectedWhileFlashRunning(t *testing.T) {
 // 的锁延续：刷机成功后 lock 不释放，reboot 步骤（doReboot 的 shutdown）执行期间
 // 仍被持有；shutdown 返回后（flow 终态）才释放。
 func TestPCIEFlashWindowHoldsLockThroughRebootStep(t *testing.T) {
-	e, _, _, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	br := newBlockingRunner()
 	e.runner = br.run
 	e.Start()
@@ -225,17 +233,21 @@ func TestPCIEFlashWindowHoldsLockThroughRebootStep(t *testing.T) {
 // TestRollbackWindowHoldsHazardLock 回滚（SOC Rollback 类型）刷机窗口持锁、
 // 终态释放，与升级同语义。
 func TestRollbackWindowHoldsHazardLock(t *testing.T) {
-	e, _, flags, _ := newTestEngine(t, false)
+	e, _, _ := newTestEngine(t, false)
 	e.paths.SOCOTADir = t.TempDir()
 	e.paths.SOCWorkRoot = t.TempDir()
 	e.Start()
 	defer e.Stop()
 	t.Cleanup(hazard.HazardOps.Release)
 
-	createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x\n"})
-	flags.mark(false, false)
+	pkg := createOTAFixture(t, e.paths.SOCOTADir, "fw.tgz", map[string]string{"md5.txt": "x", "local_update.sh": "#!/bin/sh\nexit 0"})
+	digest := testDigest(t, pkg)
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	e.runPackage = func(string) error { <-release; return nil }
 
-	flow := Workflow{Product: "SE7", FileName: "fw.tgz", Type: TypeRollback}
+	flow := Workflow{Product: "SE7", FileName: "fw.tgz", SHA256: digest, Type: TypeRollback}
 	if err := e.EnqueueFlow(&flow); err != nil {
 		t.Fatalf("EnqueueFlow: %v", err)
 	}
@@ -245,7 +257,7 @@ func TestRollbackWindowHoldsHazardLock(t *testing.T) {
 		t.Fatal("shutdown should be blocked while rollback window open")
 	}
 
-	flags.mark(true, false)
+	finish()
 	waitForStatus(t, e, flow.WorkflowID, StatusSuccess, 3*time.Second)
 	waitHazardFree(t, 3*time.Second)
 }

@@ -1,6 +1,7 @@
 package hardware
 
 import (
+	"bmssm/pkg/ota"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -85,7 +86,15 @@ func (ctrl *Controller) Reboot(c *gin.Context) {
 
 // Challenge 处理 GET /api/v1/hazard/challenge — 下发高危操作一次性确认码。
 func (ctrl *Controller) Challenge(c *gin.Context) {
-	code := hazard.NewConfirmCode()
+	binding := ""
+	if digest, ok := c.GetQuery("sha256"); ok {
+		if !ota.ValidDigest(digest) {
+			c.JSON(http.StatusBadRequest, response.Fail("invalid firmware SHA-256"))
+			return
+		}
+		binding = c.GetString("user") + "/" + digest
+	}
+	code := hazard.NewBoundConfirmCode(binding)
 	c.JSON(http.StatusOK, response.OK(gin.H{
 		"code":          code,
 		"expiresInSecs": 120,

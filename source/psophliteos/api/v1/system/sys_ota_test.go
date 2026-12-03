@@ -3,8 +3,10 @@ package system
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -554,6 +556,9 @@ func TestChunkedUploadSuccess(t *testing.T) {
 	}
 	if !bytes.Equal(final, data) {
 		t.Error("最终文件内容错误")
+	}
+	if got, want := getFileName().CtrlSHA256, fmt.Sprintf("%x", sha256.Sum256(data)); got != want {
+		t.Fatalf("listed SHA-256 = %q, want %q", got, want)
 	}
 	if ctrlFileName != "pkg.tgz" || ctrlFileMd5 != md5v {
 		t.Errorf("上传成功应置 ctrl 状态: %q/%q", ctrlFileName, ctrlFileMd5)

@@ -1,123 +1,106 @@
 package ota
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"bmssm/logger"
+	"golang.org/x/sys/unix"
 )
 
-// runSOC 执行 SOC（SE5/SE7/SE9）pota_update 刷机方案。
-// 流程：PrepareSOC（解压 .tgz + 写 ota.sh/bc）→ RunSOC（sudo bash ota.sh，
-// 立即返回）→ 标记 Running → 启动 pollSOC 轮询 /dev/shm 标志推进到 Success/Fail。
-// ota.sh 自带 reboot，不需要额外重启步骤。
+func ValidDigest(digest string) bool {
+	b, err := hex.DecodeString(digest)
+	return err == nil && len(b) == sha256.Size && strings.ToLower(digest) == digest
+}
+
+// Extract and hash the same byte stream. Uploaders can replace the source at
+// any time; no executable or recovery input is reopened from that directory.
 func (e *Engine) runSOC(flow Workflow) error {
-	safeName := sanitizeFileName(flow.FileName)
-	if safeName == "" {
-		return fmt.Errorf("invalid file name: %q", flow.FileName)
+	if !isValidOTAPkg(flow.FileName) || !ValidDigest(flow.SHA256) {
+		return errors.New("firmware filename and confirmed SHA-256 required")
 	}
-	workDir := filepath.Join(e.paths.SOCWorkRoot, flow.WorkflowID)
-	pkgFile := filepath.Join(e.paths.SOCOTADir, safeName)
-
-	if err := PrepareSOC(workDir, pkgFile); err != nil {
-		return fmt.Errorf("prepare soc: %w", err)
+	if err := os.MkdirAll(e.paths.SOCWorkRoot, 0700); err != nil {
+		return err
 	}
-	lastPartNotFlash := !flow.FlashData
-	if err := e.RunSOC(workDir, lastPartNotFlash); err != nil {
-		return fmt.Errorf("run soc ota.sh: %w", err)
-	}
-
-	// ota.sh 已通过 systemd-run 异步起服务并立即返回；标记 Running，启动轮询。
-	e.updateStatus(flow.ID, StatusRunning, "ota.sh launched, polling status")
-	go e.pollSOC(flow)
-	return nil
-}
-
-// PrepareSOC 解压 .tgz 刷机包到 workDir（zip-slip 防护）并就地写入 ota.sh + arm64_bin/bc。
-// pkgFile 为上传的 .tgz 路径，workDir 为解压目标（与 ota.sh 同级，供其定位刷机文件）。
-func PrepareSOC(workDir, pkgFile string) error {
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir workdir: %w", err)
-	}
-	if err := extractTarGz(pkgFile, workDir); err != nil {
-		return fmt.Errorf("extract package: %w", err)
-	}
-	if err := WriteAssets(workDir); err != nil {
-		return fmt.Errorf("write ota assets: %w", err)
-	}
-	return nil
-}
-
-// RunSOC 执行 `sudo bash <workDir>/ota.sh [LAST_PART_NOT_FLASH=0]`。
-// ota.sh 自身用 systemd-run 异步起服务并立即返回；调用方据此标记 Running。
-// lastPartNotFlash=true（默认）不传参，保留 data 分区；false 传 LAST_PART_NOT_FLASH=0。
-func (e *Engine) RunSOC(workDir string, lastPartNotFlash bool) error {
-	script := filepath.Join(workDir, "ota.sh")
-	args := []string{"bash", script}
-	if !lastPartNotFlash {
-		args = append(args, "LAST_PART_NOT_FLASH=0")
-	}
-	logger.Info("ota: run soc ota.sh: sudo %v (workDir=%s)", args, workDir)
-	_, stderr, err := e.runner("sudo", args...)
+	stage, err := os.MkdirTemp(e.paths.SOCWorkRoot, "stage-")
 	if err != nil {
-		return fmt.Errorf("ota.sh failed: %v: %s", err, stderr)
+		return err
 	}
-	return nil
-}
-
-// StatusSOC 检查 /dev/shm 标志返回当前 SOC OTA 状态与信息。
-// dryRun 时直接返 Success。success 标志存在→Success；error 标志存在→Fail（读日志末尾作 Info）；
-// 都不存在→Running。
-func (e *Engine) StatusSOC() (status int, info string) {
-	if e.dryRun {
-		return StatusSuccess, "dryRun: simulated success"
+	defer os.RemoveAll(stage)
+	src, err := os.Open(filepath.Join(e.paths.SOCOTADir, flow.FileName))
+	if err != nil {
+		return err
 	}
-	if e.flags.Exists(e.paths.SuccessFlag) {
-		return StatusSuccess, ""
+	defer src.Close()
+	digest := sha256.New()
+	stream := io.TeeReader(src, digest)
+	if err := extractArchive(stream, stage); err != nil {
+		return fmt.Errorf("extract firmware: %w", err)
 	}
-	if e.flags.Exists(e.paths.ErrorFlag) {
-		return StatusFail, e.flags.ReadPanicLine(e.paths.ShellLog)
+	if _, err := io.Copy(io.Discard, stream); err != nil {
+		return err
 	}
-	return StatusRunning, ""
-}
-
-// pollOnce 调用一次 StatusSOC，返回状态、信息与是否到达终态。
-func (e *Engine) pollOnce(flow Workflow) (status int, info string, done bool) {
-	st, info := e.StatusSOC()
-	if st == StatusRunning {
-		return st, info, false
+	if hex.EncodeToString(digest.Sum(nil)) != flow.SHA256 {
+		return errors.New("firmware SHA-256 changed after confirmation")
 	}
-	return st, info, true
-}
-
-// pollSOC 轮询 StatusSOC 直到终态或 quit，更新 DB。ota.sh 自带 reboot，无需重启步骤。
-// MYS-451：终态判定同一处释放刷机互斥锁（flow.guard，随 handleFlash→runSOC→pollSOC
-// 传递）——SOC 刷机窗口以 success/error 标志为终点；quit（引擎退出/进程重启）同样释放，
-// 避免把内存锁泄漏给后续流程（如测试间隔离）。
-func (e *Engine) pollSOC(flow Workflow) {
-	ticker := time.NewTicker(e.pollInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-e.quit:
-			releaseFlashGuard(&flow)
-			return
-		case <-ticker.C:
-			st, info, done := e.pollOnce(flow)
-			if done {
-				e.updateStatus(flow.ID, st, info)
-				releaseFlashGuard(&flow)
-				return
-			}
+	payload := filepath.Join(stage, "sdcard")
+	if _, err := os.Stat(payload); os.IsNotExist(err) {
+		payload = stage
+	}
+	for _, name := range []string{"local_update.sh", "md5.txt"} {
+		fi, err := os.Lstat(filepath.Join(payload, name))
+		if err != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("firmware requires regular %s", name)
 		}
 	}
+	if err := os.Chmod(filepath.Join(payload, "local_update.sh"), 0700); err != nil {
+		return err
+	}
+	if err := e.publishPayload(payload); err != nil {
+		return fmt.Errorf("stage recovery files: %w", err)
+	}
+	e.updateStatus(flow.ID, StatusRunning, "local_update.sh running")
+	return e.runPackage(e.paths.SOCExecDir)
 }
 
-// parseLastPartNotFlash 从 CmdFlag 解析是否保留 data 分区。
-// 默认 true（保留）；CmdFlag 含 "LAST_PART_NOT_FLASH=0" → false（刷 data 分区）。
-func parseLastPartNotFlash(cmdFlag string) bool {
-	return !strings.Contains(cmdFlag, "LAST_PART_NOT_FLASH=0")
+// Recovery reads the physical DATA partition on the next boot. Publish all files
+// together there. Keep the pre-migration directory (including older uploads).
+func (e *Engine) publishPayload(payload string) error {
+	dest := e.paths.SOCExecDir
+	legacy := filepath.Join(e.paths.SOCWorkRoot, "before-package-ota")
+	if _, err := os.Lstat(legacy); os.IsNotExist(err) {
+		if err := os.Rename(dest, legacy); os.IsNotExist(err) {
+			if err := os.Mkdir(legacy, 0700); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+	}
+	if err := unix.Renameat2(unix.AT_FDCWD, payload, unix.AT_FDCWD, dest, unix.RENAME_EXCHANGE); errors.Is(err, unix.ENOENT) {
+		return os.Rename(payload, dest)
+	} else {
+		return err
+	}
+}
+
+func runPackageScript(dir string) error {
+	cmd := exec.Command(filepath.Join(dir, "local_update.sh"), filepath.Join(dir, "md5.txt"))
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.EqualFold(strings.TrimSpace(line), "update failed") {
+			return errors.New("local_update.sh: update failed")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("local_update.sh: %w: %.512s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }

@@ -75,15 +75,6 @@
               :status="progressStatus"
             />
           </a-form-item>
-          <a-form-item
-            v-if="!isSoftware"
-            :label="t('maintenance.flashData')"
-          >
-            <RadioGroup v-model:value="flashData">
-              <Radio :value="true">是</Radio>
-              <Radio :value="false">否</Radio>
-            </RadioGroup>
-          </a-form-item>
           <!-- <a-form-item :wrapper-col="{ span: 14, offset: 4 }" /> -->
           <a-button
             v-if="!isSsm && !isSoftware"
@@ -145,8 +136,8 @@
   import { reactive, ref, onMounted, watch } from 'vue';
   import type { UnwrapRef } from 'vue';
   import { storeToRefs } from 'pinia';
-  import { Upload, Progress, Radio } from 'ant-design-vue';
-  const RadioGroup = Radio.Group;
+  import { Upload, Progress, Modal } from 'ant-design-vue';
+
   import { UploadOutlined } from '@ant-design/icons-vue';
 
   import {
@@ -165,6 +156,7 @@
   import { useGlobSetting } from '/@/hooks/setting';
   import { getSoftwareInfoApi } from '/@/api/overview/index';
   import { Loading } from '/@/components/Loading';
+  import CryptoJS from 'crypto-js';
   import SparkMD5 from 'spark-md5';
 
   import { useI18n } from '/@/hooks/web/useI18n';
@@ -243,7 +235,7 @@
   // 上传逻辑
   const fileList = ref<any>([]);
   const uploading = ref(false);
-  const flashData = ref(false);
+  const selectedSHA256 = ref('');
   const progress = {
     strokeColor: {
       '0%': '#108ee9',
@@ -301,6 +293,29 @@
     formState.file = commonItem;
     return false;
   };
+  async function fileSHA256(file: File) {
+    const hash = CryptoJS.algo.SHA256.create();
+    const step = 4 * 1024 * 1024;
+    for (let offset = 0; offset < file.size; offset += step) {
+      const data = await file.slice(offset, offset + step).arrayBuffer();
+      hash.update(CryptoJS.lib.WordArray.create(new Uint8Array(data)));
+    }
+    return hash.finalize().toString();
+  }
+
+  async function confirmUpgrade(body) {
+    if (deviceInfoStore.isSingleBoard) {
+      if (!/^[a-f0-9]{64}$/.test(body.sha256 || '')) throw new Error(t('maintenance.systemUpdate.selectVerifiedFile'));
+      const ok = await new Promise<boolean>((resolve) => Modal.confirm({
+        title: t('maintenance.systemUpdate.confirmPreserveData'),
+        content: body.fileName + '  SHA-256: ' + body.sha256,
+        onOk: () => resolve(true),
+        onCancel: () => resolve(false),
+      }));
+      if (!ok) throw new Error(t('maintenance.systemUpdate.upgradeCancelled'));
+    }
+    return executeHazard(executeUpgradeApi, body);
+  }
   function calculateMD5(file) {
     return new Promise((resolve, reject) => {
       MD5loading.value = true;
@@ -454,6 +469,7 @@
         show.value = true;
         filename.value = result.ctrlName;
         md5Name.value = result.ctrlMd5;
+        selectedSHA256.value = result.ctrlSha256;
       }
     });
   }
@@ -499,9 +515,8 @@
     try {
       item.status = 'uploading';
       const product = deviceInfo.value.deviceType;
-      const flashVal = flashData.value;
 
-      // sysSoft（控制板 OTA）：文件已分片上传到 /data/ota/（与 ssm 共享目录），
+      // sysSoft（控制板 OTA）：文件已分片上传到共享上传目录（与 ssm 共享目录），
       // "开始升级"只触发 ssm executeUpgradeApi，不再重复上传——
       // 否则发空 file 字段到 ssm /api/v1/ota/upload 会报 "missing file field"。
       if (props.isSysSoft && !props.isSsm && !props.isSoftware) {
@@ -520,12 +535,12 @@
           moduleName: deviceInfoStore.isSingleBoard ? 'soc' : 'ctrl',
           cmdFlag: '',
           version: '',
-          flashData: flashVal,
+          ...(deviceInfoStore.isSingleBoard ? { sha256: item?.file ? await fileSHA256(item.file) : selectedSHA256.value } : {}),
         };
         try {
           // 高危操作二次确认（MYS-389）：executeHazard 自动取确认码携带 confirm，
           // 否则 bmssm 返回 403（confirmation required）。
-          await executeHazard(executeUpgradeApi, execBody);
+          await confirmUpgrade(execBody);
           createMessage.success(
             deviceInfoStore.isSingleBoard
               ? t('maintenance.systemUpdate.socStartUpload')
@@ -547,7 +562,7 @@
       const currentApi = props.isSoftware ? upgradeSoftApi : upgradeApi;
       const dataParams = props.isSoftware
         ? {}
-        : { module: 'ctrl', flashData: flashVal ? 'true' : 'false' };
+        : { module: deviceInfoStore.isSingleBoard ? 'soc' : 'ctrl' };
       const file = item.file;
 
       // 守卫：ssm/software 升级必须选文件，否则 ssm 报 "missing file field"
@@ -588,11 +603,11 @@
           moduleName: deviceInfoStore.isSingleBoard ? 'soc' : 'ctrl',
           cmdFlag: '',
           version: '',
-          flashData: flashVal,
+          ...(deviceInfoStore.isSingleBoard ? { sha256: uploaded.sha256 } : {}),
         };
         try {
           // 高危操作二次确认（MYS-389）：executeHazard 自动取确认码携带 confirm
-          await executeHazard(executeUpgradeApi, execBody);
+          await confirmUpgrade(execBody);
           createMessage.success(
             deviceInfoStore.isSingleBoard
               ? t('maintenance.systemUpdate.socStartUpload')

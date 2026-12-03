@@ -122,17 +122,10 @@ func (e *Engine) processFlow(flow Workflow) {
 
 // handleFlash 处理刷机步骤。
 // dryRun：直接标 Success（模拟）。
-// SOC 非干跑：runSOC 已置 Running + 启动轮询，ota.sh 自带 reboot。
-// PCIE/多节点非干跑：刷机成功后推进到 reboot 步骤并重新入队。
-//
-// MYS-451：非干跑刷机从本入口起全程持高危互斥锁（holder=HazardHolderFlash），
-// 直到本 flow 到达终态（Success/Fail）才释放——防止刷机/OTA 自带重启的窗口内
-// 被并发 reboot/shutdown 打断（brick 场景）。锁随 flow 拷贝携带：
-// SOC 由 pollSOC 终态判定后释放；PCIE/多节点随 flow 传递到 reboot 步骤执行完毕；
-// runCmd 失败与未知产品路径在本函数内释放。
+// SOC 包脚本在后台运行并持锁到退出，以便 worker 及时拒绝冲突请求。
 func (e *Engine) handleFlash(flow Workflow) {
 	if e.dryRun {
-		logger.Info("[dryRun] simulate flash success: product=%s file=%s flashData=%v", flow.Product, flow.FileName, flow.FlashData)
+		logger.Info("[dryRun] simulate flash success: product=%s file=%s", flow.Product, flow.FileName)
 		e.updateStatus(flow.ID, StatusSuccess, "dryRun: flash simulated")
 		return
 	}
@@ -140,6 +133,20 @@ func (e *Engine) handleFlash(flow Workflow) {
 	// 已有人在刷机/高危操作中 → 本 flow 快速拒绝（不排队不等待），标 Fail 供查询。
 	if err := e.acquireFlashGuard(&flow); err != nil {
 		e.updateStatus(flow.ID, StatusFail, "hazard lock: "+err.Error())
+		return
+	}
+
+	if productClass(flow.Product) == ClassSOC {
+		e.packageWG.Add(1)
+		go func() {
+			defer e.packageWG.Done()
+			defer releaseFlashGuard(&flow)
+			if err := e.runSOC(flow); err != nil {
+				e.updateStatus(flow.ID, StatusFail, err.Error())
+				return
+			}
+			e.updateStatus(flow.ID, StatusSuccess, "local_update.sh completed")
+		}()
 		return
 	}
 
@@ -151,9 +158,6 @@ func (e *Engine) handleFlash(flow Workflow) {
 	}
 
 	switch productClass(flow.Product) {
-	case ClassSOC:
-		// runSOC 已置 Running 并启动轮询 goroutine，ota.sh 自带 reboot，无需推进；
-		// 互斥锁由 pollSOC 在成功/失败终态判定后释放（flow.guard 随 flow 传入）。
 	case ClassPCIE, ClassMultiNode:
 		e.advanceToReboot(flow) // 锁随 flow 重新入队到 reboot 步骤，handleReboot 末尾释放
 	default:
