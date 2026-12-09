@@ -606,7 +606,9 @@ def discover_models(root: Path) -> list[ModelInfo]:
             qwen4 = None
         meta = read_bmodel_meta(primary)
         if qwen4:
-            has_config = (primary.parent / "config/tiktoken.model").is_file()
+            from ..engine.qwen4.layout import external_weight_files
+            ext_ok = all(p.is_file() for p in external_weight_files(qwen4, primary.parent))
+            has_config = (primary.parent / "config/tiktoken.model").is_file() and ext_ok
             meta.update(context_length=qwen4["capacity"], supports_vision=bool(qwen4["grid"]))
         # The primary build goes first: ``_worker_cmdline`` loads
         # ``bmodel_files[0]``, and for OCR that has to be the detector, not
@@ -3141,10 +3143,32 @@ class ModelManager:
             await asyncio.to_thread(self._huihui_memory.verify, self, info)
         if self.backend_kind == "native":
             avail = mem_available_bytes()
-            if avail is not None and avail < MIN_FREE_FOR_WORKER:
+            host_need = MIN_FREE_FOR_WORKER
+            q4_plan = None
+            if info.qwen4_volume and info.bmodel_files:
+                from ..engine.qwen4.layout import qwen4_external_memory_plan
+                q4_plan = qwen4_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
+                if q4_plan is not None:
+                    host_need += int(q4_plan["host_bytes"])
+                    logger.info(
+                        "Qwen4 CPU-PLE admission %s: ple_mem=%s est_ion=%.1f MiB "
+                        "host_weights=%.1f MiB avail_host=%s",
+                        model_id,
+                        q4_plan["mode"],
+                        self.static_bytes(info) / 2**20,
+                        q4_plan["host_bytes"] / 2**20,
+                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
+                    )
+            if avail is not None and avail < host_need:
+                extra_msg = ""
+                if q4_plan and q4_plan["host_bytes"] > 0:
+                    extra_msg = (
+                        f"（含 CPU PLE/Embedding 权重 {q4_plan['host_bytes'] >> 20} MB，"
+                        "或设置 CV_Q4F_PLE_MEM=ion 改走 ION 映射）"
+                    )
                 raise SystemMemoryError(
                     f"系统可用内存仅 {avail >> 20} MB，加载模型需要至少 "
-                    f"{MIN_FREE_FOR_WORKER >> 20} MB（worker 约 800 MB）；"
+                    f"{host_need >> 20} MB{extra_msg}；"
                     "请先停止占用内存的 agent（如 OpenClaw）")
         # Before anything else: a limit below the model's own static footprint
         # can never be satisfied, and discovering that after a 60 s spawn would

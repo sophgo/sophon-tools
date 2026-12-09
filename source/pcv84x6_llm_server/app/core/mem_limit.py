@@ -239,7 +239,16 @@ def estimate_static_bytes(info) -> int:
                 files += path.stat().st_size
             except OSError:
                 pass
-    return measured + files if measured_any else files
+    base = measured + files if measured_any else files
+    # Qwen4 CPU-PLE volumes place ple_w4.bin / embed_w8.bin in Host RAM by default (0 extra ION);
+    # only when CV_Q4F_PLE_MEM=ion (or auto falling back to ion) do they also consume ION heap.
+    if getattr(info, "qwen4_volume", False) and paths:
+        from ..engine.qwen4.layout import qwen4_external_memory_plan
+
+        plan = qwen4_external_memory_plan(paths[0])
+        if plan and plan["ion_extra_bytes"] > 0:
+            base += int(plan["ion_extra_bytes"])
+    return base
 
 
 def static_bytes(info) -> int:

@@ -164,6 +164,7 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     from app.core.downloader import (
         QWEN4_128K_ARTIFACTS,
         QWEN4_128K_ID,
+        QWEN4_128K_PREFIX,
         REQUIRED_FILES,
         _relative_install_path,
         catalog_entry,
@@ -180,12 +181,16 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert entry["vision"] is True
     assert entry["verified"] is True
     assert entry["prefix_cache"] is True
-    assert len(entry["files"]) == 7
+    assert QWEN4_128K_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
+    assert len(entry["files"]) == 9
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])
+    assert "ple_w4.bin" in entry["required_files"]
+    assert "embed_w8.bin" in entry["required_files"]
 
     file_set = catalog_file_set(entry)
-    assert len(file_set) == 7
+    assert len(file_set) == 9
     assert [f["install_as"] for f in file_set] == [p for p, _, _ in QWEN4_128K_ARTIFACTS]
+    assert all(f["target"].startswith(QWEN4_128K_PREFIX) for f in file_set)
     assert catalog_files(QWEN4_128K_ID, entry["dfss"]) == file_set
 
     with pytest.raises(ValueError):
@@ -207,8 +212,12 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
         "indexer": "tpu-qsa-fused4",
         "stages": 10,
         "windows": [64, 128, 512, 2304],
-        "network_count": 61,
-        "ple_layout": "quad4",
+        "network_count": 51,
+        "ple_layout": "cpu_w4",
+        "ple_file": "ple_w4.bin",
+        "embed_layout": "cpu_w8",
+        "embed_file": "embed_w8.bin",
+        "rope_layout": "cpu",
         "lm_head_argmax": True,
     }))
     (cfg_dir / "config.json").write_text(json.dumps(_sample_config()))
@@ -216,7 +225,13 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     (cfg_dir / "preprocessor_config.json").write_text("{}")
     (cfg_dir / "tokenizer_config.json").write_text("{}")
 
-    # Missing config/tiktoken.model must be reported by install_incomplete
+    # Missing ple_w4.bin, embed_w8.bin, and config/tiktoken.model must be reported
+    assert install_incomplete(QWEN4_128K_ID, model_dir) == [
+        "ple_w4.bin", "embed_w8.bin", "config/tiktoken.model",
+    ]
+
+    (model_dir / "ple_w4.bin").write_bytes(b"ple")
+    (model_dir / "embed_w8.bin").write_bytes(b"emb")
     assert install_incomplete(QWEN4_128K_ID, model_dir) == ["config/tiktoken.model"]
 
     (cfg_dir / "tiktoken.model").write_bytes(b"tok")
@@ -230,3 +245,82 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert info.has_config is True
     assert info.context_length == 131072
     assert info.supports_vision is True
+
+
+def test_qwen4_cpu_ple_51_net_inventory_and_memory_plan(tmp_path, monkeypatch):
+    from app.core.mem_limit import estimate_static_bytes
+    from app.core.models import discover_models
+    from app.engine.qwen4.layout import (
+        effective_ple_mem_mode,
+        external_weight_files,
+        qwen4_external_memory_plan,
+    )
+
+    cfg = _sample_config()
+    names51 = fused4_networks(cfg, ple_layout="cpu_w4", embed_layout="cpu_w8", rope_layout="cpu")
+    assert len(names51) == 51
+    for stripped in ("ple_ids", "ple_quad_0", "token_embedding", "qwen4_decode_prep",
+                     "text_positions", "vision_normalize", "vision_positions"):
+        assert stripped not in names51
+    assert "qwen4_stage_0" in names51 and "qwen4_lm_head" in names51 and "qsa_select" in names51
+
+    model_dir = tmp_path / "qwen4-cpuple"
+    cfg_dir = model_dir / "config"
+    cfg_dir.mkdir(parents=True)
+    bmodel = model_dir / "slim51.bmodel"
+    bmodel.write_bytes(b"B" * 4096)
+    (cfg_dir / "config.json").write_text(json.dumps(cfg))
+    (cfg_dir / "tiktoken.model").write_bytes(b"tok")
+    manifest = {
+        "model": "slim51.bmodel",
+        "capacity": 131072,
+        "tile": 1,
+        "grid": [16, 16],
+        "logits_slab": 62080,
+        "indexer": "tpu-qsa-fused4",
+        "stages": 10,
+        "windows": [64, 128, 512, 2304],
+        "network_count": 51,
+        "ple_layout": "cpu_w4",
+        "ple_file": "ple_w4.bin",
+        "embed_layout": "cpu_w8",
+        "embed_file": "embed_w8.bin",
+        "rope_layout": "cpu",
+        "lm_head_argmax": True,
+    }
+    (model_dir / "model-manifest.json").write_text(json.dumps(manifest))
+
+    # Before external weights exist, discover_models marks has_config=False
+    found_missing = discover_models(tmp_path)
+    assert len(found_missing) == 1
+    assert found_missing[0].has_config is False
+
+    (model_dir / "ple_w4.bin").write_bytes(b"P" * 2048)
+    (model_dir / "embed_w8.bin").write_bytes(b"E" * 1024)
+    assert [p.name for p in external_weight_files(manifest, model_dir)] == ["ple_w4.bin", "embed_w8.bin"]
+
+    found = discover_models(tmp_path)
+    info = found[0]
+    assert info.has_config is True
+    assert info.qwen4_volume is True
+
+    # Default host mode: ION static estimate excludes ple_w4.bin + embed_w8.bin
+    monkeypatch.delenv("CV_Q4F_PLE_MEM", raising=False)
+    plan_host = qwen4_external_memory_plan(bmodel)
+    assert plan_host["mode"] == "host"
+    assert plan_host["host_bytes"] == 3072
+    assert plan_host["ion_extra_bytes"] == 0
+    assert estimate_static_bytes(info) == 4096
+
+    # ION mode: ION static estimate includes ple_w4.bin + embed_w8.bin, Host RAM = 0
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "ion")
+    plan_ion = qwen4_external_memory_plan(bmodel)
+    assert plan_ion["mode"] == "ion"
+    assert plan_ion["host_bytes"] == 0
+    assert plan_ion["ion_extra_bytes"] == 3072
+    assert estimate_static_bytes(info) == 4096 + 3072
+
+    # Auto mode switches between host and ion based on available Host RAM
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "auto")
+    assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=16 << 30) == "host"
+    assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=1 << 30) == "ion"

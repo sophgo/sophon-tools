@@ -64,7 +64,12 @@ class Qwen4Backend(EngineBackend):
             self.device = None
             self.volume = Fused4Volume(model, lib, dev_id, self.config, manifest)
             try:
-                names = fused4_networks(self.config, ple_layout=manifest.get("ple_layout"))
+                names = fused4_networks(
+                    self.config,
+                    ple_layout=manifest.get("ple_layout"),
+                    embed_layout=manifest.get("embed_layout"),
+                    rope_layout=manifest.get("rope_layout"),
+                )
                 if names != self.volume.networks or len(names) != manifest["network_count"]:
                     raise ValueError("Qwen4 fused4 network inventory differs from the compiled layout")
             except BaseException:
@@ -284,10 +289,14 @@ class Fused4ChatSession(VolumeChatSession):
         self.next_id = self.pending = None
 
     def _append(self, ids):
-        from .tpu_volume import image_patches
-        images = [self.volume.image(image_patches(BytesIO(blob), self.owner.config,
-                                                  self.volume.grid))
-                  for blob in getattr(ids, "images", ())]
+        raw_images = getattr(ids, "images", ())
+        if raw_images:
+            from .tpu_volume import image_patches
+            images = [self.volume.image(image_patches(BytesIO(blob), self.owner.config,
+                                                      self.volume.grid))
+                      for blob in raw_images]
+        else:
+            images = ()
         self.next_id = self.volume.append(ids, images)
         self.consumed_tokens.extend(ids)
 

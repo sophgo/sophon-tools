@@ -133,8 +133,24 @@ inline unsigned int memset_bytes_of(unsigned long long addr) {
 // One flat host allocation standing in for device memory, so the engine's
 // memcpys are real (a self-copy is a no-op we can still count) and the fake
 // graphs can write plausible values the engine then reads back.
-inline constexpr size_t kHeapBytes = 256u << 20;
+inline constexpr size_t kHeapBytes = 768u << 20;
 inline unsigned char* heap_base = nullptr;
+
+// ION mmap tracking for Tier 3 unit tests (alignment, unmap-before-free, flush/invalidate counts)
+inline std::map<unsigned long long, size_t> active_mmaps;  // device_addr -> map_size
+inline std::map<void*, unsigned long long> vaddr_to_dev;
+inline std::map<unsigned long long, size_t> active_allocs; // device_addr -> alloc_size
+inline int mmap_cached_calls = 0;
+inline int mmap_nocache_calls = 0;
+inline int unmap_calls = 0;
+inline int flush_partial_calls = 0;
+inline int invalidate_partial_calls = 0;
+inline int s2d_partial_calls = 0;
+inline int d2s_partial_calls = 0;
+inline int free_while_mapped_errors = 0;
+inline int unaligned_mmap_errors = 0;
+inline int missing_net_info_queries = 0;
+inline bool fail_next_mmap = false;
 
 inline void* host_ptr(unsigned long long addr) {
   if (!heap_base || addr < 0x10000000) return nullptr;
@@ -285,6 +301,20 @@ inline void reset() {
   chain_hidden = false;
   stale_input_launches = 0;
   pending_writes.clear();
+  active_mmaps.clear();
+  vaddr_to_dev.clear();
+  active_allocs.clear();
+  mmap_cached_calls = 0;
+  mmap_nocache_calls = 0;
+  unmap_calls = 0;
+  flush_partial_calls = 0;
+  invalidate_partial_calls = 0;
+  missing_net_info_queries = 0;
+  s2d_partial_calls = 0;
+  d2s_partial_calls = 0;
+  free_while_mapped_errors = 0;
+  unaligned_mmap_errors = 0;
+  fail_next_mmap = false;
   if (!heap_base) heap_base = static_cast<unsigned char*>(std::calloc(1, kHeapBytes));
 }
 
