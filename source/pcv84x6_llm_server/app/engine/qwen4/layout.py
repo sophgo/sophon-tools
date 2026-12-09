@@ -1,5 +1,70 @@
 import json
+import os
 from pathlib import Path
+
+
+def _safe_rel_filename(name) -> str:
+    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"Invalid Qwen4 external weight filename: {name!r}")
+    return name
+
+
+def external_weight_files(manifest: dict, model_dir: Path) -> list[Path]:
+    """Return paths of optional external CPU weight files declared by a Qwen4 manifest."""
+    out: list[Path] = []
+    for key in ("ple_file", "embed_file"):
+        fn = manifest.get(key)
+        if fn:
+            out.append(Path(model_dir) / _safe_rel_filename(fn))
+    return out
+
+
+def _proc_mem_available_bytes() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                return int(parts[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def effective_ple_mem_mode(manifest: dict, model_dir: Path, avail_host_bytes: int | None = None) -> str:
+    """Resolve effective placement ('host'|'ion'|'tpu') for Qwen4 external weights."""
+    if manifest.get("ple_layout") != "cpu_w4":
+        return "tpu"
+    raw = (os.environ.get("CV_Q4F_PLE_MEM") or "host").strip().lower()
+    if raw in ("host", "ion"):
+        return raw
+    if raw == "auto":
+        ext_bytes = sum(p.stat().st_size for p in external_weight_files(manifest, model_dir) if p.is_file())
+        avail = _proc_mem_available_bytes() if avail_host_bytes is None else avail_host_bytes
+        if avail is not None and avail >= ext_bytes + (4 << 30):
+            return "host"
+        return "ion"
+    raise ValueError(f"Unsupported CV_Q4F_PLE_MEM mode: {raw!r} (expected host|ion|auto)")
+
+
+def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | None = None) -> dict | None:
+    """Summarize expected Host RAM vs extra ION footprint for a Qwen4 CPU-PLE volume."""
+    model = Path(model_path)
+    try:
+        manifest = volume_manifest(model)
+    except (OSError, ValueError):
+        return None
+    if not manifest or manifest.get("ple_layout") != "cpu_w4":
+        return None
+    files = external_weight_files(manifest, model.parent)
+    ext_bytes = sum(p.stat().st_size for p in files if p.is_file())
+    mode = effective_ple_mem_mode(manifest, model.parent, avail_host_bytes=avail_host_bytes)
+    return {
+        "mode": mode,
+        "files": [p.name for p in files],
+        "total_ext_bytes": ext_bytes,
+        "host_bytes": ext_bytes if mode == "host" else 0,
+        "ion_extra_bytes": ext_bytes if mode == "ion" else 0,
+    }
 
 
 def volume_manifest(model):
@@ -25,6 +90,9 @@ def volume_manifest(model):
     grid = manifest.get("grid")
     if not isinstance(grid, list) or len(grid) != 2 or any(type(n) is not int or n < 1 for n in grid):
         raise ValueError("Invalid Qwen4 vision grid")
+    for key in ("ple_file", "embed_file"):
+        if manifest.get(key) is not None:
+            _safe_rel_filename(manifest[key])
     return manifest
 
 
@@ -75,19 +143,31 @@ def tpu_networks(config, slab, fused_layers=(), prefill_layers=(), prefill_rows=
     return names
 
 
-def fused4_networks(config, ple_layout=None):
+def fused4_networks(config, ple_layout=None, *, embed_layout=None, rope_layout=None):
     text = config["text_config"]
     stages = len(text["layer_types"]) // 4
-    names = {"qwen4_lm_head", "qwen4_decode_prep", "token_embedding", "text_positions",
-             "ple_ids", "qsa_select", "vision_normalize", "vision_positions",
-             "qwen4_vision_stem", "qwen4_vision_merger"}
+    names = {"qwen4_lm_head", "qsa_select", "qwen4_vision_stem", "qwen4_vision_merger"}
     names.update(f"qwen4_stage_{s}" for s in range(stages))
+
+    if rope_layout in (None, "tpu"):
+        names.update({"qwen4_decode_prep", "text_positions", "vision_normalize", "vision_positions"})
+    elif rope_layout != "cpu":
+        raise ValueError(f"Unsupported Qwen4 RoPE layout: {rope_layout}")
+
+    if embed_layout in (None, "tpu"):
+        names.add("token_embedding")
+    elif embed_layout != "cpu_w8":
+        raise ValueError(f"Unsupported Qwen4 embedding layout: {embed_layout}")
+
     if ple_layout == "quad4":
+        names.add("ple_ids")
         names.update(f"ple_quad_{i}" for i in range(4))
     elif ple_layout in (None, "head16"):
+        names.add("ple_ids")
         names.update(f"ple_head_{i:02d}" for i in range(16))
-    else:
+    elif ple_layout != "cpu_w4":
         raise ValueError(f"Unsupported Qwen4 PLE layout: {ple_layout}")
+
     for i, kind in enumerate(text["layer_types"]):
         if kind == "full_attention":
             names.add(f"qsa_group_{i}")

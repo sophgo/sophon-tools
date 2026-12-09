@@ -87,12 +87,77 @@ bm_status_t bm_malloc_device_byte_heap_mask(bm_handle_t handle, bm_device_mem_t*
   if (fake_bm::next_addr + size >= 0x10000000 + fake_bm::kHeapBytes) return BM_ERR_NOMEM;
   pmem->u.device.device_addr = fake_bm::alloc_addr(size);
   pmem->size = size;
+  fake_bm::active_allocs[pmem->u.device.device_addr] = size;
   return BM_SUCCESS;
+}
+
+bm_status_t bm_malloc_device_byte(bm_handle_t handle, bm_device_mem_t* pmem, unsigned int size) {
+  return bm_malloc_device_byte_heap_mask(handle, pmem, 7, size);
 }
 
 void bm_free_device(bm_handle_t handle, bm_device_mem_t mem) {
   (void)handle;
-  (void)mem;
+  if (fake_bm::active_mmaps.count(mem.u.device.device_addr)) {
+    fake_bm::free_while_mapped_errors++;
+  }
+  fake_bm::active_allocs.erase(mem.u.device.device_addr);
+}
+
+static bm_status_t fake_mmap_impl(bm_device_mem_t* dmem, unsigned long long* vmem, bool cached) {
+  if (!dmem || !vmem) return BM_ERR_PARAM;
+  if (fake_bm::fail_next_mmap) {
+    fake_bm::fail_next_mmap = false;
+    return BM_ERR_FAILURE;
+  }
+  if ((dmem->u.device.device_addr & 0xFFFull) != 0 || (dmem->size & 0xFFFu) != 0) {
+    fake_bm::unaligned_mmap_errors++;
+    return BM_ERR_PARAM;
+  }
+  void* p = fake_bm::host_ptr(dmem->u.device.device_addr);
+  if (!p) return BM_ERR_PARAM;
+  if (cached) fake_bm::mmap_cached_calls++;
+  else fake_bm::mmap_nocache_calls++;
+  fake_bm::active_mmaps[dmem->u.device.device_addr] = dmem->size;
+  fake_bm::vaddr_to_dev[p] = dmem->u.device.device_addr;
+  *vmem = reinterpret_cast<unsigned long long>(p);
+  return BM_SUCCESS;
+}
+
+bm_status_t bm_mem_mmap_device_mem(bm_handle_t handle, bm_device_mem_t* dmem, unsigned long long* vmem) {
+  (void)handle;
+  return fake_mmap_impl(dmem, vmem, true);
+}
+
+bm_status_t bm_mem_mmap_device_mem_no_cache(bm_handle_t handle, bm_device_mem_t* dmem, unsigned long long* vmem) {
+  (void)handle;
+  return fake_mmap_impl(dmem, vmem, false);
+}
+
+bm_status_t bm_mem_unmap_device_mem(bm_handle_t handle, void* vmem, int size) {
+  (void)handle;
+  (void)size;
+  auto it = fake_bm::vaddr_to_dev.find(vmem);
+  if (it == fake_bm::vaddr_to_dev.end()) return BM_ERR_PARAM;
+  fake_bm::active_mmaps.erase(it->second);
+  fake_bm::vaddr_to_dev.erase(it);
+  fake_bm::unmap_calls++;
+  return BM_SUCCESS;
+}
+
+bm_status_t bm_mem_flush_partial_device_mem(bm_handle_t handle, bm_device_mem_t* dmem,
+                                            unsigned int offset, unsigned int size) {
+  (void)handle;
+  if (!dmem || offset + size > dmem->size) return BM_ERR_PARAM;
+  fake_bm::flush_partial_calls++;
+  return BM_SUCCESS;
+}
+
+bm_status_t bm_mem_invalidate_partial_device_mem(bm_handle_t handle, bm_device_mem_t* dmem,
+                                                 unsigned int offset, unsigned int size) {
+  (void)handle;
+  if (!dmem || offset + size > dmem->size) return BM_ERR_PARAM;
+  fake_bm::invalidate_partial_calls++;
+  return BM_SUCCESS;
 }
 
 bm_device_mem_t bm_mem_from_device(unsigned long long device_addr, unsigned int len) {
@@ -134,6 +199,7 @@ bm_status_t bm_memset_device_ext(bm_handle_t handle, void* value, int mode,
 bm_status_t bm_memcpy_s2d_partial(bm_handle_t handle, bm_device_mem_t dst, void* src,
                                   unsigned int size) {
   (void)handle;
+  fake_bm::s2d_partial_calls++;
   auto* p = static_cast<unsigned char*>(fake_bm::host_ptr(dst.u.device.device_addr));
   if (!p || size > dst.size) return BM_ERR_PARAM;
   std::memcpy(p, src, size);
@@ -161,6 +227,7 @@ bm_status_t bm_memcpy_d2s(bm_handle_t handle, void* dst, bm_device_mem_t src) {
 bm_status_t bm_memcpy_d2s_partial(bm_handle_t handle, void* dst, bm_device_mem_t src,
                                   unsigned int size) {
   (void)handle;
+  fake_bm::d2s_partial_calls++;
   if (!fake_bm::host_ptr(src.u.device.device_addr) || size > src.size) return BM_ERR_PARAM;
   fake_bm::committed_read(src.u.device.device_addr,
                           static_cast<unsigned char*>(dst), size);
@@ -244,6 +311,23 @@ int bmrt_get_network_number(void* p_bmrt) {
   return static_cast<int>(fake_bm::nets.size());
 }
 
+const char* bmrt_get_network_name(void* p_bmrt, int index) {
+  (void)p_bmrt;
+  if (index < 0 || static_cast<size_t>(index) >= fake_bm::nets.size()) return nullptr;
+  return fake_bm::nets[static_cast<size_t>(index)]->name.c_str();
+}
+
+bool bmrt_launch_data(void* p_bmrt, const char* net_name, void* const input_datas[],
+                      const bm_shape_t input_shapes[], int input_num, void* output_datas[],
+                      bm_shape_t output_shapes[], int output_num, bool user_cpu_mem) {
+  (void)p_bmrt; (void)input_datas; (void)input_shapes; (void)input_num;
+  (void)output_datas; (void)output_shapes; (void)output_num; (void)user_cpu_mem;
+  fake_bm::Launch l;
+  l.net = net_name ? net_name : "";
+  fake_bm::launches.push_back(l);
+  return true;
+}
+
 void bmrt_get_network_names(void* p_bmrt, const char*** network_names) {
   (void)p_bmrt;
   // The engine frees this array, so hand out a malloc'd, NULL-terminated copy.
@@ -259,6 +343,7 @@ const bm_net_info_t* bmrt_get_network_info(void* p_bmrt, const char* net_name) {
   (void)p_bmrt;
   for (auto* n : fake_bm::nets)
     if (n->name == net_name) return &n->info;
+  ++fake_bm::missing_net_info_queries;
   return nullptr;
 }
 

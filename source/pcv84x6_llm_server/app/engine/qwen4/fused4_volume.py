@@ -1,8 +1,13 @@
 """Ctypes wrapper for the native 4-core static fused Qwen4 fast engine (cv_q4f_*)."""
 import ctypes as C
+import logging
 from pathlib import Path
 
 import numpy as np
+
+from .layout import external_weight_files, qwen4_external_memory_plan
+
+logger = logging.getLogger(__name__)
 
 
 class Fused4Volume:
@@ -40,7 +45,23 @@ class Fused4Volume:
         self.lib.cv_q4f_snapshot_restore.argtypes = [ptr, u8p, sz]
         self.lib.cv_q4f_snapshot_restore.restype = C.c_bool
 
-        self.handle = self.lib.cv_q4f_open(bytes(Path(path)), int(dev_id), self.eos_id, int(self.capacity))
+        model_path = Path(path)
+        missing_ext = [p.name for p in external_weight_files(manifest, model_path.parent) if not p.is_file()]
+        if missing_ext:
+            raise FileNotFoundError(f"Missing Qwen4 external weight file(s) beside {model_path.name}: {', '.join(missing_ext)}")
+        plan = qwen4_external_memory_plan(model_path)
+        if plan is not None:
+            logger.info(
+                "Opening Qwen4 CPU-PLE volume %s (ple_mem=%s, host_weights=%.1f MiB, ion_extra=%.1f MiB)",
+                model_path.name, plan["mode"],
+                plan["host_bytes"] / 2**20, plan["ion_extra_bytes"] / 2**20,
+            )
+
+        self.vocab_size = int(self.text["vocab_size"])
+        self._tok1 = C.c_int32(0)
+        self._patch1 = C.c_int32(-1)
+        self._next1 = C.c_int(0)
+        self.handle = self.lib.cv_q4f_open(bytes(model_path), int(dev_id), self.eos_id, int(self.capacity))
         if not self.handle:
             raise RuntimeError(f"BMRuntime could not load fused4 Qwen4 model {path} on device {dev_id}")
         try:
@@ -79,8 +100,29 @@ class Fused4Volume:
         return out
 
     def append(self, ids, images=()):
+        if not images and len(ids) == 1:
+            tok = int(ids[0])
+            if tok < 0 or tok >= self.vocab_size:
+                raise ValueError("Invalid Qwen4 tokens or context length")
+            self._tok1.value = tok
+            ok = self.lib.cv_q4f_append(
+                self.handle,
+                C.byref(self._tok1),
+                1,
+                C.byref(self._patch1),
+                None,
+                0,
+                C.byref(self._next1),
+                None,
+            )
+            if not ok:
+                if self.length + 1 > self.capacity:
+                    raise ValueError("Invalid Qwen4 tokens or context length")
+                raise RuntimeError("BMRuntime fused4 Qwen4 append failed")
+            return int(self._next1.value)
+
         ids_list = list(ids)
-        vocab = self.text["vocab_size"]
+        vocab = self.vocab_size
         if not ids_list or len(ids_list) + self.length > self.capacity or any(
             t < 0 or t >= vocab for t in ids_list
         ):
