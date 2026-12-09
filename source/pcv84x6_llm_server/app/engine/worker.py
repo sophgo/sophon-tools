@@ -138,6 +138,16 @@ def build_backend(
                 lib_path=lib_path,
                 dev_id=dev_id,
             )
+        from .qwen4.layout import volume_manifest
+        if volume_manifest(model_path):
+            # Only this worker imports the optional ARM64 CPU runtime.
+            import sys
+            from pathlib import Path
+            companion = Path(__file__).resolve().parents[2] / "qwen4-runtime"
+            if companion.is_dir() and str(companion) not in sys.path:
+                sys.path.insert(0, str(companion))
+            from .qwen4.backend import Qwen4Backend
+            return Qwen4Backend(model_path, model_id, lib_path, dev_id)
         return NativeBackend(
             model_path,
             tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
@@ -1309,7 +1319,8 @@ def _trim_cache_to(sched: Scheduler) -> None:
     cache = sched.prefix_cache
     if budget is None or cache.max_bytes is None:
         return
-    cache.set_limits(max_bytes=int(budget))
+    host_cap = getattr(sched.backend, "host_cache_cap", budget)
+    cache.set_limits(max_bytes=min(int(budget), host_cap))
 
 
 def configure(sched: Scheduler, backend, msg: dict) -> dict:
@@ -1328,7 +1339,8 @@ def configure(sched: Scheduler, backend, msg: dict) -> dict:
         if "error" in limit_applied:
             return limit_applied
     if msg.get("max_concurrent") is not None:
-        sched.max_concurrent = max(1, min(MAX_CONCURRENCY, int(msg["max_concurrent"])))
+        ceiling = 1 if getattr(backend, "serial_only", False) else MAX_CONCURRENCY
+        sched.max_concurrent = max(1, min(ceiling, int(msg["max_concurrent"])))
     if msg.get("max_queue") is not None:
         sched.max_queue = max(0, int(msg["max_queue"]))
     if msg.get("exact_tail") is not None:
@@ -1361,6 +1373,9 @@ def configure(sched: Scheduler, backend, msg: dict) -> dict:
     cli_cap = sched.cache_cli_cap_bytes
     if cli_cap is not None:
         cap = cli_cap if cap is None else min(cli_cap, cap)
+    host_cap = getattr(backend, "host_cache_cap", None)
+    if host_cap is not None:
+        cap = host_cap if cap is None else min(host_cap, cap)
     ttl = msg.get("cache_ttl_min")
     sched.prefix_cache.set_limits(
         max_entries=msg.get("cache_entries"),

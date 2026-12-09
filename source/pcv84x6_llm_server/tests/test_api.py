@@ -278,6 +278,7 @@ def test_catalog_lists_the_release_models(client):
     models = r.json()["models"]
     chat = [m for m in models if m.get("kind") == "chat"]
     assert [m["id"] for m in chat] == [
+        "qwen4-35b-a3b-128k",
         "qwen3.6-35b-a3b-128k",
         "huihui-qwen3.6-35b-a3b-128k-r10",
         # MYS-2754: the dense sizes. They exist for the boards that cannot give a
@@ -287,12 +288,13 @@ def test_catalog_lists_the_release_models(client):
         "qwen3.5-4b-128k",
     ]
     assert {m["context"] for m in chat} == {131072}
-    assert chat[0]["md5"] == "76b3795892a6debc1159630c879ed05b", "the mask128 build (MYS-2588)"
+    chat_by_id = {m["id"]: m for m in chat}
+    assert chat_by_id["qwen3.6-35b-a3b-128k"]["md5"] == "76b3795892a6debc1159630c879ed05b", "the mask128 build (MYS-2588)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True
         assert m["size_bytes"]
-        if m["id"] == "huihui-qwen3.6-35b-a3b-128k-r10":
+        if m["id"] in ("qwen4-35b-a3b-128k", "huihui-qwen3.6-35b-a3b-128k-r10"):
             assert all(f["md5"] for f in m["files"])
         else:
             assert m["verified"] is True and m["md5"]

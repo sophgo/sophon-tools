@@ -1,0 +1,5 @@
+# Optional CPU-side controls for the native Qwen4 worker.
+# Select the ARM64 CPython 3.10 CPU build of torch from the PyTorch CPU index.
+torch==2.11.0+cpu
+safetensors==0.8.0
+tiktoken==0.14.0

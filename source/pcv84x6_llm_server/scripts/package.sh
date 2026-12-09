@@ -115,6 +115,9 @@ mkdir -p "$D/tools/vl_embed"
 # package's own HTTP path. The latter must be inside the package to be runnable
 # against it, and it imports nothing outside the package's own app/ and vendor/.
 cp tools/vl_embed/service_check.py tools/vl_embed/package_http_matrix.py "$D/tools/vl_embed/"
+mkdir -p "$D/tools/qwen4" "$D/docs"
+cp tools/qwen4/check_chat.py "$D/tools/qwen4/"
+cp docs/qwen4.md "$D/docs/"
 # The Valen executor (MYS-3181). `app/engine/valen.py` imports these modules by
 # their bare names from `<install>/tools/valen`, because that is how the board
 # acceptance invoked them and running the same files is the point: the service
@@ -172,7 +175,7 @@ _vendor_pip() {
 # re-installed below with --no-deps (tokenizers, pyclipper, numpy, pypdfium2,
 # pillow) are excluded from this pass so they are fetched exactly once, with
 # the same locked versions as upstream's separate --no-deps installs.
-grep -vE '^(tokenizers|pyclipper|numpy|pypdfium2|pillow)==' requirements-vendor-lock.txt > "$STAGE/vendor-lock-no-tok.txt"
+grep -vE '^(tokenizers|pyclipper|numpy|pypdfium2|pillow|tiktoken|regex)==' requirements-vendor-lock.txt > "$STAGE/vendor-lock-no-tok.txt"
 _vendor_pip -r "$STAGE/vendor-lock-no-tok.txt"
 # HF `tokenizers` (Rust) separately, and with --no-deps, for two reasons: it is
 # only needed for the auxiliary models (embedding/rerank), so a chat-only install
@@ -234,7 +237,14 @@ KB_IMAGE_PKG="$(grep -oE '^pillow==[^#[:space:]]+' requirements-vendor-lock.txt)
   echo "lockfile must pin pypdfium2== and pillow==" >&2; exit 2; }
 _vendor_pip --no-deps "$KB_PDFIUM_PKG"
 _vendor_pip --no-deps "$KB_IMAGE_PKG"
-for required_pkg in tokenizers pyclipper numpy pypdfium2 PIL; do
+# The single-BModel Qwen4 path reads its BPE vocabulary locally. Ship the
+# two native modules used by tiktoken.Encoding on Ubuntu 22.04/aarch64.
+QWEN4_TIKTOKEN_SPEC="$(grep -oE '^tiktoken==[^#[:space:]]+' requirements-vendor-lock.txt)"
+QWEN4_REGEX_SPEC="$(grep -oE '^regex==[^#[:space:]]+' requirements-vendor-lock.txt)"
+[ -n "$QWEN4_TIKTOKEN_SPEC" ] && [ -n "$QWEN4_REGEX_SPEC" ] || {
+  echo "lockfile must pin tiktoken== and regex==" >&2; exit 2; }
+_vendor_pip --platform manylinux_2_28_aarch64 --no-deps "$QWEN4_TIKTOKEN_SPEC" "$QWEN4_REGEX_SPEC"
+for required_pkg in tokenizers pyclipper numpy pypdfium2 PIL tiktoken regex; do
   compgen -G "$D/vendor/$required_pkg*" > /dev/null || {
     echo "release tree is missing vendor/$required_pkg" >&2; exit 2; }
 done

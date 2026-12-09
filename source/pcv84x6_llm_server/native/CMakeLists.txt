@@ -16,7 +16,8 @@ link_directories(${LIBSOPHON}/lib)
 add_library(cv84x6_llm SHARED src/llm_engine.cpp src/c_api.cpp src/tokenizer.cpp
                           src/vision.cpp src/embed_engine.cpp src/rerank_engine.cpp
                           src/asr_engine.cpp src/net_engine.cpp src/vl_engine.cpp
-                          src/vl_embed_engine.cpp src/vl_embed_c_api.cpp)
+                          src/vl_embed_engine.cpp src/vl_embed_c_api.cpp src/qwen4_runtime.cpp
+                          src/qwen4_fast_engine.cpp)
 target_compile_options(cv84x6_llm PRIVATE -Wall -Wextra)
 
 # zlib for PNG inflate; libjpeg for JPEG decode (the same libjpeg-turbo the
