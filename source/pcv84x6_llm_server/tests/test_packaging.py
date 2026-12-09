@@ -585,3 +585,12 @@ def test_postrm_removes_the_unit_even_without_systemd():
     # And the guarded part still exists for disable/stop.
     assert "systemctl disable" in section[:guard_close]
     assert "systemctl stop" in section[:guard_close]
+
+
+def test_deb_includes_offline_qwen4_tokenizer():
+    deb = _deb_path()
+    if deb is None:
+        pytest.skip("no built .deb")
+    listing = subprocess.check_output(["dpkg-deb", "-c", str(deb)], text=True)
+    assert "/vendor/tiktoken/_tiktoken." in listing
+    assert "/vendor/regex/_regex." in listing

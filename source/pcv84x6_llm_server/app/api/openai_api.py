@@ -315,6 +315,12 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
                 detail=f"model {req.model!r} 是 OCR-VL 模型，不支持 tools；"
                        "它只按提示识别图片内容")
         prompt, images = _ocr_vl_prompt(req.messages)
+    elif getattr(info, "qwen4_volume", False):
+        from ..engine.qwen4.protocol import render_chat
+        try:
+            prompt, images = render_chat(req.messages, thinking, offered)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     else:
         prompt, images = build_prompt(req.messages, enable_thinking=thinking,
                                       tools=offered)
@@ -357,7 +363,7 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
         tools=tools,
         tool_choice=req.tool_choice,
         messages=req.messages,
-        prompt=prompt,
+        prompt=prompt if isinstance(prompt, str) else "".join(s for s, _ in prompt),
     )
 
     if req.stream:

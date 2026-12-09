@@ -316,3 +316,32 @@ async def test_stats_reports_kv_used_bytes_and_it_moves():
         assert sched.stats()["kv_used_bytes"] == 0
     finally:
         await sched.stop()
+
+
+@pytest.mark.asyncio
+async def test_backend_with_saved_next_token_can_cache_a_complete_text_prefill():
+    from app.engine.scheduler import Request
+
+    class ImagePrompt(list):
+        cacheable = False
+
+    be = MockBackend("m", context_length=512)
+    be.cache_prompt_logits = True
+    sched = Scheduler(be)
+    ids = await be.encode("a prompt with enough tokens for a cached snapshot")
+    req = Request("cold", ids, params())
+    await sched._advance(req)
+    assert req.state == "decode" and sched.prefix_cache.has(ids)
+    await req.session.close()
+
+    repeat = Request("warm", ids, params())
+    await sched._advance(repeat)
+    assert repeat.cached_tokens == len(ids)
+    if repeat.session is not None:
+        await repeat.session.close()
+
+    image_ids = ImagePrompt(ids + ids)
+    image = Request("image", image_ids, params())
+    await sched._advance(image)
+    assert image.cached_tokens == 0 and not sched.prefix_cache.has(image_ids)
+    await image.session.close()

@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from .downloader import HUIHUI_ARTIFACTS, HUIHUI_ID, catalog_entry, missing_required
 from . import huihui_memory, procs
+from .downloader import HUIHUI_ARTIFACTS, HUIHUI_ID, QWEN4_128K_ID, catalog_entry, missing_required
 from .procs import PopenLike
 
 BASE = Path(__file__).resolve().parent.parent.parent
@@ -295,6 +295,7 @@ class ModelInfo:
     #: they are different files -- that is what lets a seq512 build and a seq2048
     #: build serve one knowledge base (MYS-2706).
     vector_family: str = ""
+    qwen4_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
     # from the loaded worker, since it depends on the bmodel's lm_head.
     supports_sampling: bool = True
@@ -598,7 +599,15 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 ocr_names = [p for p in bmodels if kind_of_bmodel(p.name) == "ocr"]
                 if ocr_names:
                     primary = sorted(ocr_names)[0]
+        from ..engine.qwen4.layout import volume_manifest
+        try:
+            qwen4 = volume_manifest(primary)
+        except (OSError, ValueError, AttributeError):
+            qwen4 = None
         meta = read_bmodel_meta(primary)
+        if qwen4:
+            has_config = (primary.parent / "config/tiktoken.model").is_file()
+            meta.update(context_length=qwen4["capacity"], supports_vision=bool(qwen4["grid"]))
         # The primary build goes first: ``_worker_cmdline`` loads
         # ``bmodel_files[0]``, and for OCR that has to be the detector, not
         # whichever name sorts first.
@@ -614,6 +623,8 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 size_bytes=size,
                 bmodel_files=[str(p.relative_to(entry)) for p in ordered],
                 has_config=has_config,
+                qwen4_volume=bool(qwen4),
+                supports_sampling=not bool(qwen4),
                 context_length=meta["context_length"],
                 supports_vision=meta["supports_vision"],
                 # The catalogue says which builds share a vector space; any other
@@ -946,7 +957,7 @@ class ModelManager:
         """
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
-        if (own / marker).exists():
+        if info.qwen4_volume or (own / marker).exists():
             return own
         if info.kind == "embedding" and any(is_vl_embedding(p) for p in info.bmodel_files):
             # This is a different tokenizer/prompt contract from Qwen3-Embedding.
@@ -983,6 +994,9 @@ class ModelManager:
             old.has_config = new.has_config
             if not old.loaded and old.pid is None and old.operation is None:
                 # Not running: capabilities still come from the file name.
+                if old.qwen4_volume != new.qwen4_volume and not old.loaded:
+                    old.supports_sampling = new.supports_sampling
+                old.qwen4_volume = new.qwen4_volume
                 old.kind = new.kind
                 old.context_length = new.context_length
                 old.supports_vision = new.supports_vision
@@ -3111,16 +3125,20 @@ class ModelManager:
         Caller holds the lock.
         """
         model_id = info.model_id
-        if model_id == HUIHUI_ID:
+        if model_id in (HUIHUI_ID, QWEN4_128K_ID):
             if self.check_catalog_bundle is None:
                 missing, invalid = missing_required(model_id, Path(info.path)), []
             else:
-                missing, invalid = await asyncio.to_thread(
-                    self.check_catalog_bundle, catalog_entry(model_id), Path(info.path))
+                entry = catalog_entry(model_id)
+                if entry is not None:
+                    missing, invalid = await asyncio.to_thread(
+                        self.check_catalog_bundle, entry, Path(info.path))
+                else:
+                    missing, invalid = missing_required(model_id, Path(info.path)), []
             if missing or invalid:
                 raise RuntimeError(f"模型文件缺失或校验失败：{', '.join(missing + invalid)}")
-            if self.backend_kind == "native":
-                await asyncio.to_thread(self._huihui_memory.verify, self, info)
+        if model_id == HUIHUI_ID and self.backend_kind == "native":
+            await asyncio.to_thread(self._huihui_memory.verify, self, info)
         if self.backend_kind == "native":
             avail = mem_available_bytes()
             if avail is not None and avail < MIN_FREE_FOR_WORKER:

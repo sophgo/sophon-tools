@@ -183,6 +183,25 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
     return missing_required(model_id, directory)
 
 
+QWEN4_128K_ID = "qwen4-35b-a3b-128k"
+QWEN4_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN4_128K_ID}/"
+QWEN4_128K_ARTIFACTS = (
+    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused4_quad4_20261209.bmodel",
+     30_226_804_736, "ca8a5b2da1efee4f165d2e0f76fd55f3"),
+    ("model-manifest.json",
+     357, "5f2fa71325212345f265a38cf21b01df"),
+    ("config/config.json",
+     3_831, "26ec0111195549914e65e7157cadc425"),
+    ("config/generation_config.json",
+     201, "6fd4e50913d37ccb06f93946aafe57f3"),
+    ("config/preprocessor_config.json",
+     476, "8c363c14c9da5fc25477ae0bf89d5c5d"),
+    ("config/tiktoken.model",
+     4_827_458, "905ca683887a9c8350078b739b0eddb2"),
+    ("config/tokenizer_config.json",
+     7_334, "81bbb432d1a7708fc38eb273a14a5c78"),
+)
+
 HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
 HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
 # Fixed DFSS paths for the r10.2 release. Config paths are relative to the model.
@@ -225,6 +244,7 @@ HUIHUI_ARTIFACTS = (
 #: ``required_files`` list also declares matching ``install_as`` paths, so the
 #: two cannot disagree about where a file lands.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
+    QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
@@ -243,6 +263,23 @@ def missing_required(model_id: str, directory: Path) -> list[str]:
 
 
 CATALOG: list[dict] = [
+    {
+        "id": QWEN4_128K_ID,
+        "kind": "chat",
+        "title": "Qwen4-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, 视觉)",
+        "dfss": QWEN4_128K_PREFIX + QWEN4_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": QWEN4_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN4_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN4_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN4_128K_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 131072,
+        "prefix_cache": True,
+    },
     {
         "id": "qwen3.6-35b-a3b-128k",
         "kind": "chat",
@@ -1929,7 +1966,7 @@ class DownloadManager:
                             continue
                         cached = (stamp, digest)
                         self._catalog_digests[path] = cached
-                    if cached[1] != item["md5"]:
+                    if item["md5"] and cached[1] != item["md5"]:
                         invalid.append(name)
                 except FileNotFoundError:
                     missing.append(name)

@@ -464,7 +464,7 @@ class WorkerClient:
         return reply
 
     async def generate(
-        self, req_id: str, prompt: str, params: dict, images: list[str] | None = None
+        self, req_id: str, prompt: str | list, params: dict, images: list[str] | None = None
     ) -> AsyncIterator[dict]:
         """Yield ``meta``/``delta``/``done`` events for one request."""
         q: asyncio.Queue = asyncio.Queue()

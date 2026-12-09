@@ -466,10 +466,10 @@ def test_a_finished_download_job_no_longer_locks_the_model(app_and_client, final
 
 
 def test_catalog_reports_a_downloading_model_as_not_installed(app_and_client, tmp_path):
-    from app.core.downloader import CATALOG
+    from app.core.downloader import CATALOG, REQUIRED_FILES
 
     app, c = app_and_client
-    cid = CATALOG[0]["id"]
+    cid = next(m["id"] for m in CATALOG if m["id"] not in REQUIRED_FILES)
     make_model(app.state.models.models_root, cid, ctx="seq131072")
     _fake_download(app, cid)
     c.get("/api/models")  # rescan, as the console does before reading the catalog

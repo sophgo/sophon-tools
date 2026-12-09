@@ -420,6 +420,8 @@ class Scheduler:
         Returns False -- skip the insert -- when even an empty cache would not
         have room, which is the honest answer near the floor.
         """
+        if not self.prefix_cache.max_entries or not self.prefix_cache.max_bytes:
+            return False
         budget = self.kv_budget_bytes
         if budget is None or not self._active:
             return True
@@ -614,10 +616,16 @@ class Scheduler:
             # left to prefill, since the first output comes from that step.
             planner = getattr(self.backend, "snapshot_points", None)
             cacheable = bool(getattr(self.backend, "kv_snapshots_verified", True))
-            if planner is not None and cacheable:
-                req.snap_points = list(planner(req.prompt_tokens))
+            if not cacheable or not getattr(req.prompt_tokens, "cacheable", True):
+                hit = None
+            elif planner is not None:
+                req.snap_points = [p for p in planner(req.prompt_tokens) if p < req.prompt_len]
                 hit = self.prefix_cache.lookup(req.prompt_tokens[:-1])
             else:
+                # A snapshot carrying the next token can resume an identical prompt
+                # immediately. Keep the later consumed-prefix snapshot for follow-ups.
+                if getattr(self.backend, "cache_prompt_logits", False) and req.prompt_len >= 8:
+                    req.snap_points = [req.prompt_len]
                 hit = self.prefix_cache.lookup(req.prompt_tokens)
             if hit is not None:
                 prefix_len, snap = hit
@@ -652,7 +660,7 @@ class Scheduler:
                 await req.session.feed_prompt(chunk)
                 req.prefill_pos = pos + len(chunk)
                 self.prefix_cache.record_prompt_tokens(len(chunk))
-                if req.prefill_pos in req.snap_points and req.prefill_pos < total:
+                if req.prefill_pos in req.snap_points:
                     prefix = req.prompt_tokens[: req.prefill_pos]
                     # Same gate as the post-generation snapshot, and it has to be
                     # here too: this site fires *while* the prompt is being
@@ -774,15 +782,15 @@ class Scheduler:
             # this point their state covers the generated tokens too.
             if hasattr(self.backend, "snapshot_points"):
                 cacheable = False
-            if cacheable and reason != "error" and req.prompt_len >= 8 \
-                    and req.cached_tokens < req.prompt_len \
-                    and self._cache_room_for(req.prompt_len):
+            key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
+            cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)
+            if cacheable and reason != "error" and len(key) >= 8 \
+                    and req.cached_tokens < len(key) \
+                    and self._cache_room_for(len(key)):
                 try:
-                    # Snapshot exactly the prompt length: the cache key is the
-                    # prompt prefix, so storing more KV than that would make the
-                    # hit restore a longer context than the request asked for.
-                    snap = await req.session.snapshot(req.prompt_len)
-                    self.prefix_cache.put(req.prompt_tokens[: req.prompt_len], snap)
+                    # The snapshot must cover exactly the tokens hashed by the cache.
+                    snap = await req.session.snapshot(len(key))
+                    self.prefix_cache.put(key, snap)
                 except Exception:
                     pass
             await req.session.close()
