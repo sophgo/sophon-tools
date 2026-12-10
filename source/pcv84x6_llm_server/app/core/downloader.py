@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -1108,8 +1109,100 @@ def update_status(entry: dict, model_dir: Path | None,
     }
 
 
+BUNDLE_INTEGRITY_FILENAME = ".bundle_integrity_v1.json"
+_BUNDLE_INTEGRITY_VERSION = 1
+_INTEGRITY_SAMPLE_BYTES = 4096
+_KNOWN_FILE_MAGICS: dict[str, bytes] = {
+    # Little-endian uint32 magic values written by pack_ple_w4 / pack_embed_w8 (qwen4_cpu_ops.hpp):
+    # kPleW4Magic = 0x504C4534 ("PLE4" LE -> b"4ELP"), kEmbedW8Magic = 0x454D4238 ("EMB8" LE -> b"8BME")
+    "ple_w4.bin": (0x504C4534).to_bytes(4, "little"),
+    "embed_w8.bin": (0x454D4238).to_bytes(4, "little"),
+}
+
+
 def _file_stamp(st: os.stat_result) -> tuple[int, ...]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _file_head_tail_digest(path: Path, size_bytes: int) -> tuple[str, str, bytes]:
+    """Read at most 8 KiB (4 KiB head + 4 KiB tail) to fingerprint large weights without Page Cache pollution."""
+    with open(path, "rb") as handle:
+        head = handle.read(_INTEGRITY_SAMPLE_BYTES)
+        if size_bytes <= _INTEGRITY_SAMPLE_BYTES:
+            tail = head
+        else:
+            handle.seek(max(0, size_bytes - _INTEGRITY_SAMPLE_BYTES))
+            tail = handle.read(_INTEGRITY_SAMPLE_BYTES)
+    return (
+        hashlib.sha256(head).hexdigest(),
+        hashlib.sha256(tail).hexdigest(),
+        head[:4],
+    )
+
+
+def _known_magic_ok(name: str, magic4: bytes) -> bool:
+    expected = _KNOWN_FILE_MAGICS.get(Path(name).name)
+    if expected is None:
+        return True
+    return magic4 == expected
+
+
+def _make_integrity_record(path: Path, st: os.stat_result, md5_hex: str) -> tuple[dict, bytes]:
+    head_sha, tail_sha, magic4 = _file_head_tail_digest(path, st.st_size)
+    return (
+        {
+            "md5": md5_hex,
+            "size_bytes": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ctime_ns": st.st_ctime_ns,
+            "inode": st.st_ino,
+            "head_sha256": head_sha,
+            "tail_sha256": tail_sha,
+            "head_magic": magic4.hex(),
+        },
+        magic4,
+    )
+
+
+def _load_integrity_stamps(directory: Path) -> dict[str, dict]:
+    stamp_path = directory / BUNDLE_INTEGRITY_FILENAME
+    try:
+        raw = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _BUNDLE_INTEGRITY_VERSION:
+        return {}
+    files = raw.get("files")
+    return files if isinstance(files, dict) else {}
+
+
+def _save_integrity_stamps(directory: Path, files: dict[str, dict]) -> None:
+    stamp_path = directory / BUNDLE_INTEGRITY_FILENAME
+    tmp_path = directory / f"{BUNDLE_INTEGRITY_FILENAME}.tmp.{os.getpid()}"
+    payload = json.dumps({"version": _BUNDLE_INTEGRITY_VERSION, "files": files}, sort_keys=True, indent=2) + "\n"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, stamp_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        logger.debug("could not persist integrity stamps in %s", directory)
+
+
+def _record_matches_file(name: str, path: Path, st: os.stat_result, expected_md5: str, rec: dict) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    if (
+        rec.get("md5") != expected_md5
+        or rec.get("size_bytes") != st.st_size
+        or rec.get("mtime_ns") != st.st_mtime_ns
+        or rec.get("ctime_ns") != st.st_ctime_ns
+        or rec.get("inode") != st.st_ino
+    ):
+        return False
+    head_sha, tail_sha, magic4 = _file_head_tail_digest(path, st.st_size)
+    if not _known_magic_ok(name, magic4):
+        return False
+    return rec.get("head_sha256") == head_sha and rec.get("tail_sha256") == tail_sha
 
 
 def _md5_file(path: Path, chunk: int = 1 << 20) -> str:
@@ -1948,11 +2041,19 @@ class DownloadManager:
         self._clear_stale_staging()
 
     def check_catalog_bundle(self, entry: dict, directory: Path) -> tuple[list[str], list[str]]:
-        """Check the pinned bundle on disk. Call from a worker thread."""
+        """Check the pinned bundle on disk. Call from a worker thread.
+
+        Uses persisted integrity stamps (size + mtime + ctime + inode + 4 KiB head/tail
+        SHA-256 + known binary magic) to avoid re-hashing multi-GB weights on every
+        service restart (~156 s stall & Page Cache pollution), while falling back to a
+        full MD5 check whenever any metadata or header/tail byte changes.
+        """
         missing = []
         invalid = []
         # Concurrent polls share the first hash. Later polls only stat the files.
         with self._catalog_lock:
+            persisted = _load_integrity_stamps(directory)
+            persisted_dirty = False
             for item in catalog_file_set(entry):
                 name = item["install_as"] or item["name"]
                 path = directory / name
@@ -1960,23 +2061,82 @@ class DownloadManager:
                     st = path.stat()
                     if not stat.S_ISREG(st.st_mode) or st.st_size != item["size_bytes"]:
                         invalid.append(name)
+                        if persisted.pop(name, None) is not None:
+                            persisted_dirty = True
                         continue
                     stamp = _file_stamp(st)
+                    expected_md5 = item["md5"]
                     cached = self._catalog_digests.get(path)
                     if cached is None or cached[0] != stamp:
-                        digest = _md5_file(path)
-                        if _file_stamp(path.stat()) != stamp:
-                            invalid.append(name)
-                            continue
-                        cached = (stamp, digest)
-                        self._catalog_digests[path] = cached
-                    if item["md5"] and cached[1] != item["md5"]:
+                        if expected_md5 and _record_matches_file(name, path, st, expected_md5, persisted.get(name)):
+                            cached = (stamp, expected_md5)
+                            self._catalog_digests[path] = cached
+                        else:
+                            digest = _md5_file(path)
+                            st_after = path.stat()
+                            if _file_stamp(st_after) != stamp:
+                                invalid.append(name)
+                                continue
+                            rec, magic4 = _make_integrity_record(path, st_after, digest)
+                            cached = (stamp, digest)
+                            self._catalog_digests[path] = cached
+                            if (not expected_md5 or digest == expected_md5) and _known_magic_ok(name, magic4):
+                                if expected_md5:
+                                    persisted[name] = rec
+                                    persisted_dirty = True
+                            else:
+                                if persisted.pop(name, None) is not None:
+                                    persisted_dirty = True
+                    if expected_md5 and cached[1] != expected_md5:
                         invalid.append(name)
+                        continue
+                    # Always enforce known binary magic even when expected_md5 is empty
+                    if Path(name).name in _KNOWN_FILE_MAGICS:
+                        _, _, magic4 = _file_head_tail_digest(path, st.st_size)
+                        if not _known_magic_ok(name, magic4):
+                            invalid.append(name)
+                            if persisted.pop(name, None) is not None:
+                                persisted_dirty = True
                 except FileNotFoundError:
                     missing.append(name)
                 except OSError:
                     invalid.append(name)
+            if persisted_dirty:
+                _save_integrity_stamps(directory, persisted)
         return missing, invalid
+
+    def _persist_verified_bundle_stamps(self, model_name: str, wanted: list[dict]) -> None:
+        """Persist integrity stamps right after a verified DFSS install for pinned bundles."""
+        if model_name not in REQUIRED_FILES:
+            return
+        directory = self.models_root / model_name
+        if not directory.is_dir():
+            return
+        with self._catalog_lock:
+            persisted = _load_integrity_stamps(directory)
+            dirty = False
+            for item in wanted:
+                expected_md5 = item.get("md5")
+                if not expected_md5:
+                    continue
+                name = item.get("install_as") or item.get("name")
+                if not name:
+                    continue
+                path = directory / name
+                try:
+                    st = path.stat()
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    rec, magic4 = _make_integrity_record(path, st, expected_md5)
+                    if not _known_magic_ok(name, magic4):
+                        continue
+                    persisted[name] = rec
+                    self._catalog_digests[path] = (_file_stamp(st), expected_md5)
+                    dirty = True
+                except OSError:
+                    continue
+            if dirty:
+                _save_integrity_stamps(directory, persisted)
 
     def _recover_backups(self) -> None:
         """Restore every ``.bak`` whose destination is missing.
@@ -2651,6 +2811,7 @@ class DownloadManager:
             # and the console went on reporting an update that had just been
             # downloaded.
             replaced = await asyncio.to_thread(self._install_set, job, fetched)
+            await asyncio.to_thread(self._persist_verified_bundle_stamps, job.name, wanted)
             left = install_incomplete(job.name, self.models_root / job.name)
             if left:
                 # Downloaded and verified, but the set is not a model: say which

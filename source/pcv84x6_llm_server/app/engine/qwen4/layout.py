@@ -31,11 +31,11 @@ def _proc_mem_available_bytes() -> int | None:
 
 
 def effective_ple_mem_mode(manifest: dict, model_dir: Path, avail_host_bytes: int | None = None) -> str:
-    """Resolve effective placement ('host'|'ion'|'tpu') for Qwen4 external weights."""
+    """Resolve effective placement ('host'|'ion'|'emmc_mmap'|'emmc_direct'|'tpu') for Qwen4 external weights."""
     if manifest.get("ple_layout") != "cpu_w4":
         return "tpu"
     raw = (os.environ.get("CV_Q4F_PLE_MEM") or "host").strip().lower()
-    if raw in ("host", "ion"):
+    if raw in ("host", "ion", "emmc_mmap", "emmc_direct"):
         return raw
     if raw == "auto":
         ext_bytes = sum(p.stat().st_size for p in external_weight_files(manifest, model_dir) if p.is_file())
@@ -43,7 +43,9 @@ def effective_ple_mem_mode(manifest: dict, model_dir: Path, avail_host_bytes: in
         if avail is not None and avail >= ext_bytes + (4 << 30):
             return "host"
         return "ion"
-    raise ValueError(f"Unsupported CV_Q4F_PLE_MEM mode: {raw!r} (expected host|ion|auto)")
+    raise ValueError(
+        f"Unsupported CV_Q4F_PLE_MEM mode: {raw!r} (expected host|ion|auto|emmc_mmap|emmc_direct)"
+    )
 
 
 def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | None = None) -> dict | None:
@@ -58,12 +60,38 @@ def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | N
     files = external_weight_files(manifest, model.parent)
     ext_bytes = sum(p.stat().st_size for p in files if p.is_file())
     mode = effective_ple_mem_mode(manifest, model.parent, avail_host_bytes=avail_host_bytes)
+    if mode == "host":
+        host_bytes = ext_bytes
+        ion_extra_bytes = 0
+    elif mode == "ion":
+        host_bytes = 0
+        ion_extra_bytes = ext_bytes
+    else:
+        # eMMC modes keep embed_w8.bin in Host RAM and (for emmc_direct) allocate a compact row cache (default 2 GiB).
+        embed_fn = manifest.get("embed_file")
+        embed_bytes = (
+            (model.parent / embed_fn).stat().st_size
+            if embed_fn and (model.parent / embed_fn).is_file()
+            else 0
+        )
+        cache_mb = 0
+        if mode == "emmc_direct":
+            raw_cache = os.environ.get("CV_Q4F_PLE_CACHE_MB")
+            if raw_cache is None or not raw_cache.strip():
+                cache_mb = 2048
+            else:
+                try:
+                    cache_mb = max(0, int(raw_cache.strip()))
+                except ValueError:
+                    cache_mb = 2048
+        host_bytes = embed_bytes + cache_mb * 1024 * 1024
+        ion_extra_bytes = 0
     return {
         "mode": mode,
         "files": [p.name for p in files],
         "total_ext_bytes": ext_bytes,
-        "host_bytes": ext_bytes if mode == "host" else 0,
-        "ion_extra_bytes": ext_bytes if mode == "ion" else 0,
+        "host_bytes": host_bytes,
+        "ion_extra_bytes": ion_extra_bytes,
     }
 
 

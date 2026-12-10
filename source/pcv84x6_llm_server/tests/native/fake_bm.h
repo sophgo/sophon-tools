@@ -116,6 +116,7 @@ struct Memset {
   unsigned long long addr;
   unsigned int size;
 };
+inline std::map<std::string, std::vector<bm_coeff_info_t>> coeff_infos;
 inline std::vector<Memset> memsets;
 
 inline int memsets_of(unsigned long long addr) {
