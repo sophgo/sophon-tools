@@ -244,6 +244,10 @@ bm_status_t bm_memcpy_d2d_byte(bm_handle_t handle, bm_device_mem_t dst,
   }
   fake_bm::d2d_counts[{src.u.device.device_addr + src_offset,
                        dst.u.device.device_addr + dst_offset}]++;
+  fake_bm::d2d_ops.push_back(fake_bm::D2dOp{
+      src.u.device.device_addr + src_offset,
+      dst.u.device.device_addr + dst_offset,
+      size});
   auto* d = static_cast<unsigned char*>(fake_bm::host_ptr(dst.u.device.device_addr));
   if (!d || !fake_bm::host_ptr(src.u.device.device_addr)) return BM_ERR_PARAM;
   // The copy kernel READS its source as a device consumer would: with writes
@@ -389,6 +393,7 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
   // Capture inputs before outputs are written: the fake allocator may reuse an
   // input address for a later output allocation.
   for (int i = 0; i < input_num; i++) {
+    l.in_addrs.push_back(input_tensors[i].device_mem.u.device.device_addr);
     auto* p = static_cast<unsigned char*>(
         fake_bm::host_ptr(input_tensors[i].device_mem.u.device.device_addr));
     // A word-wide int input is a token id (embedding / embedding_cache) or a
@@ -408,29 +413,37 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
   // input at index 2, so the dtype of input 0's neighbour is what separates
   // the two, not the shape.
   const bool fa_graph = input_num >= 2 && input_tensors[1].dtype == BM_INT32;
-  if (fa_graph && input_num > 2) {
-    const bm_tensor_t& mt = input_tensors[2];
-    const bool is_mask_dtype =
+  const bool q4_pf_fa = (std::strcmp(net_name, "qwen4_pf_fa") == 0 && input_num >= 4);
+  if ((fa_graph && input_num > 2) || q4_pf_fa) {
+    const bm_tensor_t& mt = q4_pf_fa ? input_tensors[3] : input_tensors[2];
+    const bool is_mask_16 =
         mt.dtype == BM_BFLOAT16 || mt.dtype == BM_FLOAT16;
-    if (is_mask_dtype && mt.shape.num_dims == 4) {
-      const auto* mp = static_cast<const uint16_t*>(
-          fake_bm::host_ptr(mt.device_mem.u.device.device_addr));
-      if (mp) {
+    const bool is_mask_f32 = (q4_pf_fa && mt.dtype == BM_FLOAT32);
+    if ((is_mask_16 || is_mask_f32) && mt.shape.num_dims == 4) {
+      const void* mp_raw = fake_bm::host_ptr(mt.device_mem.u.device.device_addr);
+      if (mp_raw) {
         l.has_mask = true;
         for (int d = 0; d < mt.shape.num_dims; d++) l.mask_dims.push_back(mt.shape.dims[d]);
         long long lanes = 1;
         for (int d = 0; d < mt.shape.num_dims; d++) lanes *= mt.shape.dims[d];
-        l.mask.assign(mp, mp + lanes);
-        // Visible == the lane is zero (the engine's "no penalty" value); the
-        // additive dtype carries mask_value for hidden.
         const int rows = mt.shape.dims[2];
         const int cols = mt.shape.dims[3];
         l.mask_visible.assign(static_cast<size_t>(rows),
                               std::vector<unsigned char>(static_cast<size_t>(cols), 0));
-        for (int r = 0; r < rows; r++)
-          for (int c = 0; c < cols; c++)
-            l.mask_visible[static_cast<size_t>(r)][static_cast<size_t>(c)] =
-                l.mask[static_cast<size_t>(r) * cols + c] == 0 ? 1 : 0;
+        if (is_mask_16) {
+          const auto* mp = static_cast<const uint16_t*>(mp_raw);
+          l.mask.assign(mp, mp + lanes);
+          for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+              l.mask_visible[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                  l.mask[static_cast<size_t>(r) * cols + c] == 0 ? 1 : 0;
+        } else {
+          const auto* fp = static_cast<const float*>(mp_raw);
+          for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+              l.mask_visible[static_cast<size_t>(r)][static_cast<size_t>(c)] =
+                  fp[static_cast<size_t>(r) * cols + c] == 0.0f ? 1 : 0;
+        }
       }
     }
   }
@@ -466,6 +479,7 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
   }
   for (int i = 0; i < output_num; i++) {
     l.out_addrs.push_back(output_tensors[i].device_mem.u.device.device_addr);
+    l.out_sizes.push_back(output_tensors[i].device_mem.size);
     if (fake_bm::single_graph_echo && input_num > 0) {
       // Echo the input into the output, element for element, in each tensor's
       // own width. A test can then tell "the engine uploaded my array" and
@@ -508,6 +522,9 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
                                  staged.data(), staged.size()))
         return false;
     }
+  }
+  if (fake_bm::on_launch) {
+    fake_bm::on_launch(net_name, input_tensors, input_num, output_tensors, output_num);
   }
   fake_bm::launches.push_back(l);
   return true;

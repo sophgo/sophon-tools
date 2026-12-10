@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## Qwen4 Pad Single-Chunk 防碎片优化与 <=40K 分算子 Profiling 同步（e2535c3d，未发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`e2535c3dea75420669ad567f7d6becf77d9187c8` 的完整 `native/` 目录，
+子树为 `29dad6fa3cd5ab5d27a93c2e0b2982fe87aa2cd7`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `dea83385dda5e78dfb351034f9fb59ad5c865563e159ad54afff2007c16f5871`（1330928 字节）。
+
+保留全部 110 个 C 导出入口（含 Valen 与 Qwen4 全部接口），零符号删除；宿主机 5 套原生 C++ 单测 1,635/1,635（`test_qwen4_fast_engine` 253/253）、`test_sophon_tools_build.py` 23/23、`test_qwen4_fused4.py` 7/7 全通过。
+
 ## Qwen4 eMMC INT4 异步预读与 2K-16K 批处理 Prefill 同步（ebf69951，未发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
