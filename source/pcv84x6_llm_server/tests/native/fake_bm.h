@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -35,6 +36,7 @@ namespace fake_bm {
 // ---- observation -----------------------------------------------------------
 struct Launch {
   std::string net;
+  std::vector<unsigned long long> in_addrs;
   std::vector<unsigned long long> out_addrs;
   int32_t first_input = 0;
   // Every int32 input's first element, by input index. Needed for the graphs
@@ -84,6 +86,13 @@ inline int out_of_range_id_launches = 0;
 inline bool fail_launch = false;   // next launch returns false
 inline bool fail_sync = false;     // next sync returns an error
 inline std::map<std::pair<unsigned long long, unsigned long long>, int> d2d_counts;
+struct D2dOp {
+  unsigned long long src = 0;
+  unsigned long long dst = 0;
+  size_t size = 0;
+};
+inline std::vector<D2dOp> d2d_ops;
+inline std::function<void(const char*, const bm_tensor_t*, int, bm_tensor_t*, int)> on_launch;
 inline unsigned long long next_addr = 0x10000000;
 // Throw out of bmrt_destroy, mimicking libbmrt on this chip.
 //
@@ -290,6 +299,8 @@ inline void reset() {
   bmrt_destroy_throws = false;
   bmrt_destroys = 0;
   d2d_counts.clear();
+  d2d_ops.clear();
+  on_launch = nullptr;
   memsets.clear();
   next_addr = 0x10000000;
   single_graph_echo = false;

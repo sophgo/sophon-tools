@@ -742,6 +742,7 @@ struct FastEngine {
   bool trace = false;
   bool sync_each = false;
   bool profile = false;
+  bool profile_ops = false;
 
   // Feature flags auto-detected from loaded BModel (supports 51-net CPU-PLE, 61-net quad4, 73-net head16)
   bool use_cpu_ple = false;
@@ -1086,10 +1087,30 @@ struct FastEngine {
   double prof_moe_pipe_cpu_us = 0.0;
   double prof_moe_scatter_last_us = 0.0;
   double prof_moe_cvt_us = 0.0;
+  double prof_pf_pre_us = 0.0;
+  double prof_pf_gdn_us = 0.0;
+  double prof_pf_tail_us = 0.0;
+  double prof_pf_attn_pre_us = 0.0;
+  double prof_pf_qsa_grp_us = 0.0;
+  double prof_pf_qsa_sc_us = 0.0;
+  double prof_pf_qsa_gath_us = 0.0;
+  double prof_pf_fa_us = 0.0;
+  double prof_pf_mid_us = 0.0;
+  double prof_pf_hc_us = 0.0;
+  double prof_pf_lm_us = 0.0;
   int prof_moe_calls = 0;
   int prof_moe_waves = 0;
   int prof_moe_2x_jobs = 0;
   int prof_moe_1x_jobs = 0;
+
+  void reset_pf_prof() {
+    prof_moe_sync_mid_us = prof_moe_inv_mid_us = prof_moe_plan_us = prof_moe_gather0_us = 0.0;
+    prof_moe_pipe_sync_us = prof_moe_pipe_cpu_us = prof_moe_scatter_last_us = prof_moe_cvt_us = 0.0;
+    prof_pf_pre_us = prof_pf_gdn_us = prof_pf_tail_us = prof_pf_attn_pre_us = 0.0;
+    prof_pf_qsa_grp_us = prof_pf_qsa_sc_us = prof_pf_qsa_gath_us = prof_pf_fa_us = 0.0;
+    prof_pf_mid_us = prof_pf_hc_us = prof_pf_lm_us = 0.0;
+    prof_moe_calls = prof_moe_waves = prof_moe_2x_jobs = prof_moe_1x_jobs = 0;
+  }
   // Gate 2 QSA batched prefill scratch buffers (allocated only when has_batched_qsa)
   bm_device_mem_t pf_mixed_tmp_buf{};
   void* pf_mixed_tmp_vaddr = nullptr;
@@ -2758,20 +2779,85 @@ struct FastEngine {
     return -1;
   }
 
+  int pick_pf_tail_len(int min_L) const {
+    int best = -1;
+    for (int L : pf_lens) {
+      if (L >= min_L && (best < 0 || L < best)) best = L;
+    }
+    return best;
+  }
+
   int pick_pf_fa_stage(int L, int need_mk) const {
     int best = -1;
     int best_mq = 0;
+    int best_mk = INT_MAX;
     for (size_t i = 0; i < pf_fa_configs.size(); ++i) {
       const int mq = pf_fa_configs[i].first;
       const int mk = pf_fa_configs[i].second;
       if (mq > 0 && mq <= L && (L % mq) == 0 && mk >= need_mk) {
-        if (mq > best_mq) {
+        if (mq > best_mq || (mq == best_mq && mk < best_mk)) {
           best_mq = mq;
+          best_mk = mk;
           best = static_cast<int>(i);
         }
       }
     }
     return best;
+  }
+
+  int pick_pf_fa_exact_mq(int target_mq, int need_mk) const {
+    int best = -1;
+    int best_mk = INT_MAX;
+    for (size_t i = 0; i < pf_fa_configs.size(); ++i) {
+      const int mq = pf_fa_configs[i].first;
+      const int mk = pf_fa_configs[i].second;
+      if (mq == target_mq && mk >= need_mk && mk < best_mk) {
+        best_mk = mk;
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  }
+
+  // Pick next causal FA slice for `rem` remaining valid rows within `avail_pad` padded capacity.
+  // Prefers a single padded slice (smallest mq >= rem, mq <= avail_pad); otherwise largest mq <= rem.
+  int pick_pf_fa_slice(int rem, int avail_pad, int need_mk) const {
+    int best_pad = -1;
+    int best_pad_mq = INT_MAX;
+    int best_pad_mk = INT_MAX;
+    int best_sub = -1;
+    int best_sub_mq = 0;
+    int best_sub_mk = INT_MAX;
+    for (size_t i = 0; i < pf_fa_configs.size(); ++i) {
+      const int mq = pf_fa_configs[i].first;
+      const int mk = pf_fa_configs[i].second;
+      if (mq <= 0 || mq > avail_pad || mk < need_mk) continue;
+      if (mq >= rem) {
+        if (mq < best_pad_mq || (mq == best_pad_mq && mk < best_pad_mk)) {
+          best_pad_mq = mq;
+          best_pad_mk = mk;
+          best_pad = static_cast<int>(i);
+        }
+      } else {
+        if (mq > best_sub_mq || (mq == best_sub_mq && mk < best_sub_mk)) {
+          best_sub_mq = mq;
+          best_sub_mk = mk;
+          best_sub = static_cast<int>(i);
+        }
+      }
+    }
+    return (best_pad >= 0) ? best_pad : best_sub;
+  }
+
+  bool can_tile_causal_fa(int valid_L, int pad_L, int total_kv) const {
+    int off = 0;
+    while (off < valid_L) {
+      const int st = pick_pf_fa_slice(valid_L - off, pad_L - off, total_kv);
+      if (st < 0) return false;
+      const int mq = pf_fa_configs[size_t(st)].first;
+      off += std::min(mq, valid_L - off);
+    }
+    return true;
   }
 
   struct MoeBin {
@@ -2794,6 +2880,181 @@ struct FastEngine {
       }
     }
     return best;
+  }
+
+  // Largest supported GDN stage <= rem (used by Guardrail A to strictly cover [0..valid_L)).
+  int pick_pf_gdn_stage_le(int rem) const {
+    int best = -1;
+    int best_g = 0;
+    for (size_t i = 0; i < pf_gdn_lens.size(); ++i) {
+      const int g = pf_gdn_lens[i];
+      if (g > 0 && g <= rem && g > best_g) {
+        best_g = g;
+        best = static_cast<int>(i);
+      }
+    }
+    return best;
+  }
+
+  struct PfChunk {
+    int valid_L = 0;
+    int pad_L = 0;
+  };
+
+  static double pf_chunk_cost_ms(int valid_L, int pad_L, bool is_qsa) {
+    // 40-layer CV84X6 cost model:
+    //  - Active MoE experts follow coupon-collector occupancy 256*(1-(255/256)^(8*valid_L))
+    //    (padding rows are skipped by Guardrail C, so MoE depends strictly on valid_L!)
+    //  - Non-MoE pre/mid/hc_add scale linearly with pad_L (~0.52 ms/tok across 40 layers)
+    //  - Per-chunk fixed orchestration + QSA overhead, plus tail-state fixup overhead when padded
+    const double act_exp = 256.0 * (1.0 - std::pow(255.0 / 256.0, 8.0 * double(valid_L)));
+    const double moe_ms = 4.3 * act_exp;
+    const double fixed_ms = is_qsa ? 60.0 : 35.0;
+    const double non_moe_ms = 0.52 * double(pad_L);
+    const double pad_ov_ms = (pad_L > valid_L) ? 45.0 : 0.0;
+    return moe_ms + fixed_ms + non_moe_ms + pad_ov_ms;
+  }
+
+  // Guardrail D: Optimal chunk planner supporting static L=1024 and Pad Single-Chunk + MoE Skip-Padding.
+  // Env toggles (read dynamically for clean A/B ablation):
+  //   CV_Q4F_PF_PAD_SINGLE=1|0  (default 1: enable optimal Pad Single-Chunk)
+  //   CV_Q4F_PF_SKIP_1024=0|1   (default 0: set 1 to hide L=1024 stage for legacy baseline A/B)
+  std::vector<PfChunk> plan_pf_chunks(int total_count, int start_pos, int chunk_limit, bool is_qsa) const {
+    std::vector<PfChunk> plan;
+    if (pf_lens.empty() || total_count < pf_lens.front()) return plan;
+
+    const char* pad_env = std::getenv("CV_Q4F_PF_PAD_SINGLE");
+    const bool pad_req = !(pad_env && std::strcmp(pad_env, "0") == 0);
+    const char* skip1024_env = std::getenv("CV_Q4F_PF_SKIP_1024");
+    const bool skip_1024 = (skip1024_env && std::strcmp(skip1024_env, "1") == 0);
+
+    std::vector<int> avail;
+    avail.reserve(pf_lens.size());
+    for (int L : pf_lens) {
+      if (L > chunk_limit) continue;
+      if (skip_1024 && L == 1024) continue;
+      avail.push_back(L);
+    }
+    if (avail.empty()) return plan;
+
+    const int min_L = avail.front();
+    const int max_L = avail.back();
+    const int tail_lin_L = pick_pf_tail_len(4);
+    const int tail_ple_L = pick_pf_tail_len(16);
+    const bool can_pad = pad_req && use_decoupled_pf &&
+                         tail_lin_L > 0 && tail_ple_L > 0 &&
+                         (is_qsa || (has_split_fa && pf_k_tmp_buf.size > 0));
+
+    auto chunk_feasible = [&](int cur_pos, int valid_L, int pad_L) -> bool {
+      if (is_qsa) {
+        return (valid_L % kQsaGroup) == 0 && (pad_L % kQsaGroup) == 0;
+      }
+      if (cur_pos > 0 && !has_split_fa) return false;
+      if (!use_decoupled_pf && cur_pos == 0) return (valid_L == pad_L);
+      if (cur_pos + valid_L > max_stage_win) return false;
+      return can_tile_causal_fa(valid_L, pad_L, cur_pos + valid_L);
+    };
+
+    // 1) Peel full max_L exact chunks first (always optimal; 0 padding waste)
+    int cur_pos = start_pos;
+    int rem = total_count;
+    while (rem >= max_L && chunk_feasible(cur_pos, max_L, max_L)) {
+      plan.push_back(PfChunk{max_L, max_L});
+      cur_pos += max_L;
+      rem -= max_L;
+    }
+
+    // 2) Legacy greedy path when Pad Single-Chunk is disabled or unavailable
+    if (!can_pad) {
+      while (rem >= min_L) {
+        int chosen = 0;
+        for (auto it = avail.rbegin(); it != avail.rend(); ++it) {
+          if (*it <= rem && chunk_feasible(cur_pos, *it, *it)) {
+            chosen = *it;
+            break;
+          }
+        }
+        if (chosen == 0) break;
+        plan.push_back(PfChunk{chosen, chosen});
+        cur_pos += chosen;
+        rem -= chosen;
+      }
+      return plan;
+    }
+
+    // 3) Optimal 1D DP over the remaining aligned prefix [0 .. aligned] (< max_L)
+    const int aligned = (rem / min_L) * min_L;
+    if (aligned < min_L) return plan;
+
+    const int n_states = aligned / min_L;
+    constexpr double kInf = 1e18;
+    constexpr double kPadMarginMs = 60.0;
+    std::vector<double> dp(size_t(n_states + 1), kInf);
+    std::vector<PfChunk> choice(size_t(n_states + 1), PfChunk{0, 0});
+    dp[0] = 0.0;
+
+    for (int s = 1; s <= n_states; ++s) {
+      const int r = s * min_L;
+      const int pos_for_r = cur_pos + (aligned - r);
+      // Option A: exact chunk L <= r followed by optimal plan for (r - L).
+      // Iterate avail in descending order so equal-cost decompositions emit larger chunks first (e.g. 1024 + 4).
+      for (auto it = avail.rbegin(); it != avail.rend(); ++it) {
+        const int L = *it;
+        if (L > r || (L % min_L) != 0) continue;
+        const int prev_s = s - (L / min_L);
+        if (dp[size_t(prev_s)] >= kInf * 0.5) continue;
+        if (!chunk_feasible(pos_for_r, L, L)) continue;
+        const double cost = pf_chunk_cost_ms(L, L, is_qsa) + dp[size_t(prev_s)];
+        if (cost < dp[size_t(s)]) {
+          dp[size_t(s)] = cost;
+          choice[size_t(s)] = PfChunk{L, L};
+        }
+      }
+      // Option B: finish all r remaining tokens in ONE single padded chunk (smallest pad_L > r)
+      if (r >= tail_ple_L) {
+        int pad_L = 0;
+        for (int L : avail) {
+          if (L > r) {
+            pad_L = L;
+            break;
+          }
+        }
+        if (pad_L > r && chunk_feasible(pos_for_r, r, pad_L)) {
+          const double cost = pf_chunk_cost_ms(r, pad_L, is_qsa) + kPadMarginMs;
+          if (cost < dp[size_t(s)]) {
+            dp[size_t(s)] = cost;
+            choice[size_t(s)] = PfChunk{r, pad_L};
+          }
+        }
+      }
+    }
+
+    if (dp[size_t(n_states)] >= kInf * 0.5) {
+      // Fallback to greedy if any constraint prevented covering full `aligned`
+      while (rem >= min_L) {
+        int chosen = 0;
+        for (auto it = avail.rbegin(); it != avail.rend(); ++it) {
+          if (*it <= rem && chunk_feasible(cur_pos, *it, *it)) {
+            chosen = *it;
+            break;
+          }
+        }
+        if (chosen == 0) break;
+        plan.push_back(PfChunk{chosen, chosen});
+        cur_pos += chosen;
+        rem -= chosen;
+      }
+      return plan;
+    }
+
+    int s = n_states;
+    while (s > 0) {
+      const PfChunk c = choice[size_t(s)];
+      if (c.valid_L <= 0) break;
+      plan.push_back(c);
+      s -= c.valid_L / min_L;
+    }
+    return plan;
   }
 
   int pick_pf_moe_stage(int rows) const {
@@ -3062,20 +3323,24 @@ struct FastEngine {
 
   // Zero-copy 4-core static IO_TAG A16MatMul MoE Prefill (1x & 2x paired) reading unsplit mi=512
   // expert weights directly from qwen4_stage_s coeff_mem, with double-buffered wave overlap.
-  bool launch_pf_expert_mlp_moe(int lid, int pf_st, int L,
+  // Guardrail C: skips padding rows [valid_L .. pad_L) entirely (zero router read, zero expert MLP, zero scatter/cvt).
+  bool launch_pf_expert_mlp_moe(int lid, int pf_st, int pad_L, int valid_L,
                                 bm_device_mem_t res_shared, bm_device_mem_t res_out) {
+    const int L = pad_L;
+    const int vL = std::min(valid_L, pad_L);
     const double t_p0 = profile ? now_us() : 0.0;
     if (bm_thread_sync(dev) != BM_SUCCESS) return false;
     const double t_p1 = profile ? now_us() : 0.0;
     if (profile) prof_moe_sync_mid_us += (t_p1 - t_p0);
 
-    const size_t mm_bytes = size_t(L) * kHidden * 2;
+    const size_t mm_pad_bytes = size_t(L) * kHidden * 2;
+    const size_t mm_valid_bytes = size_t(vL) * kHidden * 2;
     const bool w_is_f32 = (pf_mid_net[lid]->output_dtypes[4] == BM_FLOAT32);
-    const size_t tk_bytes = size_t(L) * 8 * (w_is_f32 ? 4u : 2u);
+    const size_t tk_bytes = size_t(vL) * 8 * (w_is_f32 ? 4u : 2u);
     const bool idx_is_i32 = (pf_mid_net[lid]->output_dtypes[3] == BM_INT32);
     const bool idx_is_f32 = (pf_mid_net[lid]->output_dtypes[3] == BM_FLOAT32);
-    const size_t idx_bytes = size_t(L) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
-    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_bytes)) != BM_SUCCESS ||
+    const size_t idx_bytes = size_t(vL) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
+    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_w_buf, 0, static_cast<unsigned int>(tk_bytes)) != BM_SUCCESS) {
       return false;
@@ -3085,7 +3350,7 @@ struct FastEngine {
 
     constexpr int kNumExp = 256;
     constexpr int kTopK = 8;
-    const size_t total_hits = size_t(L) * kTopK;
+    const size_t total_hits = size_t(vL) * kTopK;
     if (pf_moe_idx_host.size() < total_hits) pf_moe_idx_host.resize(total_hits);
     if (pf_moe_w_host.size() < total_hits) pf_moe_w_host.resize(total_hits);
     int32_t* idx_host = pf_moe_idx_host.data();
@@ -3107,7 +3372,7 @@ struct FastEngine {
     }
     const uint16_t* mm_host = static_cast<const uint16_t*>(pf_mm_vaddr);
 
-    // 1) Group routed (tok, weight) hits by expert e in [0..255]
+    // 1) Group routed (tok, weight) hits by expert e in [0..255] strictly for tok in [0..vL)
     int exp_cnt[kNumExp]{};
     for (size_t i = 0; i < total_hits; ++i) {
       const int e = idx_host[i];
@@ -3122,7 +3387,7 @@ struct FastEngine {
     float* hit_w = pf_moe_hit_w.data();
     int cursor[kNumExp];
     std::memcpy(cursor, exp_off, sizeof(cursor));
-    for (int t = 0; t < L; ++t) {
+    for (int t = 0; t < vL; ++t) {
       for (int k = 0; k < kTopK; ++k) {
         const size_t i = size_t(t) * kTopK + size_t(k);
         const int e = idx_host[i];
@@ -3228,12 +3493,12 @@ struct FastEngine {
       }
     }
 
-    const size_t tot_e = size_t(L) * kHidden;
+    const size_t tot_e = size_t(vL) * kHidden;
     if (pf_moe_acc_f32.size() < tot_e) pf_moe_acc_f32.resize(tot_e, 0.0f);
     float* acc_ptr = pf_moe_acc_f32.data();
     uint16_t* dst_acc = static_cast<uint16_t*>(pf_moe_acc_vaddr);
     auto zero_acc = [&]() {
-      if (L >= 256) {
+      if (vL >= 256) {
         pool4.run([&](int tid, int nt) {
           const size_t lo = (tot_e * size_t(tid)) / size_t(nt);
           const size_t hi = (tot_e * size_t(tid + 1)) / size_t(nt);
@@ -3258,7 +3523,7 @@ struct FastEngine {
     };
 
     if (waves.empty()) {
-      std::memset(dst_acc, 0, mm_bytes);
+      std::memset(dst_acc, 0, mm_valid_bytes);
       cpu_dsb_sy();
     } else {
       constexpr size_t kGwStride = 512u * 1024u;
@@ -3369,12 +3634,12 @@ struct FastEngine {
             cvt_range(size_t(t_lo) * kHidden, size_t(t_hi) * kHidden);
           }
         };
-        if ((wv.valid_rows >= 64 || also_cvt) && L >= 64) {
+        if ((wv.valid_rows >= 64 || also_cvt) && vL >= 64) {
           pool4.run([&](int tid, int nt) {
-            scatter_tok((L * tid) / nt, (L * (tid + 1)) / nt);
+            scatter_tok((vL * tid) / nt, (vL * (tid + 1)) / nt);
           });
         } else {
-          scatter_tok(0, L);
+          scatter_tok(0, vL);
         }
         if (also_cvt) cpu_dsb_sy();
         return true;
@@ -3419,37 +3684,46 @@ struct FastEngine {
       }
     }
 
+    const double thc0 = profile_ops ? now_us() : 0.0;
     const auto* add_net = pf_hc_add_net;
     const auto& ast = add_net->stages[pf_st];
     bm_tensor_t ains[3] = {
         make_t(res_shared, add_net->input_dtypes[0], ast.input_shapes[0]),
-        make_t(view_mem(pf_moe_acc_buf, 0, mm_bytes), add_net->input_dtypes[1], ast.input_shapes[1]),
+        make_t(view_mem(pf_moe_acc_buf, 0, mm_pad_bytes), add_net->input_dtypes[1], ast.input_shapes[1]),
         make_t(view_mem(pf_minj_buf, 0, size_t(L) * 4 * 2), add_net->input_dtypes[2], ast.input_shapes[2]),
     };
     bm_tensor_t aout = make_t(res_out, add_net->output_dtypes[0], ast.output_shapes[0]);
-    return launch(add_net, ains, &aout);
+    if (!launch(add_net, ains, &aout)) return false;
+    if (profile_ops) {
+      if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+      prof_pf_hc_us += (now_us() - thc0);
+    }
+    return true;
   }
 
   // Execute MoE (zero-copy A16MatMul expert MLP if available, else legacy cap-16 FW_BMNET_MLP) + TPU HC add.
-  bool launch_pf_moe_and_add(int lid, int pf_st, int L,
+  bool launch_pf_moe_and_add(int lid, int pf_st, int pad_L, int valid_L,
                              bm_device_mem_t res_shared, bm_device_mem_t res_out) {
     if (use_expert_mlp_moe) {
-      return launch_pf_expert_mlp_moe(lid, pf_st, L, res_shared, res_out);
+      return launch_pf_expert_mlp_moe(lid, pf_st, pad_L, valid_L, res_shared, res_out);
     }
+    const int L = pad_L;
+    const int vL = std::min(valid_L, pad_L);
     if (bm_thread_sync(dev) != BM_SUCCESS) return false;
-    const size_t mm_bytes = size_t(L) * kHidden * 2;
+    const size_t mm_pad_bytes = size_t(L) * kHidden * 2;
+    const size_t mm_valid_bytes = size_t(vL) * kHidden * 2;
     const bool w_is_f32 = (pf_mid_net[lid]->output_dtypes[4] == BM_FLOAT32);
-    const size_t tk_bytes = size_t(L) * 8 * (w_is_f32 ? 4u : 2u);
+    const size_t tk_bytes = size_t(vL) * 8 * (w_is_f32 ? 4u : 2u);
     const bool idx_is_i32 = (pf_mid_net[lid]->output_dtypes[3] == BM_INT32);
     const bool idx_is_f32 = (pf_mid_net[lid]->output_dtypes[3] == BM_FLOAT32);
-    const size_t idx_bytes = size_t(L) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
-    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_bytes)) != BM_SUCCESS ||
+    const size_t idx_bytes = size_t(vL) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
+    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_w_buf, 0, static_cast<unsigned int>(tk_bytes)) != BM_SUCCESS) {
       return false;
     }
 
-    std::vector<int32_t> idx_host(size_t(L) * 8);
+    std::vector<int32_t> idx_host(size_t(vL) * 8);
     if (idx_is_i32) {
       std::memcpy(idx_host.data(), pf_tk_idx_vaddr, idx_bytes);
     } else if (idx_is_f32) {
@@ -3462,7 +3736,7 @@ struct FastEngine {
     std::vector<uint16_t> w_host_conv;
     const uint16_t* w_host = nullptr;
     if (w_is_f32) {
-      w_host_conv.resize(size_t(L) * 8);
+      w_host_conv.resize(size_t(vL) * 8);
       const float* wp = static_cast<const float*>(pf_tk_w_vaddr);
       for (size_t i = 0; i < w_host_conv.size(); ++i) w_host_conv[i] = f32_to_bf16(wp[i]);
       w_host = w_host_conv.data();
@@ -3471,10 +3745,10 @@ struct FastEngine {
     }
     const uint16_t* mm_host = static_cast<const uint16_t*>(pf_mm_vaddr);
 
-    const std::vector<MoeBin> bins = pack_moe_cap16_bins(L, idx_host.data(), w_host);
+    const std::vector<MoeBin> bins = pack_moe_cap16_bins(vL, idx_host.data(), w_host);
     if (bins.empty()) return false;
 
-    std::vector<float> acc_f32(size_t(L) * kHidden, 0.0f);
+    std::vector<float> acc_f32(size_t(vL) * kHidden, 0.0f);
     const auto* moe_net = pf_moe_net[lid];
 
     auto pack_bin = [&](const MoeBin& bin, int bank) {
@@ -3542,7 +3816,7 @@ struct FastEngine {
     if (!accum_bin(bins.back(), int((bins.size() - 1) & 1u))) return false;
 
     uint16_t* dst_acc = static_cast<uint16_t*>(pf_moe_acc_vaddr);
-    const size_t tot_e = size_t(L) * kHidden;
+    const size_t tot_e = size_t(vL) * kHidden;
     auto cvt_range = [&](size_t lo, size_t hi) {
       const float* sp = acc_f32.data();
 #if defined(__aarch64__)
@@ -3555,7 +3829,7 @@ struct FastEngine {
       for (size_t i = lo; i < hi; ++i) dst_acc[i] = f32_to_bf16(sp[i]);
 #endif
     };
-    if (L >= 256) {
+    if (vL >= 256) {
       std::thread t1(cvt_range, tot_e / 4, tot_e / 2);
       std::thread t2(cvt_range, tot_e / 2, (tot_e * 3) / 4);
       std::thread t3(cvt_range, (tot_e * 3) / 4, tot_e);
@@ -3573,14 +3847,14 @@ struct FastEngine {
     const auto& ast = add_net->stages[pf_st];
     bm_tensor_t ains[3] = {
         make_t(res_shared, add_net->input_dtypes[0], ast.input_shapes[0]),
-        make_t(view_mem(pf_moe_acc_buf, 0, mm_bytes), add_net->input_dtypes[1], ast.input_shapes[1]),
+        make_t(view_mem(pf_moe_acc_buf, 0, mm_pad_bytes), add_net->input_dtypes[1], ast.input_shapes[1]),
         make_t(view_mem(pf_minj_buf, 0, size_t(L) * 4 * 2), add_net->input_dtypes[2], ast.input_shapes[2]),
     };
     bm_tensor_t aout = make_t(res_out, add_net->output_dtypes[0], ast.output_shapes[0]);
     return launch(add_net, ains, &aout);
   }
 
-  bool launch_pf_lin_layer(int lid, int pf_st,
+  bool launch_pf_lin_layer(int lid, int pf_st, int valid_L,
                            bm_device_mem_t res_in, bm_device_mem_t res_out,
                            bm_device_mem_t ple_emb_m,
                            int cb_in, int cb_out, int pb_in, int pb_out) {
@@ -3588,10 +3862,13 @@ struct FastEngine {
     const int lin_idx = s * kLinearPerStage + (lid % 4);
     if (use_decoupled_pf) {
       const int L = pf_lens[size_t(pf_st)];
+      const int vL = std::min(valid_L, L);
+      const bool is_padded = (vL < L);
       // 1) Pre-GDN (100% TPU_STATIC)
       bm_device_mem_t mid_res_in = res_in;
       bm_device_mem_t res_shared_view = view_mem(pf_res_shared_buf, 0, size_t(L) * kResDim * 2);
       {
+        const double t0 = profile_ops ? now_us() : 0.0;
         const auto* net = pf_pre_net[lid];
         const auto& st = net->stages[pf_st];
         bm_tensor_t ins[4];
@@ -3615,20 +3892,26 @@ struct FastEngine {
           mid_res_in = res_out;
         }
         if (!launch(net, ins, outs)) return false;
+        if (profile_ops) {
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          prof_pf_pre_us += (now_us() - t0);
+        }
       }
-      // 2) Chunked static weight-free GDN (L=256 slices -> 3.37ms/256tok!)
+      // 2) Guardrail A: Chunked static weight-free GDN strictly over [0..vL) (zero padding rows enter GDN!)
       {
-        const int g_st = pick_pf_gdn_stage(L);
-        if (g_st < 0) return false;
-        const int gL = pf_gdn_lens[size_t(g_st)];
+        const double t0 = profile_ops ? now_us() : 0.0;
         const auto* gnet = pf_gdn_net;
-        const auto& gst = gnet->stages[g_st];
-        const int gC = gst.input_shapes[6].dims[0];
-        const bm_device_mem_t& g_tril_t = (gC == 4) ? pf_gdn_c4.tril_t : (gC == 16 ? pf_gdn_c16.tril_t : pf_gdn_tril_t);
-        const bm_device_mem_t& g_tril_inc = (gC == 4) ? pf_gdn_c4.tril_inc : (gC == 16 ? pf_gdn_c16.tril_inc : pf_gdn_tril_inc);
-        const bm_device_mem_t& g_bm = (gC == 4) ? pf_gdn_c4.block_masks : (gC == 16 ? pf_gdn_c16.block_masks : pf_gdn_block_masks);
-        const bm_device_mem_t& g_eye = (gC == 4) ? pf_gdn_c4.eye : (gC == 16 ? pf_gdn_c16.eye : pf_gdn_eye);
-        for (int off = 0; off < L; off += gL) {
+        int gdn_queued = 0;
+        for (int off = 0; off < vL; ) {
+          const int g_st = pick_pf_gdn_stage_le(vL - off);
+          if (g_st < 0) return false;
+          const int gL = pf_gdn_lens[size_t(g_st)];
+          const auto& gst = gnet->stages[g_st];
+          const int gC = gst.input_shapes[6].dims[0];
+          const bm_device_mem_t& g_tril_t = (gC == 4) ? pf_gdn_c4.tril_t : (gC == 16 ? pf_gdn_c16.tril_t : pf_gdn_tril_t);
+          const bm_device_mem_t& g_tril_inc = (gC == 4) ? pf_gdn_c4.tril_inc : (gC == 16 ? pf_gdn_c16.tril_inc : pf_gdn_tril_inc);
+          const bm_device_mem_t& g_bm = (gC == 4) ? pf_gdn_c4.block_masks : (gC == 16 ? pf_gdn_c16.block_masks : pf_gdn_block_masks);
+          const bm_device_mem_t& g_eye = (gC == 4) ? pf_gdn_c4.eye : (gC == 16 ? pf_gdn_c16.eye : pf_gdn_eye);
           bm_tensor_t gins[10] = {
               make_t(view_mem(pf_gdn_q_buf, size_t(off) * 16 * 128 * 2, size_t(gL) * 16 * 128 * 2), gnet->input_dtypes[0], gst.input_shapes[0]),
               make_t(view_mem(pf_gdn_k_buf, size_t(off) * 16 * 128 * 2, size_t(gL) * 16 * 128 * 2), gnet->input_dtypes[1], gst.input_shapes[1]),
@@ -3647,10 +3930,21 @@ struct FastEngine {
           };
           if (!launch(gnet, gins, gouts)) return false;
           std::swap(rec_buf[lin_idx], pf_rec_tmp);
+          off += gL;
+          ++gdn_queued;
+          // Keep in-flight launches strictly below the 16-slot CV84X6 hardware queue even for e.g. vL=2044.
+          if (off < vL && (gdn_queued & 7) == 0 && !profile_ops) {
+            if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          }
+        }
+        if (profile_ops) {
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          prof_pf_gdn_us += (now_us() - t0);
         }
       }
       // 3) Post-GDN pre-MoE (100% TPU_STATIC: norm+gate+o_proj+hc+shared+router)
       {
+        const double t0 = profile_ops ? now_us() : 0.0;
         const auto* mnet = pf_mid_net[lid];
         const auto& mst = mnet->stages[pf_st];
         const bool idx_is_32 = (mnet->output_dtypes[3] == BM_INT32 || mnet->output_dtypes[3] == BM_FLOAT32);
@@ -3669,9 +3963,49 @@ struct FastEngine {
             make_t(view_mem(pf_tk_w_buf, 0, size_t(L) * 8 * ((mnet->output_dtypes[4] == BM_FLOAT32) ? 4u : 2u)), mnet->output_dtypes[4], mst.output_shapes[4]),
         };
         if (!launch(mnet, mins, mouts)) return false;
+        if (profile_ops) {
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          prof_pf_mid_us += (now_us() - t0);
+        }
       }
-      // 4) Cap-16 MoE + TPU HC add -> res_out
-      return launch_pf_moe_and_add(lid, pf_st, L, res_shared_view, res_out);
+      // 3b) Guardrail A tail-state fixup when padded: overwrite conv_buf[cb_out][lin_idx] (and ple_hist_buf[pb_out]
+      //     on L1) with 100% bit-exact final real rows [vL - tail_L .. vL) using dead pre-GDN scratch buffers.
+      if (is_padded) {
+        const double t0 = profile_ops ? now_us() : 0.0;
+        const int tail_L = (lid == 1) ? pick_pf_tail_len(16) : pick_pf_tail_len(4);
+        const int tail_st = pick_pf_len_stage(tail_L);
+        if (tail_L <= 0 || tail_st < 0 || vL < tail_L) return false;
+        const int tail_off = vL - tail_L;
+        const auto* net = pf_pre_net[lid];
+        const auto& tst = net->stages[tail_st];
+        bm_tensor_t tins[4];
+        tins[0] = make_t(view_mem(res_in, size_t(tail_off) * kResDim * 2, size_t(tail_L) * kResDim * 2),
+                         net->input_dtypes[0], tst.input_shapes[0]);
+        tins[1] = make_t(conv_buf[cb_in][lin_idx], net->input_dtypes[1], tst.input_shapes[1]);
+        bm_tensor_t touts[10];
+        touts[0] = make_t(view_mem(pf_gdn_q_buf, 0, size_t(tail_L) * 16 * 128 * 2), net->output_dtypes[0], tst.output_shapes[0]);
+        touts[1] = make_t(view_mem(pf_gdn_k_buf, 0, size_t(tail_L) * 16 * 128 * 2), net->output_dtypes[1], tst.output_shapes[1]);
+        touts[2] = make_t(view_mem(pf_gdn_v_buf, 0, size_t(tail_L) * 32 * 128 * 2), net->output_dtypes[2], tst.output_shapes[2]);
+        touts[3] = make_t(view_mem(pf_gdn_g_buf, 0, size_t(tail_L) * 32 * 2), net->output_dtypes[3], tst.output_shapes[3]);
+        touts[4] = make_t(view_mem(pf_gdn_beta_buf, 0, size_t(tail_L) * 32 * 2), net->output_dtypes[4], tst.output_shapes[4]);
+        touts[5] = make_t(view_mem(pf_gate_buf, 0, size_t(tail_L) * 4096 * 2), net->output_dtypes[5], tst.output_shapes[5]);
+        touts[6] = make_t(view_mem(pf_ainj_buf, 0, size_t(tail_L) * 4 * 2), net->output_dtypes[6], tst.output_shapes[6]);
+        touts[7] = make_t(conv_buf[cb_out][lin_idx], net->output_dtypes[7], tst.output_shapes[7]);
+        if (lid == 1) {
+          tins[2] = make_t(view_mem(ple_emb_m, size_t(tail_off) * kHidden * 2, size_t(tail_L) * kHidden * 2),
+                           net->input_dtypes[2], tst.input_shapes[2]);
+          tins[3] = make_t(ple_hist_buf[pb_in], net->input_dtypes[3], tst.input_shapes[3]);
+          touts[8] = make_t(ple_hist_buf[pb_out], net->output_dtypes[8], tst.output_shapes[8]);
+          touts[9] = make_t(view_mem(res_out, 0, size_t(tail_L) * kResDim * 2), net->output_dtypes[9], tst.output_shapes[9]);
+        }
+        if (!launch(net, tins, touts)) return false;
+        if (profile_ops) {
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          prof_pf_tail_us += (now_us() - t0);
+        }
+      }
+      // 4) MoE (strictly [0..vL)) + TPU HC add -> res_out
+      return launch_pf_moe_and_add(lid, pf_st, L, vL, res_shared_view, res_out);
     }
 
     const auto* net = pf_layer_net[lid];
@@ -3717,16 +4051,19 @@ struct FastEngine {
     return launch(net, ins, outs);
   }
 
-  bool launch_pf_attn_warm_causal(int s, int pf_st, int pos, int L,
+  bool launch_pf_attn_warm_causal(int s, int pf_st, int pos, int pad_L, int valid_L,
                                   bm_device_mem_t res_in, bm_device_mem_t res_out) {
-    const int total_kv = pos + L;
-    const int fa_st = pick_pf_fa_stage(L, total_kv);
-    if (fa_st < 0) return false;
-    const int mq = pf_fa_configs[size_t(fa_st)].first;
-    const int mk = pf_fa_configs[size_t(fa_st)].second;
+    const int L = pad_L;
+    const int vL = std::min(valid_L, pad_L);
+    const bool is_padded = (vL < L);
+    const int total_kv = pos + vL;
 
-    // 1) Pre-FA: q, k_new -> hk_buf[s][pos:], v_new -> hv_buf[s][pos:], gate, a_inj, mixed -> dev_mixed_hist[s][pos:]
+    // 1) Pre-FA:
+    //    - Exact chunk: zero-copy write directly into hk_buf[s][pos:], hv_buf[s][pos:], dev_mixed_hist[s][pos:]
+    //    - Guardrail B padded chunk: write pad_L rows to scratch tmp bufs, then D2D copy STRICTLY valid_L rows
+    //      so zero padding rows ever pollute hk/hv/dev_mixed_hist or overflow max_stage_win!
     {
+      const double t0 = (profile_ops || (profile && is_padded)) ? now_us() : 0.0;
       const auto* net = pf_attn_pre_net[s];
       const auto& st = net->stages[pf_st];
       bm_tensor_t ins[3] = {
@@ -3734,36 +4071,67 @@ struct FastEngine {
           make_t(view_mem(pf_cos_packed_buf, 0, size_t(L) * kRopeDim * 2), net->input_dtypes[1], st.input_shapes[1]),
           make_t(view_mem(pf_sin_packed_buf, 0, size_t(L) * kRopeDim * 2), net->input_dtypes[2], st.input_shapes[2]),
       };
+      bm_device_mem_t k_dst = is_padded ? view_mem(pf_k_tmp_buf, 0, size_t(L) * kKvRowBytes)
+                                        : view_mem(hk_buf[s], size_t(pos) * kKvRowBytes, size_t(L) * kKvRowBytes);
+      bm_device_mem_t v_dst = is_padded ? view_mem(pf_v_tmp_buf, 0, size_t(L) * kKvRowBytes)
+                                        : view_mem(hv_buf[s], size_t(pos) * kKvRowBytes, size_t(L) * kKvRowBytes);
+      bm_device_mem_t m_dst = is_padded ? view_mem(pf_mixed_tmp_buf, 0, size_t(L) * kHidden * 2)
+                                        : view_mem(dev_mixed_hist[s], size_t(pos) * kHidden * 2, size_t(L) * kHidden * 2);
       bm_tensor_t outs[6] = {
           make_t(view_mem(pf_q_buf, 0, size_t(L) * 4096 * 2), net->output_dtypes[0], st.output_shapes[0]),
-          make_t(view_mem(hk_buf[s], size_t(pos) * kKvRowBytes, size_t(L) * kKvRowBytes), net->output_dtypes[1], st.output_shapes[1]),
-          make_t(view_mem(hv_buf[s], size_t(pos) * kKvRowBytes, size_t(L) * kKvRowBytes), net->output_dtypes[2], st.output_shapes[2]),
+          make_t(k_dst, net->output_dtypes[1], st.output_shapes[1]),
+          make_t(v_dst, net->output_dtypes[2], st.output_shapes[2]),
           make_t(view_mem(pf_gate_buf, 0, size_t(L) * 4096 * 2), net->output_dtypes[3], st.output_shapes[3]),
           make_t(view_mem(pf_ainj_buf, 0, size_t(L) * 4 * 2), net->output_dtypes[4], st.output_shapes[4]),
-          make_t(view_mem(dev_mixed_hist[s], size_t(pos) * kHidden * 2, size_t(L) * kHidden * 2), net->output_dtypes[5], st.output_shapes[5]),
+          make_t(m_dst, net->output_dtypes[5], st.output_shapes[5]),
       };
       if (!launch(net, ins, outs)) return false;
+      if (is_padded) {
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (bm_memcpy_d2d_byte(dev, hk_buf[s], size_t(pos) * kKvRowBytes,
+                               pf_k_tmp_buf, 0, size_t(vL) * kKvRowBytes) != BM_SUCCESS ||
+            bm_memcpy_d2d_byte(dev, hv_buf[s], size_t(pos) * kKvRowBytes,
+                               pf_v_tmp_buf, 0, size_t(vL) * kKvRowBytes) != BM_SUCCESS ||
+            bm_memcpy_d2d_byte(dev, dev_mixed_hist[s], size_t(pos) * kHidden * 2,
+                               pf_mixed_tmp_buf, 0, size_t(vL) * kHidden * 2) != BM_SUCCESS) {
+          return false;
+        }
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (profile) prof_pf_attn_pre_us += (now_us() - t0);
+      } else if (profile_ops) {
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        prof_pf_attn_pre_us += (now_us() - t0);
+      }
     }
 
-    // 2) Tiled FAttention over contiguous hk_buf[s][0..mk) / hv_buf[s][0..mk) with causal mask
+    // 2) Guardrail B: Tiled FAttention over contiguous hk_buf[s][0..mk) / hv_buf[s][0..mk)
+    //    Covers strictly [0..vL); every column >= pos + vL is strictly masked to -inf.
     const auto* fa_net = pf_fa_net;
-    const auto& fa_s = fa_net->stages[fa_st];
     const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
     const uint16_t bf_zero = f32_to_bf16(0.0f);
     const uint16_t bf_neg = f32_to_bf16(-10000.0f);
-    for (int off = 0; off < L; off += mq) {
+    const double t_fa0 = profile_ops ? now_us() : 0.0;
+    for (int off = 0; off < vL; ) {
+      const int rem = vL - off;
+      const int fa_st = pick_pf_fa_slice(rem, L - off, total_kv);
+      if (fa_st < 0) return false;
+      const int mq = pf_fa_configs[size_t(fa_st)].first;
+      const int mk = pf_fa_configs[size_t(fa_st)].second;
+      const int slice_valid = std::min(mq, rem);
+      const auto& fa_s = fa_net->stages[fa_st];
+
       if (off > 0 && bm_thread_sync(dev) != BM_SUCCESS) return false;
       if (mask_is_f32) {
         float* mp = static_cast<float*>(pf_fa_mask_vaddr);
         for (int r = 0; r < mq; ++r) {
-          const int lim = pos + off + r;
+          const int lim = (r < slice_valid) ? (pos + off + r) : 0;
           float* row = mp + size_t(r) * mk;
           for (int c = 0; c < mk; ++c) row[c] = (c <= lim) ? 0.0f : -1.0e9f;
         }
       } else {
         uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
         for (int r = 0; r < mq; ++r) {
-          const int lim = pos + off + r;
+          const int lim = (r < slice_valid) ? (pos + off + r) : 0;
           uint16_t* row = mp + size_t(r) * mk;
           for (int c = 0; c < mk; ++c) row[c] = (c <= lim) ? bf_zero : bf_neg;
         }
@@ -3779,10 +4147,16 @@ struct FastEngine {
       bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
                                   fa_net->output_dtypes[0], fa_s.output_shapes[0]);
       if (!launch(fa_net, fa_ins, &fa_out)) return false;
+      off += slice_valid;
+    }
+    if (profile_ops) {
+      if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+      prof_pf_fa_us += (now_us() - t_fa0);
     }
 
-    // 3) Post-FA: decoupled mid + Cap-16 MoE, OR legacy monolithic post-FA
+    // 3) Post-FA: decoupled mid + MoE (strictly [0..vL)), OR legacy monolithic post-FA
     if (use_decoupled_pf) {
+      const double t_m0 = profile_ops ? now_us() : 0.0;
       const int alid = s * 4 + 3;
       const auto* mnet = pf_mid_net[alid];
       const auto& mst = mnet->stages[pf_st];
@@ -3803,7 +4177,11 @@ struct FastEngine {
           make_t(view_mem(pf_tk_w_buf, 0, size_t(L) * 8 * ((mnet->output_dtypes[4] == BM_FLOAT32) ? 4u : 2u)), mnet->output_dtypes[4], mst.output_shapes[4]),
       };
       if (!launch(mnet, mins, mouts)) return false;
-      return launch_pf_moe_and_add(alid, pf_st, L, res_shared_view, res_out);
+      if (profile_ops) {
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        prof_pf_mid_us += (now_us() - t_m0);
+      }
+      return launch_pf_moe_and_add(alid, pf_st, L, vL, res_shared_view, res_out);
     }
     {
       const auto* net = pf_attn_post_net[s];
@@ -3820,7 +4198,8 @@ struct FastEngine {
     return true;
   }
 
-  // Batched 4-core static Prefill for causal region (pos + L <= 2051), greedy over pf_lens (2048, 512, 256, 64).
+  // Batched 4-core static Prefill for causal region (pos + L <= 2051), using 1D DP planner over
+  // supported pf_lens (4, 16, 64, 256, 512, 1024, 2048) with Pad Single-Chunk + MoE Skip-Padding.
   // Supports both host (full DDR) and emmc_direct (async double-buffered LBA-sorted PLE) frontends.
   bool prefill_chunk_batched_causal(const int32_t* token_ids, int count,
                                     const int32_t* patches, const float* image_embeds, int num_image_embeds,
@@ -3841,29 +4220,12 @@ struct FastEngine {
       }
     }
 
-    // Build greedy chunk plan over supported pf_lens
-    std::vector<int> chunk_plan;
-    int sim_pos = length;
-    int rem = count;
-    while (rem >= pf_lens.front()) {
-      if (sim_pos > 0 && !has_split_fa) break;
-      int chosen = 0;
-      for (auto it = pf_lens.rbegin(); it != pf_lens.rend(); ++it) {
-        if (*it <= rem && *it <= chunk_limit) {
-          if ((!use_decoupled_pf && sim_pos == 0) || pick_pf_fa_stage(*it, sim_pos + *it) >= 0) {
-            chosen = *it;
-            break;
-          }
-        }
-      }
-      if (chosen == 0) break;
-      chunk_plan.push_back(chosen);
-      sim_pos += chosen;
-      rem -= chosen;
-    }
+    const std::vector<PfChunk> chunk_plan = plan_pf_chunks(count, length, chunk_limit, /*is_qsa=*/false);
     if (chunk_plan.empty()) return true;
 
-    const int total_batched = count - rem;
+    int total_batched = 0;
+    for (const auto& c : chunk_plan) total_batched += c.valid_L;
+    const int rem = count - total_batched;
     const bool async_double_buf = (direct_mode && prefill_async_enabled && chunk_plan.size() > 1);
     std::vector<int32_t> all_ple_wins;
     if (direct_mode) {
@@ -3900,21 +4262,23 @@ struct FastEngine {
 
     int done = 0;
     for (size_t ci = 0; ci < chunk_plan.size(); ++ci) {
-      const int L = chunk_plan[ci];
+      const int vL = chunk_plan[ci].valid_L;
+      const int L = chunk_plan[ci].pad_L;
       const int pf_st = pick_pf_len_stage(L);
       if (pf_st < 0) return false;
       const bool is_last_chunk = (ci + 1 == chunk_plan.size());
       const bool emit_logits_here = (is_last_chunk && rem == 0 && compute_logits);
       const int ple_bank_idx = async_double_buf ? int(ci & 1u) : 0;
 
+      if (profile) reset_pf_prof();
       const double t0 = profile ? now_us() : 0.0;
 
-      // 1) Precompute sequential PLE windows, image indices, and packed contiguous M-RoPE
-      std::vector<int32_t> ple_wins(size_t(L) * 3);
-      std::vector<int> img_row_idx(size_t(L), -1);
+      // 1) Precompute sequential PLE windows, image indices, and packed contiguous M-RoPE for strictly vL tokens
+      std::vector<int32_t> ple_wins(size_t(vL) * 3);
+      std::vector<int> img_row_idx(size_t(vL), -1);
       uint16_t* cos_p = static_cast<uint16_t*>(pf_cos_packed_vaddr);
       uint16_t* sin_p = static_cast<uint16_t*>(pf_sin_packed_vaddr);
-      for (int i = 0; i < L; ++i) {
+      for (int i = 0; i < vL; ++i) {
         const int32_t t = token_ids[done + i];
         if (t < 0 || t >= kVocab) return false;
         const int32_t prev_t = ple_prev[1];
@@ -3945,7 +4309,7 @@ struct FastEngine {
         std::memcpy(sin_p + size_t(i) * kRopeDim, s_bf, kRopeDim * 2);
       }
 
-      // 2) CPU PLE W4 + Embed W8 unpack into WC mmap pf_ple_buf[ple_bank_idx] & pf_res_buf
+      // 2) CPU PLE W4 + Embed W8 unpack strictly for vL tokens into WC mmap pf_ple_buf & pf_res_buf
       uint16_t* pf_res_p = static_cast<uint16_t*>(pf_res_vaddr);
       uint16_t* pf_ple_p = static_cast<uint16_t*>(pf_ple_vaddr[ple_bank_idx]);
       if (direct_mode) {
@@ -3956,11 +4320,11 @@ struct FastEngine {
           merge_batch_ple_delta(bg_pf_delta, bg_pf_n);
         } else {
           BatchPleDelta d{};
-          if (!fill_ple_batch_direct(ple_wins.data(), L, pf_ple_p, fg_ple_io, &d)) return false;
-          merge_batch_ple_delta(d, L);
+          if (!fill_ple_batch_direct(ple_wins.data(), vL, pf_ple_p, fg_ple_io, &d)) return false;
+          merge_batch_ple_delta(d, vL);
         }
         uint16_t tmp_emb[kHidden];
-        for (int i = 0; i < L; ++i) {
+        for (int i = 0; i < vL; ++i) {
           if (img_row_idx[i] >= 0) {
             const float* row_f = image_embeds + size_t(img_row_idx[i]) * kHidden;
             for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
@@ -3992,24 +4356,24 @@ struct FastEngine {
             tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
           }
         };
-        const int n_threads = std::min(4, std::max(1, L / 16));
+        const int n_threads = std::min(4, std::max(1, vL / 16));
         if (n_threads <= 1) {
-          worker(0, L);
+          worker(0, vL);
         } else {
           std::vector<std::thread> pool;
           pool.reserve(size_t(n_threads - 1));
-          const int step = (L + n_threads - 1) / n_threads;
+          const int step = (vL + n_threads - 1) / n_threads;
           for (int ti = 1; ti < n_threads; ++ti) {
             int lo = ti * step;
-            int hi = std::min(L, lo + step);
+            int hi = std::min(vL, lo + step);
             if (lo < hi) pool.emplace_back(worker, lo, hi);
           }
-          worker(0, std::min(L, step));
+          worker(0, std::min(vL, step));
           for (auto& th : pool) th.join();
         }
         ple_stats.last_prefill_ple_us = now_us() - t_pf_ple0;
-        ple_stats.prefill_tokens += static_cast<uint64_t>(L);
-        const uint64_t tot_lk = static_cast<uint64_t>(L) * ple_hdr.num_heads;
+        ple_stats.prefill_tokens += static_cast<uint64_t>(vL);
+        const uint64_t tot_lk = static_cast<uint64_t>(vL) * ple_hdr.num_heads;
         ple_stats.lookups += tot_lk;
         ple_stats.hits += tot_lk;
         ple_stats.bigram_lookups += tot_lk / 2u;
@@ -4017,23 +4381,31 @@ struct FastEngine {
         ple_stats.trigram_lookups += tot_lk / 2u;
         ple_stats.trigram_hits += tot_lk / 2u;
       }
+      // Zero-pad tail rows [vL .. L) for clean finite inputs on padded single-chunk runs (0 eMMC reads!)
+      if (vL < L) {
+        const size_t pad_rows = size_t(L - vL);
+        std::memset(pf_res_p + size_t(vL) * kResDim, 0, pad_rows * kResDim * 2);
+        std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        std::memset(cos_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
+        std::memset(sin_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
+      }
       cpu_dsb_sy();
 
       const double t1 = profile ? now_us() : 0.0;
 
-      // Kick off Chunk ci+1 LBA-sorted PLE prefetch into alternate WC bank while Chunk ci runs on TPU!
+      // Kick off Chunk ci+1 LBA-sorted PLE prefetch strictly for next_valid_L tokens while Chunk ci runs on TPU!
       if (async_double_buf && !is_last_chunk) {
-        const int next_done = done + L;
-        const int next_L = chunk_plan[ci + 1];
+        const int next_done = done + vL;
+        const int next_vL = chunk_plan[ci + 1].valid_L;
         const int next_bank = 1 - ple_bank_idx;
         const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
         uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
         bg_pf_ok = true;
         bg_pf_delta = BatchPleDelta{};
-        bg_pf_n = next_L;
+        bg_pf_n = next_vL;
         bg_pf_active = true;
-        bg_pf_th = std::thread([this, next_wins, next_L, next_dst, &bg_pf_ok, &bg_pf_delta]() {
-          bg_pf_ok = fill_ple_batch_direct(next_wins, next_L, next_dst, bg_ple_io, &bg_pf_delta);
+        bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
+          bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
         });
       }
 
@@ -4049,7 +4421,7 @@ struct FastEngine {
       for (int s = 0; s < kNumStages; ++s) {
         for (int j = 0; j < kLinearPerStage; ++j) {
           const int lid = s * 4 + j;
-          if (!launch_pf_lin_layer(lid, pf_st, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
+          if (!launch_pf_lin_layer(lid, pf_st, vL, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
             return false;
           }
           std::swap(res_cur, res_alt);
@@ -4057,7 +4429,7 @@ struct FastEngine {
         if (length == 0 && !use_decoupled_pf) {
           if (!launch_pf_attn_cold(s, pf_st, L, res_cur, res_alt)) return false;
         } else {
-          if (!launch_pf_attn_warm_causal(s, pf_st, length, L, res_cur, res_alt)) return false;
+          if (!launch_pf_attn_warm_causal(s, pf_st, length, L, vL, res_cur, res_alt)) return false;
         }
         std::swap(res_cur, res_alt);
         // Sync per stage (4-6 launches <= 16-slot hwq; also protects pf_fa_mask_vaddr between stages)
@@ -4065,30 +4437,34 @@ struct FastEngine {
       }
 
       if (emit_logits_here) {
-        bm_device_mem_t last_res = view_mem(res_cur, size_t(L - 1) * kResDim * 2, kResDim * 2);
+        const double tlm0 = profile ? now_us() : 0.0;
+        bm_device_mem_t last_res = view_mem(res_cur, size_t(vL - 1) * kResDim * 2, kResDim * 2);
         if (!launch_lm_head(last_res) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (profile) prof_pf_lm_us += (now_us() - tlm0);
       }
 
       conv_bank = cb_out;
       ple_bank = pb_out;
-      length += L;
-      done += L;
+      length += vL;
+      done += vL;
 
       if (profile) {
         const double t2 = now_us();
         std::fprintf(stderr,
-                     "[q4f-prof] batched_pf L=%d pos=%d mode=%s front_ms=%.1f tpu_ms=%.1f tot_ms=%.1f | "
-                     "moe(calls=%d waves=%d 2x=%d 1x=%d sync_mid=%.1f inv_mid=%.1f plan=%.1f g0=%.1f "
-                     "pipe_sync=%.1f pipe_cpu=%.1f scat_last=%.1f cvt=%.1f ms)\n",
-                     L, length - L, (length - L == 0) ? "cold" : "warm",
+                     "[q4f-prof] batched_pf valid_L=%d pad_L=%d pos=%d mode=%s front_ms=%.2f tpu_ms=%.2f tot_ms=%.2f | "
+                     "ops(pre=%.2f gdn=%.2f tail=%.2f attn_pre=%.2f fa=%.2f mid=%.2f hc=%.2f lm=%.2f ms) | "
+                     "moe(calls=%d waves=%d 2x=%d 1x=%d sync_mid=%.2f inv_mid=%.2f plan=%.2f g0=%.2f "
+                     "pipe_sync=%.2f pipe_cpu=%.2f scat_last=%.2f cvt=%.2f ms)\n",
+                     vL, L, length - vL, (length - vL == 0) ? "cold" : "warm",
                      (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t2 - t0) / 1e3,
+                     prof_pf_pre_us / 1e3, prof_pf_gdn_us / 1e3, prof_pf_tail_us / 1e3,
+                     prof_pf_attn_pre_us / 1e3, prof_pf_fa_us / 1e3, prof_pf_mid_us / 1e3,
+                     prof_pf_hc_us / 1e3, prof_pf_lm_us / 1e3,
                      prof_moe_calls, prof_moe_waves, prof_moe_2x_jobs, prof_moe_1x_jobs,
                      prof_moe_sync_mid_us / 1e3, prof_moe_inv_mid_us / 1e3, prof_moe_plan_us / 1e3,
                      prof_moe_gather0_us / 1e3, prof_moe_pipe_sync_us / 1e3, prof_moe_pipe_cpu_us / 1e3,
                      prof_moe_scatter_last_us / 1e3, prof_moe_cvt_us / 1e3);
-        prof_moe_sync_mid_us = prof_moe_inv_mid_us = prof_moe_plan_us = prof_moe_gather0_us = 0.0;
-        prof_moe_pipe_sync_us = prof_moe_pipe_cpu_us = prof_moe_scatter_last_us = prof_moe_cvt_us = 0.0;
-        prof_moe_calls = prof_moe_waves = prof_moe_2x_jobs = prof_moe_1x_jobs = 0;
+        reset_pf_prof();
       }
     }
 
@@ -4113,18 +4489,22 @@ struct FastEngine {
     return best;
   }
 
-  // Gate 2: Full-Attention QSA sparse batched prefill for stage `s` at `pos >= 2048` (pos % 4 == 0, L % 4 == 0).
-  // Runs pf_L{4s+3}_pre(L) -> batched qsa_group + qwen4_qsa_score + block-union KV gather + qwen4_pf_fa -> pf_L{4s+3}_post(L).
-  bool launch_pf_attn_qsa(int s, int pf_st, int pos, int L,
+  // Gate 2: Full-Attention QSA sparse batched prefill for stage `s` at `pos >= 2048` (pos % 4 == 0, valid_L % 4 == 0).
+  // Supports Pad Single-Chunk (valid_L <= pad_L): strictly archives valid_L KV/QSA groups, zero-pads partial QSA
+  // queries (ReLU(0@k)=0 exact), masks local KV cols >= kQsaBudget + slice_valid, and skips padding in MoE.
+  bool launch_pf_attn_qsa(int s, int pf_st, int pos, int pad_L, int valid_L,
                           const float* cos_f32, const float* sin_f32,
                           bm_device_mem_t res_in, bm_device_mem_t res_out) {
-    if (!has_batched_qsa || (pos % kQsaGroup) != 0 || (L % kQsaGroup) != 0) return false;
+    const int L = pad_L;
+    const int vL = std::min(valid_L, pad_L);
+    if (!has_batched_qsa || (pos % kQsaGroup) != 0 || (vL % kQsaGroup) != 0) return false;
     const int g_init = pos / kQsaGroup;
-    const int g_add = L / kQsaGroup;
+    const int g_add = vL / kQsaGroup;
     if (g_init < kQsaBudget / kQsaGroup || g_init + g_add > qsa_max_groups) return false;
 
-    // 1) Pre-FA at full batch L -> pf_q_buf, pf_k_tmp_buf, pf_v_tmp_buf, pf_gate_buf, pf_ainj_buf, pf_mixed_tmp_buf
+    // 1) Pre-FA at full batch pad_L -> pf_q_buf, pf_k_tmp_buf, pf_v_tmp_buf, pf_gate_buf, pf_ainj_buf, pf_mixed_tmp_buf
     {
+      const double t0 = profile ? now_us() : 0.0;
       const auto* net = pf_attn_pre_net[s];
       const auto& st = net->stages[pf_st];
       bm_tensor_t ins[3] = {
@@ -4141,18 +4521,19 @@ struct FastEngine {
           make_t(view_mem(pf_mixed_tmp_buf, 0, size_t(L) * kHidden * 2), net->output_dtypes[5], st.output_shapes[5]),
       };
       if (!launch(net, ins, outs) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+      if (profile) prof_pf_attn_pre_us += (now_us() - t0);
     }
 
-    // 2) Invalidate Cached mmap outputs and append new K/V rows into 128K host KV archive
-    const size_t kv_chunk_bytes = size_t(L) * kKvRowBytes;
-    const size_t mx_chunk_bytes = size_t(L) * kHidden * 2;
+    // 2) Guardrail B: Invalidate and archive STRICTLY valid_L rows into 128K host KV archive
+    const size_t kv_chunk_bytes = size_t(vL) * kKvRowBytes;
+    const size_t mx_chunk_bytes = size_t(vL) * kHidden * 2;
     if (bm_mem_invalidate_partial_device_mem(dev, &pf_k_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_v_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_mixed_tmp_buf, 0, static_cast<unsigned int>(mx_chunk_bytes)) != BM_SUCCESS) {
       return false;
     }
-    host_hk[s].resize(size_t(pos + L) * kKvRowElems);
-    host_hv[s].resize(size_t(pos + L) * kKvRowElems);
+    host_hk[s].resize(size_t(pos + vL) * kKvRowElems);
+    host_hv[s].resize(size_t(pos + vL) * kKvRowElems);
     std::memcpy(host_hk[s].data() + size_t(pos) * kKvRowElems, pf_k_tmp_vaddr, kv_chunk_bytes);
     std::memcpy(host_hv[s].data() + size_t(pos) * kKvRowElems, pf_v_tmp_vaddr, kv_chunk_bytes);
 
@@ -4161,47 +4542,60 @@ struct FastEngine {
     std::memcpy(qsa_sel_k_vaddr, qsa_compressed[s].data(), size_t(g_init) * 128 * 4);
     cpu_dsb_sy();
 
-    // Pick FA slice width mq (256 when L >= 256, else largest supported {64, 16, 4} dividing L)
-    int mq = (L >= qsa_group_batch_len && qsa_group_batch_len == 256)
-                 ? 256
-                 : (L >= 64 && (L % 64) == 0 ? 64 : (L >= 16 && (L % 16) == 0 ? 16 : 4));
+    int max_mq_cap = (qsa_group_batch_len == 256) ? 256 : 64;
     const char* mq_env = std::getenv("CV_Q4F_QSA_FA_MQ");
     if (mq_env && mq_env[0]) {
       const int req_mq = std::atoi(mq_env);
-      if ((req_mq == 4 || req_mq == 16 || req_mq == 64 || req_mq == 256) &&
-          req_mq <= L && (L % req_mq) == 0) {
-        mq = req_mq;
+      if (req_mq == 4 || req_mq == 16 || req_mq == 64 || req_mq == 256) {
+        max_mq_cap = std::min(max_mq_cap, req_mq);
       }
     }
-    const int fa_st = pick_pf_fa_stage(mq, kQsaBudget + mq);
-    if (fa_st < 0) return false;
-    const int mk = pf_fa_configs[size_t(fa_st)].second;
-    if (mk < kQsaBudget + mq) return false;
 
-    // 4) Write static QSA+local causal mask ONCE (cols 0..2047 = 0.0, cols 2048..2048+mq-1 = causal, tail = -1e4)
+    auto pick_qsa_slice = [&](int rem, int avail_pad, int g_hist, int* out_mq, int* out_fa_st, int* out_sc_st) -> bool {
+      static constexpr int kCands[4] = {4, 16, 64, 256};
+      int pad_mq = 0, pad_fa = -1, pad_sc = -1;
+      int sub_mq = 0, sub_fa = -1, sub_sc = -1;
+      for (int c : kCands) {
+        if (c > avail_pad || c > max_mq_cap) continue;
+        const int fa_st = pick_pf_fa_exact_mq(c, kQsaBudget + c);
+        const int sc_st = pick_qsa_score_stage(c, g_hist);
+        if (fa_st < 0 || sc_st < 0) continue;
+        if (c >= rem) {
+          if (pad_mq == 0 || c < pad_mq) {
+            pad_mq = c;
+            pad_fa = fa_st;
+            pad_sc = sc_st;
+          }
+        } else {
+          if (c > sub_mq) {
+            sub_mq = c;
+            sub_fa = fa_st;
+            sub_sc = sc_st;
+          }
+        }
+      }
+      if (pad_mq > 0) {
+        *out_mq = pad_mq;
+        *out_fa_st = pad_fa;
+        *out_sc_st = pad_sc;
+        return true;
+      }
+      if (sub_mq > 0) {
+        *out_mq = sub_mq;
+        *out_fa_st = sub_fa;
+        *out_sc_st = sub_sc;
+        return true;
+      }
+      return false;
+    };
+
     const auto* fa_net = pf_fa_net;
-    const auto& fa_s = fa_net->stages[fa_st];
     const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
-    if (mask_is_f32) {
-      float* mp = static_cast<float*>(pf_fa_mask_vaddr);
-      for (int r = 0; r < mq; ++r) {
-        float* row = mp + size_t(r) * mk;
-        for (int c = 0; c < kQsaBudget; ++c) row[c] = 0.0f;
-        for (int c = 0; c < mq; ++c) row[kQsaBudget + c] = (c <= r) ? 0.0f : -1.0e9f;
-        for (int c = kQsaBudget + mq; c < mk; ++c) row[c] = -1.0e9f;
-      }
-    } else {
-      const uint16_t bf_zero = f32_to_bf16(0.0f);
-      const uint16_t bf_neg = f32_to_bf16(-10000.0f);
-      uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
-      for (int r = 0; r < mq; ++r) {
-        uint16_t* row = mp + size_t(r) * mk;
-        for (int c = 0; c < kQsaBudget; ++c) row[c] = bf_zero;
-        for (int c = 0; c < mq; ++c) row[kQsaBudget + c] = (c <= r) ? bf_zero : bf_neg;
-        for (int c = kQsaBudget + mq; c < mk; ++c) row[c] = bf_neg;
-      }
-    }
-    cpu_dsb_sy();
+    const uint16_t bf_zero = f32_to_bf16(0.0f);
+    const uint16_t bf_neg = f32_to_bf16(-10000.0f);
+    int last_mask_mq = -1;
+    int last_mask_valid = -1;
+    int last_mask_mk = -1;
 
     const uint16_t* mixed_p = static_cast<const uint16_t*>(pf_mixed_tmp_vaddr);
     const uint16_t* k_new_p = static_cast<const uint16_t*>(pf_k_tmp_vaddr);
@@ -4211,50 +4605,86 @@ struct FastEngine {
     std::vector<int> sel_groups(static_cast<size_t>(top_blocks));
     int qsa_grp_cached_base = -1;
 
-    // 5) Slice loop: qsa_group -> qwen4_qsa_score -> CPU top-512 + KV gather -> qwen4_pf_fa
-    for (int off = 0; off < L; off += mq) {
+    // 5) Slice loop over strictly [0 .. vL): qsa_group -> qwen4_qsa_score -> CPU top-512 + KV gather -> qwen4_pf_fa
+    for (int off = 0; off < vL; ) {
+      const int rem = vL - off;
       const int g_hist = (pos + off) / kQsaGroup;
-      const int g_slice = mq / kQsaGroup;
-      bm_device_mem_t q_slice_dev{};
+      int mq = 0, fa_st = -1, sc_st = -1;
+      if (!pick_qsa_slice(rem, L - off, g_hist, &mq, &fa_st, &sc_st)) return false;
+      const int slice_valid = std::min(mq, rem);
+      const int g_slice = slice_valid / kQsaGroup;
+      const int mk = pf_fa_configs[size_t(fa_st)].second;
+      const auto& fa_s = fa_net->stages[fa_st];
 
-      if (L >= qsa_group_batch_len && qsa_group_batch_len == 256) {
-        const int blk_base = (off / 256) * 256;
-        if (blk_base != qsa_grp_cached_base) {
-          float* dst_keys = qsa_compressed[s].data() + size_t((pos + blk_base) / kQsaGroup) * 128;
-          if (!run_qsa_group_batch(s, mixed_p + size_t(blk_base) * kHidden,
-                                   cos_f32 + size_t(blk_base) * kRopeDim,
-                                   sin_f32 + size_t(blk_base) * kRopeDim, dst_keys)) {
-            return false;
+      // Rewrite QSA+local causal mask only when (mq, slice_valid, mk) changes.
+      // Guardrail B: cols >= kQsaBudget + slice_valid are strictly masked to -inf for ALL rows [0..mq).
+      if (mq != last_mask_mq || slice_valid != last_mask_valid || mk != last_mask_mk) {
+        if (mask_is_f32) {
+          float* mp = static_cast<float*>(pf_fa_mask_vaddr);
+          for (int r = 0; r < mq; ++r) {
+            float* row = mp + size_t(r) * mk;
+            for (int c = 0; c < kQsaBudget; ++c) row[c] = 0.0f;
+            const int lim_local = (r < slice_valid) ? r : -1;
+            for (int c = 0; c < mk - kQsaBudget; ++c) row[kQsaBudget + c] = (c <= lim_local) ? 0.0f : -1.0e9f;
           }
-          qsa_grp_cached_base = blk_base;
-        }
-        q_slice_dev = view_mem(pf_qsa_q_buf, size_t(off - blk_base) * 4 * 128 * 4, size_t(mq) * 4 * 128 * 4);
-      } else {
-        // L == 64: run 16 x Stage-0 qsa_group (N=4) and upload [64, 4, 128] f32 queries
-        std::vector<float> q_host(size_t(mq) * 4 * 128);
-        std::vector<float> h4(4 * kHidden);
-        for (int sub = 0; sub < mq; sub += kQsaGroup) {
-          const uint16_t* msrc = mixed_p + size_t(off + sub) * kHidden;
-          for (int i = 0; i < 4 * kHidden; ++i) h4[i] = bf16_to_f32(msrc[i]);
-          float* kdst = qsa_compressed[s].data() + size_t(g_hist + sub / kQsaGroup) * 128;
-          if (!run_qsa_group(s, h4.data(), cos_f32 + size_t(off + sub) * kRopeDim,
-                             sin_f32 + size_t(off + sub) * kRopeDim,
-                             q_host.data() + size_t(sub) * 4 * 128, kdst)) {
-            return false;
+        } else {
+          uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
+          for (int r = 0; r < mq; ++r) {
+            uint16_t* row = mp + size_t(r) * mk;
+            for (int c = 0; c < kQsaBudget; ++c) row[c] = bf_zero;
+            const int lim_local = (r < slice_valid) ? r : -1;
+            for (int c = 0; c < mk - kQsaBudget; ++c) row[kQsaBudget + c] = (c <= lim_local) ? bf_zero : bf_neg;
           }
         }
-        if (bm_memcpy_s2d_partial(dev, pf_qsa_q_buf, q_host.data(),
-                                  static_cast<unsigned int>(q_host.size() * 4)) != BM_SUCCESS) {
-          return false;
+        cpu_dsb_sy();
+        last_mask_mq = mq;
+        last_mask_valid = slice_valid;
+        last_mask_mk = mk;
+      }
+
+      bm_device_mem_t q_slice_dev{};
+      {
+        const double tg0 = profile ? now_us() : 0.0;
+        const int blk_base = (qsa_group_batch_len == 256) ? ((off / 256) * 256) : -1;
+        if (qsa_group_batch_len == 256 && blk_base + 256 <= vL) {
+          if (blk_base != qsa_grp_cached_base) {
+            float* dst_keys = qsa_compressed[s].data() + size_t((pos + blk_base) / kQsaGroup) * 128;
+            if (!run_qsa_group_batch(s, mixed_p + size_t(blk_base) * kHidden,
+                                     cos_f32 + size_t(blk_base) * kRopeDim,
+                                     sin_f32 + size_t(blk_base) * kRopeDim, dst_keys)) {
+              return false;
+            }
+            qsa_grp_cached_base = blk_base;
+          }
+          q_slice_dev = view_mem(pf_qsa_q_buf, size_t(off - blk_base) * 4 * 128 * 4, size_t(mq) * 4 * 128 * 4);
+        } else {
+          // Tail slice (< 256 real tokens): compute Stage-0 qsa_group (N=4) ONLY on slice_valid real tokens;
+          // zero-fill [slice_valid .. mq) so ReLU(0 @ k) = 0 contributes exactly 0 to qwen4_qsa_score!
+          std::vector<float> q_host(size_t(mq) * 4 * 128, 0.0f);
+          std::vector<float> h4(4 * kHidden);
+          for (int sub = 0; sub < slice_valid; sub += kQsaGroup) {
+            const uint16_t* msrc = mixed_p + size_t(off + sub) * kHidden;
+            for (int i = 0; i < 4 * kHidden; ++i) h4[i] = bf16_to_f32(msrc[i]);
+            float* kdst = qsa_compressed[s].data() + size_t(g_hist + sub / kQsaGroup) * 128;
+            if (!run_qsa_group(s, h4.data(), cos_f32 + size_t(off + sub) * kRopeDim,
+                               sin_f32 + size_t(off + sub) * kRopeDim,
+                               q_host.data() + size_t(sub) * 4 * 128, kdst)) {
+              return false;
+            }
+          }
+          if (bm_memcpy_s2d_partial(dev, pf_qsa_q_buf, q_host.data(),
+                                    static_cast<unsigned int>(q_host.size() * 4)) != BM_SUCCESS) {
+            return false;
+          }
+          q_slice_dev = view_mem(pf_qsa_q_buf, 0, size_t(mq) * 4 * 128 * 4);
         }
-        q_slice_dev = view_mem(pf_qsa_q_buf, 0, size_t(mq) * 4 * 128 * 4);
+        if (profile) prof_pf_qsa_grp_us += (now_us() - tg0);
       }
 
       // Score queries [mq, 4, 128] against keys [G_pad, 128] on 4-core TPU
-      const int sc_st = pick_qsa_score_stage(mq, g_hist);
-      if (sc_st < 0) return false;
       const int g_pad = qsa_score_configs[size_t(sc_st)].second;
       {
+        const double ts0 = profile ? now_us() : 0.0;
         const auto* sc_net = qsa_score_net;
         const auto& sst = sc_net->stages[sc_st];
         bm_tensor_t ins[2] = {
@@ -4264,67 +4694,84 @@ struct FastEngine {
         bm_tensor_t out0 = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * 4),
                                   sc_net->output_dtypes[0], sst.output_shapes[0]);
         if (!launch(sc_net, ins, &out0) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (profile) prof_pf_qsa_sc_us += (now_us() - ts0);
       }
-      if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
-                                               static_cast<unsigned int>(size_t(g_hist) * 4)) != BM_SUCCESS) {
-        return false;
-      }
-      const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
-      group_order.resize(size_t(g_hist));
-      std::iota(group_order.begin(), group_order.end(), 0);
-      std::nth_element(group_order.begin(), group_order.begin() + top_blocks, group_order.end(),
-                       [scores](int a, int b) {
-                         if (scores[a] != scores[b]) return scores[a] > scores[b];
-                         return a < b;
-                       });
-      std::memcpy(sel_groups.data(), group_order.data(), size_t(top_blocks) * sizeof(int));
-      std::sort(sel_groups.begin(), sel_groups.end());
 
-      // Gather 512 x 4-row blocks (4096 B each) into hk_vaddr[s]/hv_vaddr[s] + append mq local rows
-      constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;  // 4096 B
-      uint8_t* hk_dst = static_cast<uint8_t*>(hk_vaddr[s]);
-      uint8_t* hv_dst = static_cast<uint8_t*>(hv_vaddr[s]);
-      const uint8_t* hk_src = reinterpret_cast<const uint8_t*>(host_hk[s].data());
-      const uint8_t* hv_src = reinterpret_cast<const uint8_t*>(host_hv[s].data());
-      for (int bi = 0; bi < top_blocks; ++bi) {
-        const size_t src_off = size_t(sel_groups[size_t(bi)]) * kBlockBytes;
-        const size_t dst_off = size_t(bi) * kBlockBytes;
-        std::memcpy(hk_dst + dst_off, hk_src + src_off, kBlockBytes);
-        std::memcpy(hv_dst + dst_off, hv_src + src_off, kBlockBytes);
+      {
+        const double tga0 = profile ? now_us() : 0.0;
+        if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
+                                                 static_cast<unsigned int>(size_t(g_hist) * 4)) != BM_SUCCESS) {
+          return false;
+        }
+        const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
+        group_order.resize(size_t(g_hist));
+        std::iota(group_order.begin(), group_order.end(), 0);
+        std::nth_element(group_order.begin(), group_order.begin() + top_blocks, group_order.end(),
+                         [scores](int a, int b) {
+                           if (scores[a] != scores[b]) return scores[a] > scores[b];
+                           return a < b;
+                         });
+        std::memcpy(sel_groups.data(), group_order.data(), size_t(top_blocks) * sizeof(int));
+        std::sort(sel_groups.begin(), sel_groups.end());
+
+        // Gather 512 x 4-row blocks (4096 B each) into hk_vaddr[s]/hv_vaddr[s] + append slice_valid local rows
+        constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;  // 4096 B
+        uint8_t* hk_dst = static_cast<uint8_t*>(hk_vaddr[s]);
+        uint8_t* hv_dst = static_cast<uint8_t*>(hv_vaddr[s]);
+        const uint8_t* hk_src = reinterpret_cast<const uint8_t*>(host_hk[s].data());
+        const uint8_t* hv_src = reinterpret_cast<const uint8_t*>(host_hv[s].data());
+        for (int bi = 0; bi < top_blocks; ++bi) {
+          const size_t src_off = size_t(sel_groups[size_t(bi)]) * kBlockBytes;
+          const size_t dst_off = size_t(bi) * kBlockBytes;
+          std::memcpy(hk_dst + dst_off, hk_src + src_off, kBlockBytes);
+          std::memcpy(hv_dst + dst_off, hv_src + src_off, kBlockBytes);
+        }
+        std::memcpy(hk_dst + size_t(kQsaBudget) * kKvRowBytes,
+                    reinterpret_cast<const uint8_t*>(k_new_p + size_t(off) * kKvRowElems),
+                    size_t(slice_valid) * kKvRowBytes);
+        std::memcpy(hv_dst + size_t(kQsaBudget) * kKvRowBytes,
+                    reinterpret_cast<const uint8_t*>(v_new_p + size_t(off) * kKvRowElems),
+                    size_t(slice_valid) * kKvRowBytes);
+        if (slice_valid < mq) {
+          const size_t pad_kv_b = size_t(mq - slice_valid) * kKvRowBytes;
+          std::memset(hk_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
+          std::memset(hv_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
+        }
+        const size_t used_kv_bytes = size_t(kQsaBudget + mq) * kKvRowBytes;
+        if (!flush_cached(hk_buf[s], used_kv_bytes) || !flush_cached(hv_buf[s], used_kv_bytes)) return false;
+        if (profile) prof_pf_qsa_gath_us += (now_us() - tga0);
       }
-      std::memcpy(hk_dst + size_t(kQsaBudget) * kKvRowBytes,
-                  reinterpret_cast<const uint8_t*>(k_new_p + size_t(off) * kKvRowElems),
-                  size_t(mq) * kKvRowBytes);
-      std::memcpy(hv_dst + size_t(kQsaBudget) * kKvRowBytes,
-                  reinterpret_cast<const uint8_t*>(v_new_p + size_t(off) * kKvRowElems),
-                  size_t(mq) * kKvRowBytes);
-      const size_t used_kv_bytes = size_t(kQsaBudget + mq) * kKvRowBytes;
-      if (!flush_cached(hk_buf[s], used_kv_bytes) || !flush_cached(hv_buf[s], used_kv_bytes)) return false;
 
       // Launch qwen4_pf_fa(mq, mk)
-      bm_tensor_t fa_ins[4] = {
-          make_t(view_mem(pf_q_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
-                 fa_net->input_dtypes[0], fa_s.input_shapes[0]),
-          make_t(view_mem(hk_buf[s], 0, size_t(mk) * kKvRowBytes),
-                 fa_net->input_dtypes[1], fa_s.input_shapes[1]),
-          make_t(view_mem(hv_buf[s], 0, size_t(mk) * kKvRowBytes),
-                 fa_net->input_dtypes[2], fa_s.input_shapes[2]),
-          make_t(view_mem(pf_fa_mask_buf, 0, size_t(mq) * mk * (mask_is_f32 ? 4u : 2u)),
-                 fa_net->input_dtypes[3], fa_s.input_shapes[3]),
-      };
-      bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
-                                  fa_net->output_dtypes[0], fa_s.output_shapes[0]);
-      if (!launch(fa_net, fa_ins, &fa_out) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+      {
+        const double tfa0 = profile ? now_us() : 0.0;
+        bm_tensor_t fa_ins[4] = {
+            make_t(view_mem(pf_q_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
+                   fa_net->input_dtypes[0], fa_s.input_shapes[0]),
+            make_t(view_mem(hk_buf[s], 0, size_t(mk) * kKvRowBytes),
+                   fa_net->input_dtypes[1], fa_s.input_shapes[1]),
+            make_t(view_mem(hv_buf[s], 0, size_t(mk) * kKvRowBytes),
+                   fa_net->input_dtypes[2], fa_s.input_shapes[2]),
+            make_t(view_mem(pf_fa_mask_buf, 0, size_t(mq) * mk * (mask_is_f32 ? 4u : 2u)),
+                   fa_net->input_dtypes[3], fa_s.input_shapes[3]),
+        };
+        bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
+                                    fa_net->output_dtypes[0], fa_s.output_shapes[0]);
+        if (!launch(fa_net, fa_ins, &fa_out) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (profile) prof_pf_fa_us += (now_us() - tfa0);
+      }
 
-      // Append newly computed keys for [off .. off + mq) into device qsa_sel_k_vaddr for subsequent slices
+      // Append strictly g_slice newly computed keys into device qsa_sel_k_vaddr for subsequent slices
       std::memcpy(static_cast<float*>(qsa_sel_k_vaddr) + size_t(g_hist) * 128,
                   qsa_compressed[s].data() + size_t(g_hist) * 128,
                   size_t(g_slice) * 128 * 4);
       cpu_dsb_sy();
+      off += slice_valid;
     }
 
-    // 6) Post-FA at full batch L -> res_out
+    // 6) Post-FA at full batch pad_L -> res_out (with MoE strictly over [0..vL))
     if (use_decoupled_pf) {
+      const double tm0 = profile_ops ? now_us() : 0.0;
       const int alid = s * 4 + 3;
       const auto* mnet = pf_mid_net[alid];
       const auto& mst = mnet->stages[pf_st];
@@ -4344,7 +4791,11 @@ struct FastEngine {
           make_t(view_mem(pf_tk_w_buf, 0, size_t(L) * 8 * ((mnet->output_dtypes[4] == BM_FLOAT32) ? 4u : 2u)), mnet->output_dtypes[4], mst.output_shapes[4]),
       };
       if (!launch(mnet, mins, mouts)) return false;
-      return launch_pf_moe_and_add(alid, pf_st, L, res_shared_view, res_out);
+      if (profile_ops) {
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        prof_pf_mid_us += (now_us() - tm0);
+      }
+      return launch_pf_moe_and_add(alid, pf_st, L, vL, res_shared_view, res_out);
     }
     {
       const auto* net = pf_attn_post_net[s];
@@ -4360,7 +4811,7 @@ struct FastEngine {
     }
   }
 
-  // Gate 2: Batched QSA sparse Prefill for pos >= 2051 (requires length % 4 == 0).
+  // Gate 2: Batched QSA sparse Prefill for pos >= 2048 (requires length % 4 == 0).
   bool prefill_chunk_batched_qsa(const int32_t* token_ids, int count,
                                  const int32_t* patches, const float* image_embeds, int num_image_embeds,
                                  int* img_cursor, bool compute_logits, int* out_next, float* out_logits,
@@ -4389,23 +4840,11 @@ struct FastEngine {
       }
     }
 
-    std::vector<int> chunk_plan;
-    int rem = max_batched_n;
-    while (rem >= pf_lens.front()) {
-      int chosen = 0;
-      for (auto it = pf_lens.rbegin(); it != pf_lens.rend(); ++it) {
-        if (*it <= rem && *it <= chunk_limit) {
-          chosen = *it;
-          break;
-        }
-      }
-      if (chosen == 0) break;
-      chunk_plan.push_back(chosen);
-      rem -= chosen;
-    }
+    const std::vector<PfChunk> chunk_plan = plan_pf_chunks(max_batched_n, length, chunk_limit, /*is_qsa=*/true);
     if (chunk_plan.empty()) return true;
 
-    const int total_batched = max_batched_n - rem;
+    int total_batched = 0;
+    for (const auto& c : chunk_plan) total_batched += c.valid_L;
     const bool async_double_buf = (direct_mode && prefill_async_enabled && chunk_plan.size() > 1);
     std::vector<int32_t> all_ple_wins;
     if (direct_mode) {
@@ -4442,22 +4881,24 @@ struct FastEngine {
 
     int done = 0;
     for (size_t ci = 0; ci < chunk_plan.size(); ++ci) {
-      const int L = chunk_plan[ci];
+      const int vL = chunk_plan[ci].valid_L;
+      const int L = chunk_plan[ci].pad_L;
       const int pf_st = pick_pf_len_stage(L);
       if (pf_st < 0) return false;
       const bool is_last_chunk = (ci + 1 == chunk_plan.size());
       const bool emit_logits_here = (is_last_chunk && (count - total_batched) == 0 && compute_logits);
       const int ple_bank_idx = async_double_buf ? int(ci & 1u) : 0;
 
+      if (profile) reset_pf_prof();
       const double t0 = profile ? now_us() : 0.0;
 
-      std::vector<int32_t> ple_wins(size_t(L) * 3);
-      std::vector<int> img_row_idx(size_t(L), -1);
-      std::vector<float> chunk_cos_f32(size_t(L) * kRopeDim);
-      std::vector<float> chunk_sin_f32(size_t(L) * kRopeDim);
+      std::vector<int32_t> ple_wins(size_t(vL) * 3);
+      std::vector<int> img_row_idx(size_t(vL), -1);
+      std::vector<float> chunk_cos_f32(size_t(vL) * kRopeDim);
+      std::vector<float> chunk_sin_f32(size_t(vL) * kRopeDim);
       uint16_t* cos_p = static_cast<uint16_t*>(pf_cos_packed_vaddr);
       uint16_t* sin_p = static_cast<uint16_t*>(pf_sin_packed_vaddr);
-      for (int i = 0; i < L; ++i) {
+      for (int i = 0; i < vL; ++i) {
         const int32_t t = token_ids[done + i];
         if (t < 0 || t >= kVocab) return false;
         const int32_t prev_t = ple_prev[1];
@@ -4497,11 +4938,11 @@ struct FastEngine {
           merge_batch_ple_delta(bg_pf_delta, bg_pf_n);
         } else {
           BatchPleDelta d{};
-          if (!fill_ple_batch_direct(ple_wins.data(), L, pf_ple_p, fg_ple_io, &d)) return false;
-          merge_batch_ple_delta(d, L);
+          if (!fill_ple_batch_direct(ple_wins.data(), vL, pf_ple_p, fg_ple_io, &d)) return false;
+          merge_batch_ple_delta(d, vL);
         }
         uint16_t tmp_emb[kHidden];
-        for (int i = 0; i < L; ++i) {
+        for (int i = 0; i < vL; ++i) {
           if (img_row_idx[i] >= 0) {
             const float* row_f = image_embeds + size_t(img_row_idx[i]) * kHidden;
             for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
@@ -4533,24 +4974,24 @@ struct FastEngine {
             tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
           }
         };
-        const int n_threads = std::min(4, std::max(1, L / 16));
+        const int n_threads = std::min(4, std::max(1, vL / 16));
         if (n_threads <= 1) {
-          worker(0, L);
+          worker(0, vL);
         } else {
           std::vector<std::thread> pool;
           pool.reserve(size_t(n_threads - 1));
-          const int step = (L + n_threads - 1) / n_threads;
+          const int step = (vL + n_threads - 1) / n_threads;
           for (int ti = 1; ti < n_threads; ++ti) {
             int lo = ti * step;
-            int hi = std::min(L, lo + step);
+            int hi = std::min(vL, lo + step);
             if (lo < hi) pool.emplace_back(worker, lo, hi);
           }
-          worker(0, std::min(L, step));
+          worker(0, std::min(vL, step));
           for (auto& th : pool) th.join();
         }
         ple_stats.last_prefill_ple_us = now_us() - t_pf_ple0;
-        ple_stats.prefill_tokens += static_cast<uint64_t>(L);
-        const uint64_t tot_lk = static_cast<uint64_t>(L) * ple_hdr.num_heads;
+        ple_stats.prefill_tokens += static_cast<uint64_t>(vL);
+        const uint64_t tot_lk = static_cast<uint64_t>(vL) * ple_hdr.num_heads;
         ple_stats.lookups += tot_lk;
         ple_stats.hits += tot_lk;
         ple_stats.bigram_lookups += tot_lk / 2u;
@@ -4558,22 +4999,29 @@ struct FastEngine {
         ple_stats.trigram_lookups += tot_lk / 2u;
         ple_stats.trigram_hits += tot_lk / 2u;
       }
+      if (vL < L) {
+        const size_t pad_rows = size_t(L - vL);
+        std::memset(pf_res_p + size_t(vL) * kResDim, 0, pad_rows * kResDim * 2);
+        std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        std::memset(cos_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
+        std::memset(sin_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
+      }
       cpu_dsb_sy();
 
       const double t1 = profile ? now_us() : 0.0;
 
       if (async_double_buf && !is_last_chunk) {
-        const int next_done = done + L;
-        const int next_L = chunk_plan[ci + 1];
+        const int next_done = done + vL;
+        const int next_vL = chunk_plan[ci + 1].valid_L;
         const int next_bank = 1 - ple_bank_idx;
         const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
         uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
         bg_pf_ok = true;
         bg_pf_delta = BatchPleDelta{};
-        bg_pf_n = next_L;
+        bg_pf_n = next_vL;
         bg_pf_active = true;
-        bg_pf_th = std::thread([this, next_wins, next_L, next_dst, &bg_pf_ok, &bg_pf_delta]() {
-          bg_pf_ok = fill_ple_batch_direct(next_wins, next_L, next_dst, bg_ple_io, &bg_pf_delta);
+        bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
+          bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
         });
       }
 
@@ -4588,12 +5036,12 @@ struct FastEngine {
       for (int s = 0; s < kNumStages; ++s) {
         for (int j = 0; j < kLinearPerStage; ++j) {
           const int lid = s * 4 + j;
-          if (!launch_pf_lin_layer(lid, pf_st, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
+          if (!launch_pf_lin_layer(lid, pf_st, vL, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
             return false;
           }
           std::swap(res_cur, res_alt);
         }
-        if (!launch_pf_attn_qsa(s, pf_st, length, L, chunk_cos_f32.data(), chunk_sin_f32.data(),
+        if (!launch_pf_attn_qsa(s, pf_st, length, L, vL, chunk_cos_f32.data(), chunk_sin_f32.data(),
                                 res_cur, res_alt)) {
           return false;
         }
@@ -4602,23 +5050,39 @@ struct FastEngine {
       }
 
       if (emit_logits_here) {
-        bm_device_mem_t last_res = view_mem(res_cur, size_t(L - 1) * kResDim * 2, kResDim * 2);
+        const double tlm0 = profile ? now_us() : 0.0;
+        bm_device_mem_t last_res = view_mem(res_cur, size_t(vL - 1) * kResDim * 2, kResDim * 2);
         if (!launch_lm_head(last_res) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (profile) prof_pf_lm_us += (now_us() - tlm0);
       }
 
       conv_bank = cb_out;
       ple_bank = pb_out;
-      length += L;
+      length += vL;
       host_kv_len = length;
       host_hist_synced = length;
       hist_base = length;
       qsa_groups_done = length / kQsaGroup;
-      done += L;
+      done += vL;
 
       if (profile) {
         const double t2 = now_us();
-        std::fprintf(stderr, "[q4f-prof] batched_qsa L=%d pos=%d front_us=%.1f tpu_us=%.1f tot_us=%.1f\n",
-                     L, length - L, t1 - t0, t2 - t1, t2 - t0);
+        std::fprintf(stderr,
+                     "[q4f-prof] batched_qsa valid_L=%d pad_L=%d pos=%d front_ms=%.2f tpu_ms=%.2f tot_ms=%.2f | "
+                     "ops(pre=%.2f gdn=%.2f tail=%.2f attn_pre=%.2f qsa_grp=%.2f qsa_sc=%.2f qsa_gath=%.2f fa=%.2f mid=%.2f hc=%.2f lm=%.2f ms) | "
+                     "moe(calls=%d waves=%d 2x=%d 1x=%d sync_mid=%.2f inv_mid=%.2f plan=%.2f g0=%.2f "
+                     "pipe_sync=%.2f pipe_cpu=%.2f scat_last=%.2f cvt=%.2f ms)\n",
+                     vL, L, length - vL,
+                     (t1 - t0) / 1e3, (t2 - t1) / 1e3, (t2 - t0) / 1e3,
+                     prof_pf_pre_us / 1e3, prof_pf_gdn_us / 1e3, prof_pf_tail_us / 1e3,
+                     prof_pf_attn_pre_us / 1e3, prof_pf_qsa_grp_us / 1e3, prof_pf_qsa_sc_us / 1e3,
+                     prof_pf_qsa_gath_us / 1e3, prof_pf_fa_us / 1e3, prof_pf_mid_us / 1e3,
+                     prof_pf_hc_us / 1e3, prof_pf_lm_us / 1e3,
+                     prof_moe_calls, prof_moe_waves, prof_moe_2x_jobs, prof_moe_1x_jobs,
+                     prof_moe_sync_mid_us / 1e3, prof_moe_inv_mid_us / 1e3, prof_moe_plan_us / 1e3,
+                     prof_moe_gather0_us / 1e3, prof_moe_pipe_sync_us / 1e3, prof_moe_pipe_cpu_us / 1e3,
+                     prof_moe_scatter_last_us / 1e3, prof_moe_cvt_us / 1e3);
+        reset_pf_prof();
       }
     }
 
@@ -5866,7 +6330,8 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
   e->capacity = capacity;
   e->trace = (std::getenv("CV84X6_Q4F_TRACE") != nullptr && std::getenv("CV84X6_Q4F_TRACE")[0] == '1');
   e->sync_each = (std::getenv("CV84X6_Q4F_SYNC_STEP") != nullptr && std::getenv("CV84X6_Q4F_SYNC_STEP")[0] == '1');
-  e->profile = (std::getenv("CV84X6_Q4F_PROFILE") != nullptr && std::getenv("CV84X6_Q4F_PROFILE")[0] == '1');
+  e->profile_ops = (std::getenv("CV84X6_Q4F_PROFILE_OPS") != nullptr && std::getenv("CV84X6_Q4F_PROFILE_OPS")[0] == '1');
+  e->profile = e->profile_ops || (std::getenv("CV84X6_Q4F_PROFILE") != nullptr && std::getenv("CV84X6_Q4F_PROFILE")[0] == '1');
   if (bm_dev_request(&e->dev, dev_id) != BM_SUCCESS) return nullptr;
   e->rt = bmrt_create(e->dev);
   if (!e->rt) return nullptr;
@@ -6518,6 +6983,14 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       ok &= e->alloc_mapped(&e->pf_tk_idx_buf, &e->pf_tk_idx_vaddr, maxL * 8 * 4, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_tk_w_buf, &e->pf_tk_w_vaddr, maxL * 8 * 4, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_moe_acc_buf, &e->pf_moe_acc_vaddr, maxL * kHidden * 2, /*cached=*/false);
+      if (ok) {
+        // Zero-init once at open so skipped padding rows [valid_L .. pad_L) are strictly finite BF16 (never NaN/Inf).
+        std::memset(e->pf_moe_acc_vaddr, 0, maxL * kHidden * 2);
+        cpu_dsb_sy();
+        std::vector<uint8_t> z_core(maxL * 32 * 128 * 2, 0);
+        ok &= (bm_memcpy_s2d_partial(e->dev, e->pf_gdn_core_buf, z_core.data(),
+                                     static_cast<unsigned int>(z_core.size())) == BM_SUCCESS);
+      }
       if (e->use_expert_mlp_moe) {
         const size_t bank_bytes = size_t(FastEngine::kExpBankRows) * kHidden * 2;
         for (int bk = 0; bk < 2; ++bk) {
@@ -6549,15 +7022,22 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       ok &= e->alloc(&e->pf_gate_buf, size_t(e->pf_max_len) * 4096 * 2);
       ok &= e->alloc(&e->pf_ainj_buf, size_t(e->pf_max_len) * 4 * 2);
       ok &= e->alloc(&e->pf_fa_out_buf, size_t(e->pf_max_len) * 4096 * 2);
+      if (ok) {
+        std::vector<uint8_t> z_fa(size_t(e->pf_max_len) * 4096 * 2, 0);
+        ok &= (bm_memcpy_s2d_partial(e->dev, e->pf_fa_out_buf, z_fa.data(),
+                                     static_cast<unsigned int>(z_fa.size())) == BM_SUCCESS);
+      }
       const size_t fa_mask_elem = (e->pf_fa_net->input_dtypes[3] == BM_FLOAT32) ? 4u : 2u;
       ok &= e->alloc_mapped(&e->pf_fa_mask_buf, &e->pf_fa_mask_vaddr,
                             size_t(e->pf_fa_max_mq) * e->pf_fa_max_mk * fa_mask_elem, /*cached=*/false);
     }
-    if (e->has_batched_qsa) {
-      const int g_bn = e->qsa_group_batch_len;
+    if (e->has_batched_qsa || e->use_decoupled_pf) {
       ok &= e->alloc_mapped(&e->pf_mixed_tmp_buf, &e->pf_mixed_tmp_vaddr, size_t(e->pf_max_len) * kHidden * 2, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_k_tmp_buf, &e->pf_k_tmp_vaddr, size_t(e->pf_max_len) * kKvRowBytes, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_v_tmp_buf, &e->pf_v_tmp_vaddr, size_t(e->pf_max_len) * kKvRowBytes, /*cached=*/true);
+    }
+    if (e->has_batched_qsa) {
+      const int g_bn = e->qsa_group_batch_len;
       ok &= e->alloc_mapped(&e->pf_qsa_h_buf, &e->pf_qsa_h_vaddr, size_t(g_bn) * kHidden * 4, /*cached=*/false);
       ok &= e->alloc_mapped(&e->pf_qsa_cos_buf, &e->pf_qsa_cos_vaddr, size_t(g_bn) * kRopeDim * 4, /*cached=*/false);
       ok &= e->alloc_mapped(&e->pf_qsa_sin_buf, &e->pf_qsa_sin_vaddr, size_t(g_bn) * kRopeDim * 4, /*cached=*/false);

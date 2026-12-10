@@ -1197,7 +1197,8 @@ void test_engine_decoupled_prefill_and_cap16_moe() {
   ::rmdir(dir.c_str());
 }
 
-void populate_137_expert_mlp_prefill_nets(FakeNetHolder& h, int kv_win, int qsa_groups) {
+void populate_137_expert_mlp_prefill_nets(FakeNetHolder& h, int kv_win, int qsa_groups,
+                                          bool include_1024 = false) {
   fake_bm::coeff_infos.clear();
   for (int s = 0; s < 10; ++s) {
     const std::string sname = "qwen4_stage_" + std::to_string(s);
@@ -1236,7 +1237,8 @@ void populate_137_expert_mlp_prefill_nets(FakeNetHolder& h, int kv_win, int qsa_
       push("tpu.Mlp.10", 0x1A000000ULL, 256u * 4u * 2048u * 2u);
     }
   }
-  const std::vector<int> pf_lens = {4, 16, 64, 256, 512, 2048};
+  std::vector<int> pf_lens = {4, 16, 64, 256, 512, 2048};
+  if (include_1024) pf_lens = {4, 16, 64, 256, 512, 1024, 2048};
   for (int lid = 0; lid < 40; ++lid) {
     const bool is_attn = (lid % 4 == 3);
     const bool has_ple = (lid == 1);
@@ -1324,12 +1326,17 @@ void populate_137_expert_mlp_prefill_nets(FakeNetHolder& h, int kv_win, int qsa_
               {{{1, 4, 4096}}, {{1, 16, 4096}}, {{1, 64, 4096}}, {{1, 256, 4096}}, {{1, 512, 4096}}},
               {BM_BFLOAT16});
   h.add_multi("qwen4_qsa_score",
-              {{{4, 4, 128}, {1024, 128}}, {{4, 4, 128}, {4096, 128}},
-               {{16, 4, 128}, {1024, 128}}, {{16, 4, 128}, {4096, 128}},
-               {{64, 4, 128}, {1024, 128}}, {{64, 4, 128}, {4096, 128}},
-               {{256, 4, 128}, {1024, 128}}, {{256, 4, 128}, {4096, 128}}},
+              {{{4, 4, 128}, {1024, 128}}, {{4, 4, 128}, {4096, 128}}, {{4, 4, 128}, {32768, 128}},
+               {{16, 4, 128}, {1024, 128}}, {{16, 4, 128}, {4096, 128}}, {{16, 4, 128}, {32768, 128}},
+               {{64, 4, 128}, {1024, 128}}, {{64, 4, 128}, {4096, 128}}, {{64, 4, 128}, {32768, 128}},
+               {{256, 4, 128}, {1024, 128}}, {{256, 4, 128}, {2048, 128}},
+               {{256, 4, 128}, {4096, 128}}, {{256, 4, 128}, {8192, 128}},
+               {{256, 4, 128}, {16384, 128}}, {{256, 4, 128}, {32768, 128}}},
               {BM_FLOAT32, BM_FLOAT32},
-              {{{1024}}, {{4096}}, {{1024}}, {{4096}}, {{1024}}, {{4096}}, {{1024}}, {{4096}}},
+              {{{1024}}, {{4096}}, {{32768}},
+               {{1024}}, {{4096}}, {{32768}},
+               {{1024}}, {{4096}}, {{32768}},
+               {{1024}}, {{2048}}, {{4096}}, {{8192}}, {{16384}}, {{32768}}},
               {BM_FLOAT32});
   for (int s = 0; s < 10; ++s) {
     h.add_multi("qsa_group_" + std::to_string(s * 4 + 3),
@@ -1403,6 +1410,400 @@ void test_engine_expert_mlp_prefill_and_zero_tail_qsa() {
   ::rmdir(dir.c_str());
 }
 
+// Helper: install poison router expert IDs (248..255) on padding rows [valid_L .. pad_L)
+// and clean expert IDs (0..7) on valid rows [0 .. valid_L) for every qwen4_pf_L*_mid launch.
+void install_poison_pad_router_hook(int expected_valid_L) {
+  fake_bm::on_launch = [expected_valid_L](const char* net_name,
+                                          const bm_tensor_t*, int,
+                                          bm_tensor_t* outs, int out_num) {
+    std::string s(net_name ? net_name : "");
+    if (s.rfind("qwen4_pf_L", 0) != 0 || s.find("_mid") == std::string::npos || out_num < 5) return;
+    const int L = outs[3].shape.dims[1];
+    auto* idx_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[3].device_mem.u.device.device_addr));
+    auto* w_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr));
+    if (!idx_p || !w_p) return;
+    auto to_bf16 = [](float f) -> uint16_t {
+      uint32_t u;
+      std::memcpy(&u, &f, 4);
+      return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    const uint16_t w_good = to_bf16(0.125f);
+    const uint16_t w_bad = to_bf16(1.0f);
+    for (int t = 0; t < L; ++t) {
+      const bool is_pad = (t >= expected_valid_L);
+      for (int k = 0; k < 8; ++k) {
+        idx_p[size_t(t) * 8 + k] = to_bf16(float(is_pad ? (248 + k) : k));
+        w_p[size_t(t) * 8 + k] = is_pad ? w_bad : w_good;
+      }
+    }
+  };
+}
+
+// Helper: verify no qwen4_pf_expert_mlp(_2x) launch touched any poison expert (e >= 248).
+int count_poison_expert_launches() {
+  constexpr uint64_t kLayerStride = 0x20000000ULL;
+  constexpr uint64_t kGwStride = 512u * 1024u;
+  int poison = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net != "qwen4_pf_expert_mlp" && l.net != "qwen4_pf_expert_mlp_2x") continue;
+    const int slots = (l.net == "qwen4_pf_expert_mlp_2x") ? 2 : 1;
+    for (int k = 0; k < slots; ++k) {
+      const size_t gw_idx = size_t(k * 7 + 1);
+      if (gw_idx >= l.in_addrs.size()) continue;
+      const uint64_t addr = l.in_addrs[gw_idx];
+      if (addr < 0x200000000ULL) continue;
+      const uint64_t off_in_layer = (addr - 0x200000000ULL) % kLayerStride;
+      const int exp_id = static_cast<int>(off_in_layer / kGwStride);
+      if (exp_id >= 248) ++poison;
+    }
+  }
+  return poison;
+}
+
+void test_engine_pad_single_causal_guardrails_and_1024() {
+  char tmpl[] = "/tmp/q4f_pad1_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for pad single causal");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_1024.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::unsetenv("CV_Q4F_PF_PAD_SINGLE");
+  ::unsetenv("CV_Q4F_PF_SKIP_1024");
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 40960);
+  CHECK(h != nullptr, "cv_q4f_open succeeds for 137-net with L=1024 stage");
+  CHECK(cv_q4f_net_count(h) == 137, "137-net count preserved with L=1024 stage");
+  CHECK(fake_bm::unaligned_mmap_errors == 0, "all ION mmaps 4KB aligned");
+
+  // Case 1A: Cold valid_L=900 with default Pad Single-Chunk ON -> 1 single L=1024 chunk!
+  fake_bm::launches.clear();
+  fake_bm::d2d_ops.clear();
+  cv_q4f_ple_stats_reset(h);
+  install_poison_pad_router_hook(900);
+  std::vector<int32_t> toks900(900);
+  for (int i = 0; i < 900; ++i) toks900[i] = 10 + (i % 64);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, toks900.data(), 900, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Pad single causal 900 succeeds");
+  CHECK(cv_q4f_length(h) == 900, "length == 900 after padded single-chunk prefill");
+  CvQ4fPleStats st{};
+  cv_q4f_ple_stats(h, &st);
+  CHECK(st.prefill_tokens == 900, "PLE prefill_tokens counts only valid_L=900 (not pad_L=1024)");
+
+  int l0_pre_1024 = 0, l0_pre_tail4 = 0, l1_pre_1024 = 0, l1_pre_tail16 = 0;
+  int total_gdn_toks = 0;
+  int fa_launches = 0;
+  int fa_mask_leaks = 0;
+  unsigned long long l0_res_base = 0, l0_tail_res = 0, l1_res_base = 0, l1_tail_res = 0;
+  unsigned long long last_hc_out = 0, lm_in_addr = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre") {
+      int L = l.in_dims[0][1];
+      if (L == 1024) {
+        ++l0_pre_1024;
+        l0_res_base = l.in_addrs[0];
+      } else if (L == 4) {
+        ++l0_pre_tail4;
+        l0_tail_res = l.in_addrs[0];
+      }
+    } else if (l.net == "qwen4_pf_L1_pre") {
+      int L = l.in_dims[0][1];
+      if (L == 1024) {
+        ++l1_pre_1024;
+        l1_res_base = l.in_addrs[0];
+      } else if (L == 16) {
+        ++l1_pre_tail16;
+        l1_tail_res = l.in_addrs[0];
+      }
+    } else if (l.net == "qwen4_pf_gdn") {
+      total_gdn_toks += l.in_dims[0][1];
+    } else if (l.net == "qwen4_pf_fa") {
+      ++fa_launches;
+      CHECK(l.has_mask, "fake_bm captured qwen4_pf_fa mask");
+      for (size_t r = 0; r < l.mask_visible.size(); ++r) {
+        for (size_t c = 900; c < l.mask_visible[r].size(); ++c) {
+          if (l.mask_visible[r][c] != 0) ++fa_mask_leaks;
+        }
+      }
+    } else if (l.net == "qwen4_pf_hc_add") {
+      last_hc_out = l.out_addrs[0];
+    } else if (l.net == "qwen4_lm_head") {
+      lm_in_addr = l.in_addrs[0];
+    }
+  }
+  CHECK(l0_pre_1024 == 1 && l0_pre_tail4 == 1,
+        "Cold 900 runs 1x L=1024 + 1x L=4 tail-state fixup on L0");
+  CHECK(l1_pre_1024 == 1 && l1_pre_tail16 == 1,
+        "Cold 900 runs 1x L=1024 + 1x L=16 PLE+conv tail-state fixup on L1");
+  CHECK(l0_tail_res == l0_res_base + size_t(900 - 4) * 8192u * 2u,
+        "L0 tail-state fixup reads exact [valid_L-4 .. valid_L) rows");
+  CHECK(l1_tail_res == l1_res_base + size_t(900 - 16) * 8192u * 2u,
+        "L1 tail-state fixup reads exact [valid_L-16 .. valid_L) rows");
+  CHECK(total_gdn_toks == 30 * 900,
+        "Guardrail A: GDN processes strictly valid_L=900 tokens per linear layer (30x900), 0 padding");
+  CHECK(fa_launches == 10 * 2 && fa_mask_leaks == 0,
+        "Guardrail B: FA runs 2x512 slices/layer and strictly masks all cols >= valid_L=900");
+  int kv_d2d_exact = 0, mx_d2d_exact = 0;
+  for (const auto& op : fake_bm::d2d_ops) {
+    if (op.size == size_t(900) * 1024u) ++kv_d2d_exact;
+    else if (op.size == size_t(900) * 4096u) ++mx_d2d_exact;
+  }
+  CHECK(kv_d2d_exact == 20 && mx_d2d_exact == 10,
+        "Guardrail B: causal D2D writes strictly valid_L=900 rows to hk/hv/dev_mixed_hist (0 past 900)");
+  CHECK(count_poison_expert_launches() == 0,
+        "Guardrail C: MoE skips all padding rows [900..1024) (0 poison expert 248..255 launches)");
+  CHECK(lm_in_addr == last_hc_out + size_t(899) * 8192u * 2u,
+        "lm_head reads exact token valid_L-1 (899), not pad_L-1 (1023)");
+
+  // Case 1B: CV_Q4F_PF_PAD_SINGLE=0 + CV_Q4F_PF_SKIP_1024=1 -> legacy greedy 512+256+64+64+4 (5 chunks)
+  fake_bm::on_launch = nullptr;
+  CHECK(cv_q4f_reset(h), "reset before PAD_SINGLE=0");
+  ::setenv("CV_Q4F_PF_PAD_SINGLE", "0", 1);
+  ::setenv("CV_Q4F_PF_SKIP_1024", "1", 1);
+  fake_bm::launches.clear();
+  CHECK(cv_q4f_append(h, toks900.data(), 900, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Greedy PAD_SINGLE=0 + SKIP_1024=1 on 900 succeeds");
+  std::vector<int> greedy_l0_lens;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre") greedy_l0_lens.push_back(l.in_dims[0][1]);
+  }
+  CHECK(greedy_l0_lens == std::vector<int>({512, 256, 64, 64, 4}),
+        "PAD_SINGLE=0 + SKIP_1024=1 falls back to exact greedy 5-chunk split");
+
+  // Case 1C: Guardrail D cost model — 1028 splits (1024+4), 1500 pads single-chunk (1500->2048)
+  ::unsetenv("CV_Q4F_PF_PAD_SINGLE");
+  ::unsetenv("CV_Q4F_PF_SKIP_1024");
+  CHECK(cv_q4f_reset(h), "reset before 1028 threshold test");
+  fake_bm::launches.clear();
+  std::vector<int32_t> toks1028(1028, 42);
+  CHECK(cv_q4f_append(h, toks1028.data(), 1028, nullptr, nullptr, 0, &next_tok, nullptr),
+        "1028-token prefill succeeds");
+  std::vector<int> l0_1028;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre") l0_1028.push_back(l.in_dims[0][1]);
+  }
+  CHECK(l0_1028 == std::vector<int>({1024, 4}),
+        "Guardrail D: 1028 splits cleanly into 1024+4 instead of wastefully padding to 2048");
+
+  CHECK(cv_q4f_reset(h), "reset before 1500 pad test");
+  fake_bm::launches.clear();
+  install_poison_pad_router_hook(1500);
+  std::vector<int32_t> toks1500(1500, 42);
+  CHECK(cv_q4f_append(h, toks1500.data(), 1500, nullptr, nullptr, 0, &next_tok, nullptr),
+        "1500-token padded single-chunk prefill succeeds");
+  int l0_1500_2048 = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 2048) ++l0_1500_2048;
+  }
+  CHECK(l0_1500_2048 == 1 && count_poison_expert_launches() == 0,
+        "Guardrail D+C: 1500 runs as 1 single L=2048 padded chunk with 0 poison experts");
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "Pad single causal close cleans all ION buffers");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_pad_single_cross_2k_and_qsa_continuation() {
+  char tmpl[] = "/tmp/q4f_pad2_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for pad single QSA");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_1024_qsa.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::unsetenv("CV_Q4F_PF_PAD_SINGLE");
+  ::unsetenv("CV_Q4F_PF_SKIP_1024");
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 40960);
+  CHECK(h != nullptr, "cv_q4f_open succeeds for QSA pad continuation test");
+
+  // Case 2A: Short prefix pos=100 then extend Delta=1948 (reaches pos=2048 in 1 single padded 2048 chunk!)
+  std::vector<int32_t> pfx100(100, 15);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, pfx100.data(), 100, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Prefix pos=100 succeeds");
+  CHECK(cv_q4f_length(h) == 100, "length == 100");
+
+  fake_bm::launches.clear();
+  fake_bm::d2d_ops.clear();
+  install_poison_pad_router_hook(1948);
+  std::vector<int32_t> ext1948(1948, 25);
+  CHECK(cv_q4f_append(h, ext1948.data(), 1948, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Cross-2K extend pos=100 + Delta=1948 succeeds");
+  CHECK(cv_q4f_length(h) == 2048, "length == 2048 after pos=100 + 1948");
+  int l0_2048 = 0, gdn_sum = 0, fa_leaks = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 2048) ++l0_2048;
+    else if (l.net == "qwen4_pf_gdn") gdn_sum += l.in_dims[0][1];
+    else if (l.net == "qwen4_pf_fa") {
+      for (size_t r = 0; r < l.mask_visible.size(); ++r) {
+        for (size_t c = 2048; c < l.mask_visible[r].size(); ++c) {
+          if (l.mask_visible[r][c] != 0) ++fa_leaks;
+        }
+      }
+    }
+  }
+  CHECK(l0_2048 == 1, "Guardrail D: pos=100 + Delta=1948 executes in 1 single padded L=2048 chunk");
+  CHECK(gdn_sum == 30 * 1948, "Guardrail A: cross-2K GDN runs strictly 1948 tokens/layer");
+  CHECK(fa_leaks == 0 && count_poison_expert_launches() == 0,
+        "Guardrail B+C: cross-2K FA blocks cols >= 2048 and MoE skips [1948..2048)");
+
+  // Case 2B: Extend to pos=6144 (2x2048), then QSA extend Delta=48 (single padded 64) & Delta=900 (single padded 1024)
+  fake_bm::on_launch = nullptr;
+  std::vector<int32_t> ext4096(4096, 30);
+  CHECK(cv_q4f_append(h, ext4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Extend to pos=6144 succeeds");
+  CHECK(cv_q4f_length(h) == 6144, "length == 6144");
+
+  // QSA Delta=48 -> 1 single padded L=64 chunk
+  fake_bm::launches.clear();
+  install_poison_pad_router_hook(48);
+  std::vector<int32_t> ext48(48, 35);
+  CHECK(cv_q4f_append(h, ext48.data(), 48, nullptr, nullptr, 0, &next_tok, nullptr),
+        "QSA pos=6144 + Delta=48 succeeds");
+  CHECK(cv_q4f_length(h) == 6192, "length == 6192");
+  int q48_l0_64 = 0, q48_gdn = 0, q48_grp_toks = 0, q48_fa_leaks = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 64) ++q48_l0_64;
+    else if (l.net == "qwen4_pf_gdn") q48_gdn += l.in_dims[0][1];
+    else if (l.net.rfind("qsa_group_", 0) == 0) q48_grp_toks += l.in_dims[0][0];
+    else if (l.net == "qwen4_pf_fa") {
+      for (size_t r = 0; r < l.mask_visible.size(); ++r) {
+        for (size_t c = 2048 + 48; c < l.mask_visible[r].size(); ++c) {
+          if (l.mask_visible[r][c] != 0) ++q48_fa_leaks;
+        }
+      }
+    }
+  }
+  CHECK(q48_l0_64 == 1 && q48_gdn == 30 * 48,
+        "QSA Delta=48 runs 1 single padded L=64 chunk with GDN strictly 48 tokens/layer");
+  CHECK(q48_grp_toks == 10 * 48 && q48_fa_leaks == 0 && count_poison_expert_launches() == 0,
+        "Guardrail B+C: QSA Delta=48 archives strictly 48 tokens, masks >= 2048+48, skips MoE pad rows");
+
+  // QSA Delta=900 -> 1 single padded L=1024 chunk (3x256 + 132 tail in mq=256)
+  fake_bm::launches.clear();
+  install_poison_pad_router_hook(900);
+  std::vector<int32_t> ext900(900, 40);
+  CHECK(cv_q4f_append(h, ext900.data(), 900, nullptr, nullptr, 0, &next_tok, nullptr),
+        "QSA pos=6192 + Delta=900 succeeds");
+  CHECK(cv_q4f_length(h) == 7092, "length == 7092");
+  int q900_l0_1024 = 0, q900_gdn = 0, q900_grp_toks = 0, q900_fa_cnt = 0, q900_tail_leaks = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 1024) ++q900_l0_1024;
+    else if (l.net == "qwen4_pf_gdn") q900_gdn += l.in_dims[0][1];
+    else if (l.net.rfind("qsa_group_", 0) == 0) q900_grp_toks += l.in_dims[0][0];
+    else if (l.net == "qwen4_pf_fa") {
+      ++q900_fa_cnt;
+      if ((q900_fa_cnt % 4) == 0) {
+        for (size_t r = 0; r < l.mask_visible.size(); ++r) {
+          for (size_t c = 2048 + 132; c < l.mask_visible[r].size(); ++c) {
+            if (l.mask_visible[r][c] != 0) ++q900_tail_leaks;
+          }
+        }
+      }
+    }
+  }
+  CHECK(q900_l0_1024 == 1 && q900_gdn == 30 * 900,
+        "QSA Delta=900 runs 1 single padded L=1024 chunk with GDN strictly 900 tokens/layer");
+  CHECK(q900_grp_toks == 10 * 900 && q900_fa_cnt == 10 * 4 && q900_tail_leaks == 0 &&
+            count_poison_expert_launches() == 0,
+        "Guardrail B+C: QSA Delta=900 archives strictly 900 tokens, masks tail cols >= 2048+132, 0 poison experts");
+
+  // Case 2C: Subsequent 1-token QSA decode works cleanly
+  fake_bm::on_launch = nullptr;
+  int32_t dec_tok = 55;
+  CHECK(cv_q4f_append(h, &dec_tok, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "1-token QSA decode after padded QSA continuation succeeds");
+  CHECK(cv_q4f_length(h) == 7093, "length == 7093");
+
+  // Case 2D: Reset -> pos=100 + Delta=12000 cross-2K full flow (1 causal 1948->2048 + 5 QSA chunks)
+  CHECK(cv_q4f_reset(h), "reset before pos=100 + Delta=12000");
+  CHECK(cv_q4f_append(h, pfx100.data(), 100, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Prefix pos=100 for 12K test succeeds");
+  fake_bm::launches.clear();
+  std::vector<int32_t> ext12k(12000, 45);
+  CHECK(cv_q4f_append(h, ext12k.data(), 12000, nullptr, nullptr, 0, &next_tok, nullptr),
+        "pos=100 + Delta=12000 succeeds");
+  CHECK(cv_q4f_length(h) == 12100, "length == 12100");
+  int l0_2048_12k = 0, stage0_12k = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 2048) ++l0_2048_12k;
+    else if (l.net == "qwen4_stage_0") ++stage0_12k;
+  }
+  CHECK(l0_2048_12k == 6 && stage0_12k == 0,
+        "pos=100 + Delta=12000 executes in 6 L=2048 chunks (1 causal 1948->2048 + 4x2048 + 1860->2048) with 0 seq fallback");
+
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "Pad single QSA close cleans all ION buffers");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_pad_single_legacy_bmodel_without_1024() {
+  char tmpl[] = "/tmp/q4f_pad3_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for legacy non-1024 compat");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_no1024.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_137_expert_mlp_prefill_nets(nets, 2304, 4096, /*include_1024=*/false);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::unsetenv("CV_Q4F_PF_PAD_SINGLE");
+  ::unsetenv("CV_Q4F_PF_SKIP_1024");
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "Backwards compat: cv_q4f_open succeeds for legacy 137-net without L=1024");
+  fake_bm::launches.clear();
+  install_poison_pad_router_hook(900);
+  std::vector<int32_t> toks900(900, 50);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, toks900.data(), 900, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Legacy non-1024 BModel pads 900 -> 2048 cleanly");
+  CHECK(cv_q4f_length(h) == 900, "Legacy non-1024 length == 900");
+  int l0_2048 = 0, gdn_sum = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 2048) ++l0_2048;
+    else if (l.net == "qwen4_pf_gdn") gdn_sum += l.in_dims[0][1];
+  }
+  CHECK(l0_2048 == 1 && gdn_sum == 30 * 900 && count_poison_expert_launches() == 0,
+        "Legacy non-1024 BModel uses 1 single L=2048 chunk, GDN=900, 0 poison experts");
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "Legacy non-1024 close cleans all ION buffers");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1418,6 +1819,9 @@ int main() {
   test_engine_batched_prefill_gate1_and_gate2();
   test_engine_decoupled_prefill_and_cap16_moe();
   test_engine_expert_mlp_prefill_and_zero_tail_qsa();
+  test_engine_pad_single_causal_guardrails_and_1024();
+  test_engine_pad_single_cross_2k_and_qsa_continuation();
+  test_engine_pad_single_legacy_bmodel_without_1024();
   std::printf("test_qwen4_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
