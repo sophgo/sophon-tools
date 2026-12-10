@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## Qwen4 eMMC INT4 异步预读与 2K-16K 批处理 Prefill 同步（ebf69951，未发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`ebf699519eaef1c0e53269eda46f7077d3f2fc13` 的完整 `native/` 目录，
+子树为 `60786c21be63cfa367a3ca52f5b66e66b7305d90`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `d4a84c472ffa1066fd78246315015cb7273a240c64ac188279f753b548260530`（1,313,736 字节）。
+
+保留 0.6.50 全部 106 个 C 入口（含 Valen 与 Qwen4），新增 4 个阶段 45 eMMC PLE 统计/缓存入口（共 110 个：`cv_q4f_ple_stats`、`cv_q4f_ple_stats_reset`、`cv_q4f_ple_save_hot_cache`、`cv_q4f_ple_wait_warmup`），零符号删除；宿主机 5 套原生 C++ 单测 1,556/1,556、`test_sophon_tools_build.py` 23/23、`test_qwen4_fused4.py` 7/7 全通过。
+
 ## 0.6.40 Valen 掩码错误返回
 
 源码提交 `f6e19f374eb30b9488b202d3b5ba55c0ed0023ad`。在 10184 的独立目录运行以下命令构建完整库。
