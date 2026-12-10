@@ -324,3 +324,138 @@ def test_qwen4_cpu_ple_51_net_inventory_and_memory_plan(tmp_path, monkeypatch):
     monkeypatch.setenv("CV_Q4F_PLE_MEM", "auto")
     assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=16 << 30) == "host"
     assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=1 << 30) == "ion"
+
+    # eMMC INT4 direct mode: default 2048 MiB row cache + embed_w8.bin in Host RAM, 0 extra ION
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "emmc_direct")
+    monkeypatch.delenv("CV_Q4F_PLE_CACHE_MB", raising=False)
+    plan_direct_def = qwen4_external_memory_plan(bmodel)
+    assert plan_direct_def["mode"] == "emmc_direct"
+    assert plan_direct_def["host_bytes"] == 1024 + 2048 * 1024 * 1024
+    assert plan_direct_def["ion_extra_bytes"] == 0
+
+    monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", "1024")
+    plan_direct_1g = qwen4_external_memory_plan(bmodel)
+    assert plan_direct_1g["host_bytes"] == 1024 + 1024 * 1024 * 1024
+
+    monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", "0")
+    plan_direct_0 = qwen4_external_memory_plan(bmodel)
+    assert plan_direct_0["host_bytes"] == 1024
+
+    # emmc_mmap mode keeps only embed_w8.bin in static host budget
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "emmc_mmap")
+    plan_mmap = qwen4_external_memory_plan(bmodel)
+    assert plan_mmap["mode"] == "emmc_mmap"
+    assert plan_mmap["host_bytes"] == 1024
+    assert plan_mmap["ion_extra_bytes"] == 0
+
+    # Removed experimental mode emmc_mmap_default must be rejected
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "emmc_mmap_default")
+    with pytest.raises(ValueError, match="Unsupported CV_Q4F_PLE_MEM"):
+        effective_ple_mem_mode(manifest, model_dir)
+
+
+def test_persisted_bundle_integrity_stamps_skip_restart_md5_and_catch_tampering(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    from pathlib import Path
+    import app.core.downloader as dl
+
+    models_root = tmp_path / "models"
+    model_dir = models_root / "qwen4-test"
+    model_dir.mkdir(parents=True)
+
+    ple_payload = (0x504C4534).to_bytes(4, "little") + (b"\x11" * 8188) + b"\x22" * 4096
+    emb_payload = (0x454D4238).to_bytes(4, "little") + (b"\x33" * 8188)
+    bmodel_payload = b"BMHD" + (b"\x44" * 12284)
+
+    (model_dir / "ple_w4.bin").write_bytes(ple_payload)
+    (model_dir / "embed_w8.bin").write_bytes(emb_payload)
+    (model_dir / "model.bmodel").write_bytes(bmodel_payload)
+
+    entry = {
+        "id": "qwen4-test",
+        "files": [
+            {
+                "dfss": "x/ple_w4.bin",
+                "install_as": "ple_w4.bin",
+                "size_bytes": len(ple_payload),
+                "md5": hashlib.md5(ple_payload).hexdigest(),
+            },
+            {
+                "dfss": "x/embed_w8.bin",
+                "install_as": "embed_w8.bin",
+                "size_bytes": len(emb_payload),
+                "md5": hashlib.md5(emb_payload).hexdigest(),
+            },
+            {
+                "dfss": "x/model.bmodel",
+                "install_as": "model.bmodel",
+                "size_bytes": len(bmodel_payload),
+                "md5": hashlib.md5(bmodel_payload).hexdigest(),
+            },
+        ],
+    }
+
+    md5_calls = []
+    orig_md5 = dl._md5_file
+
+    def tracked_md5(path, *args, **kwargs):
+        md5_calls.append(Path(path).name)
+        return orig_md5(path, *args, **kwargs)
+
+    monkeypatch.setattr(dl, "_md5_file", tracked_md5)
+
+    # 1) First run hashes all 3 files once and persists .bundle_integrity_v1.json
+    dm1 = dl.DownloadManager(models_root)
+    assert dm1.check_catalog_bundle(entry, model_dir) == ([], [])
+    assert sorted(md5_calls) == ["embed_w8.bin", "model.bmodel", "ple_w4.bin"]
+    assert (model_dir / dl.BUNDLE_INTEGRITY_FILENAME).is_file()
+
+    # 2) Simulated service restart (fresh DownloadManager): 0 full MD5 calls!
+    md5_calls.clear()
+    dm2 = dl.DownloadManager(models_root)
+    assert dm2.check_catalog_bundle(entry, model_dir) == ([], [])
+    assert md5_calls == [], f"expected 0 MD5 calls on restart, got {md5_calls}"
+
+    # 3) Tamper mtime (even with identical content) -> invalidates stamp & triggers full MD5
+    ple_path = model_dir / "ple_w4.bin"
+    st = ple_path.stat()
+    os.utime(ple_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    dm3 = dl.DownloadManager(models_root)
+    assert dm3.check_catalog_bundle(entry, model_dir) == ([], [])
+    assert md5_calls == ["ple_w4.bin"]
+
+    # 4) Tamper header magic ("PLE4" -> "PLE3") while preserving mtime -> rejected!
+    md5_calls.clear()
+    st_before = ple_path.stat()
+    with ple_path.open("r+b") as f:
+        f.seek(0)
+        f.write(b"PLE3")
+    os.utime(ple_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    dm4 = dl.DownloadManager(models_root)
+    assert dm4.check_catalog_bundle(entry, model_dir) == ([], ["ple_w4.bin"])
+
+    # Restore valid ple_w4.bin and re-stamp
+    ple_path.write_bytes(ple_payload)
+    assert dm4.check_catalog_bundle(entry, model_dir) == ([], [])
+
+    # 5) Tamper tail byte while preserving mtime -> rejected!
+    st_before = ple_path.stat()
+    with ple_path.open("r+b") as f:
+        f.seek(-1, os.SEEK_END)
+        b = f.read(1)[0]
+        f.seek(-1, os.SEEK_END)
+        f.write(bytes([b ^ 0xFF]))
+    os.utime(ple_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    dm5 = dl.DownloadManager(models_root)
+    assert dm5.check_catalog_bundle(entry, model_dir) == ([], ["ple_w4.bin"])
+
+    # 6) Size truncation -> rejected without reading entire file
+    ple_path.write_bytes(ple_payload[:-10])
+    dm6 = dl.DownloadManager(models_root)
+    assert dm6.check_catalog_bundle(entry, model_dir) == ([], ["ple_w4.bin"])
+
+    # 7) Missing file -> reported in missing
+    ple_path.unlink()
+    dm7 = dl.DownloadManager(models_root)
+    assert dm7.check_catalog_bundle(entry, model_dir) == (["ple_w4.bin"], [])

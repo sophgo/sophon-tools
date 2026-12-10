@@ -513,4 +513,18 @@ bool bmrt_launch_tensor_ex(void* p_bmrt, const char* net_name,
   return true;
 }
 
+const bm_coeff_info_t* bmrt_get_coeff_info(void* p_bmrt, const char* net_name,
+                                           int stage, int* coeff_num) {
+  (void)p_bmrt;
+  (void)stage;
+  if (!net_name || !coeff_num) return nullptr;
+  auto it = fake_bm::coeff_infos.find(net_name);
+  if (it == fake_bm::coeff_infos.end() || it->second.empty()) {
+    *coeff_num = 0;
+    return nullptr;
+  }
+  *coeff_num = static_cast<int>(it->second.size());
+  return it->second.data();
+}
+
 }  // extern "C"
