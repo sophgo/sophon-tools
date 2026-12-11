@@ -219,9 +219,16 @@ inline void ple_lookup_token_bf16(const PleW4Header& hdr, const uint8_t* const h
                                   int32_t tok, int32_t prev, int32_t older, uint16_t* dst_2048_bf16) {
   uint32_t rows[kPleMaxHeads];
   ple_hash_window(hdr, tok, prev, older, rows);
+  const uint8_t* ptrs[kPleMaxHeads];
   for (uint32_t h = 0; h < hdr.num_heads; ++h) {
-    const uint8_t* row_ptr = head_ptrs[h] + static_cast<size_t>(rows[h]) * hdr.row_stride;
-    ple_unpack_row_bf16(row_ptr, dst_2048_bf16 + h * kPleHeadDim);
+    ptrs[h] = head_ptrs[h] + static_cast<size_t>(rows[h]) * hdr.row_stride;
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptrs[h], 0, 0);
+    __builtin_prefetch(ptrs[h] + 64, 0, 0);
+#endif
+  }
+  for (uint32_t h = 0; h < hdr.num_heads; ++h) {
+    ple_unpack_row_bf16(ptrs[h], dst_2048_bf16 + h * kPleHeadDim);
   }
 }
 

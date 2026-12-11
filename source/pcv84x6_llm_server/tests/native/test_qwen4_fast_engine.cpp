@@ -59,6 +59,12 @@ void cv_q4f_ple_stats(void* handle, CvQ4fPleStats* out_stats);
 void cv_q4f_ple_stats_reset(void* handle);
 bool cv_q4f_ple_save_hot_cache(void* handle, const char* path_opt);
 bool cv_q4f_ple_wait_warmup(void* handle, int timeout_ms);
+int cv_q4f_session_create(void* handle);
+bool cv_q4f_session_destroy(void* handle, int slot_id);
+bool cv_q4f_session_select(void* handle, int slot_id);
+size_t cv_q4f_session_state_bytes(void* handle);
+size_t cv_q4f_kv_bytes_per_token(void* handle);
+size_t cv_q4f_linear_state_bytes(void* handle);
 }
 
 using namespace cv84x6::q4cpu;
@@ -2860,6 +2866,807 @@ void test_engine_o5_emmc_l0_overlap_cross4k_and_qsa_spec() {
   ::rmdir(dir.c_str());
 }
 
+struct FakeP1ScaleBacking {
+  uint64_t gs_addr = 0;
+  uint64_t us_addr = 0;
+  uint64_t ds_addr = 0;
+};
+
+FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 2304,
+                                              int qsa_groups = 16384) {
+  fake_bm::coeff_infos.clear();
+  // Allocate real backing memory in fake_bm heap for gs/us/ds so init_packed_expert_scales() reads real bytes!
+  constexpr unsigned int kScaleBytes = 256u * 16u * 512u * 2u;  // 4 MiB
+  FakeP1ScaleBacking backing;
+  backing.gs_addr = fake_bm::alloc_addr(kScaleBytes);
+  backing.us_addr = fake_bm::alloc_addr(kScaleBytes);
+  backing.ds_addr = fake_bm::alloc_addr(kScaleBytes);
+
+  auto push_layer_coeffs = [&](std::vector<bm_coeff_info_t>& cis, int lid) {
+    const uint64_t base = 0x200000000ULL + uint64_t(lid) * 0x20000000ULL;
+    auto push = [&](const char* path, uint64_t addr, unsigned int sz) {
+      bm_coeff_info_t ci{};
+      std::snprintf(ci.path, sizeof(ci.path), "%s", path);
+      ci.device_mem = bm_mem_from_device(addr, sz);
+      cis.push_back(ci);
+    };
+    push("tpu.Mlp.1", base + 0x00000000ULL, 256u * 512u * 1024u);
+    push("tpu.Mlp.2", backing.gs_addr, kScaleBytes);
+    push("tpu.Mlp.5", base + 0x09000000ULL, 256u * 512u * 1024u);
+    push("tpu.Mlp.6", backing.us_addr, kScaleBytes);
+    push("tpu.Mlp.9", base + 0x12000000ULL, 256u * 2048u * 256u);
+    push("tpu.Mlp.10", backing.ds_addr, kScaleBytes);
+  };
+
+  // 1) Half-layer shifted decode: shift_head + 9x shift_stage_{0..8} + shift_tail (11 nets)
+  {
+    std::vector<std::vector<int>> hins = {
+        {1, 1, 8192}, {3, 4, 8192}, {1, 32, 128, 128}, {1, 32, 128, 128}, {1, 32, 128, 128},
+        {1, 1, 1, 64}, {1, 1, 1, 64}, {1, 1, 2048}, {1, 9, 8192},
+    };
+    std::vector<std::vector<int>> houts = {
+        {1, 1, 8192}, {3, 4, 8192}, {1, 1, 8192}, {1, 1, 2, 256}, {1, 1, 2, 256},
+        {1, 1, 4}, {1, 9, 8192}, {1, 1, 2048},
+    };
+    h.add("qwen4_shift_head", hins, std::vector<bm_data_type_t>(hins.size(), BM_BFLOAT16),
+          houts, std::vector<bm_data_type_t>(houts.size(), BM_BFLOAT16));
+    auto& cis = fake_bm::coeff_infos["qwen4_shift_head"];
+    for (int lid = 0; lid < 3; ++lid) push_layer_coeffs(cis, lid);
+  }
+  const std::vector<int> wins = {64, 128, 512, kv_win};
+  for (int s = 0; s < 9; ++s) {
+    const std::string sname = "qwen4_shift_stage_" + std::to_string(s);
+    std::vector<std::vector<std::vector<int>>> sin, sout;
+    for (int w : wins) {
+      sin.push_back({
+          {1, 1, 8192}, {1, 1, 8192}, {1, 1, 4},
+          {1, w, 2, 256}, {1, w, 2, 256}, {1, 1, 1, w},  // zero-Concat mk=win!
+          {3, 4, 8192}, {1, 32, 128, 128}, {1, 32, 128, 128}, {1, 32, 128, 128},
+          {1, 1, 1, 64}, {1, 1, 1, 64},
+      });
+      sout.push_back({
+          {1, 1, 8192}, {3, 4, 8192}, {1, 1, 8192},
+          {1, 1, 2, 256}, {1, 1, 2, 256}, {1, 1, 4}, {1, 1, 2048},
+      });
+    }
+    h.add_multi(sname, sin, std::vector<bm_data_type_t>(12, BM_BFLOAT16),
+                sout, std::vector<bm_data_type_t>(7, BM_BFLOAT16));
+    auto& cis = fake_bm::coeff_infos[sname];
+    for (int j = 0; j < 4; ++j) push_layer_coeffs(cis, 4 * s + 3 + j);
+  }
+  {
+    std::vector<std::vector<std::vector<int>>> tin, tout;
+    for (int w : wins) {
+      tin.push_back({{1, 1, 8192}, {1, 1, 8192}, {1, 1, 4}, {1, w, 2, 256}, {1, w, 2, 256}, {1, 1, 1, w}});
+      tout.push_back({{1, 1, 8192}});
+    }
+    h.add_multi("qwen4_shift_tail", tin, std::vector<bm_data_type_t>(6, BM_BFLOAT16),
+                tout, {BM_BFLOAT16});
+    push_layer_coeffs(fake_bm::coeff_infos["qwen4_shift_tail"], 39);
+  }
+
+  // 2) 80x decoupled prefill pre/mid nets
+  const std::vector<int> pf_lens = {4, 16, 64, 256, 512, 1024, 2048};
+  for (int lid = 0; lid < 40; ++lid) {
+    const bool is_attn = (lid % 4 == 3);
+    const bool has_ple = (lid == 1);
+    std::vector<std::vector<std::vector<int>>> pre_in, pre_out, mid_in, mid_out;
+    for (int L : pf_lens) {
+      if (is_attn) {
+        pre_in.push_back({{1, L, 8192}, {1, L, 1, 64}, {1, L, 1, 64}});
+        pre_out.push_back({{1, L, 16, 256}, {1, L, 2, 256}, {1, L, 2, 256}, {1, L, 4096}, {1, L, 4}, {1, L, 2048}});
+        mid_in.push_back({{1, L, 8192}, {1, L, 4096}, {1, L, 4096}, {1, L, 4}});
+      } else {
+        std::vector<std::vector<int>> pi = {{1, L, 8192}, {1, 4, 8192}};
+        std::vector<std::vector<int>> po = {{1, L, 16, 128}, {1, L, 16, 128}, {1, L, 32, 128}, {1, L, 32},
+                                            {1, L, 32}, {1, L, 4096}, {1, L, 4}, {1, 4, 8192}};
+        if (has_ple) {
+          pi.push_back({1, L, 2048});
+          pi.push_back({1, 9, 8192});
+          po.push_back({1, 9, 8192});
+          po.push_back({1, L, 8192});
+        }
+        pre_in.push_back(pi);
+        pre_out.push_back(po);
+        mid_in.push_back({{1, L, 8192}, {1, L, 32, 128}, {1, L, 4096}, {1, L, 4}});
+      }
+      mid_out.push_back({{1, L, 8192}, {1, L, 2048}, {1, L, 4}, {1, L, 8}, {1, L, 8}});
+    }
+    h.add_multi("qwen4_pf_L" + std::to_string(lid) + "_pre",
+                pre_in, std::vector<bm_data_type_t>(pre_in[0].size(), BM_BFLOAT16),
+                pre_out, std::vector<bm_data_type_t>(pre_out[0].size(), BM_BFLOAT16));
+    h.add_multi("qwen4_pf_L" + std::to_string(lid) + "_mid",
+                mid_in, {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16},
+                mid_out, {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16});
+  }
+
+  // 3) O7 Packed 1x/2x/4x expert MLP + pf_row_gather (4 nets)
+  {
+    auto add_packed_exp = [&](const std::string& name, int cnt, const std::vector<int>& ms) {
+      std::vector<std::vector<std::vector<int>>> ei, eo;
+      std::vector<bm_data_type_t> idt = {BM_BFLOAT16};
+      for (int k = 0; k < cnt; ++k) {
+        idt.push_back(BM_UINT8);
+        idt.push_back(BM_UINT8);
+        idt.push_back(BM_UINT8);
+        idt.push_back(BM_BFLOAT16);
+      }
+      for (int M : ms) {
+        std::vector<std::vector<int>> s_in = {{cnt, M, 2048}};
+        for (int k = 0; k < cnt; ++k) {
+          s_in.push_back({512, 1024});
+          s_in.push_back({512, 1024});
+          s_in.push_back({2048, 256});
+          s_in.push_back({3, 16384});
+        }
+        ei.push_back(std::move(s_in));
+        eo.push_back({{cnt, M, 2048}});
+      }
+      h.add_multi(name, ei, idt, eo, {BM_BFLOAT16});
+    };
+    add_packed_exp("qwen4_pf_expert_mlp", 1, {16, 32, 64, 128, 256, 512, 1024});
+    add_packed_exp("qwen4_pf_expert_mlp_2x", 2, {16, 32, 64, 128, 256});
+    add_packed_exp("qwen4_pf_expert_mlp_4x", 4, {16, 32, 64, 128});
+
+    std::vector<std::vector<std::vector<int>>> gi, go;
+    for (int R : {128, 256, 512, 1024, 2048, 4096, 6144}) {
+      gi.push_back({{2048, 2048}, {R}});
+      go.push_back({{R, 2048}});
+    }
+    h.add_multi("qwen4_pf_row_gather", gi, {BM_BFLOAT16, BM_INT32}, go, {BM_BFLOAT16});
+  }
+
+  // 4) O8 GDN (including L=512, 1024) + hc_add + pf_fa + lm_head (4 nets)
+  h.add_multi("qwen4_pf_gdn",
+              {{{1, 4, 16, 128}, {1, 4, 16, 128}, {1, 4, 32, 128}, {1, 4, 32}, {1, 4, 32},
+                {1, 32, 128, 128}, {4, 4}, {1, 1, 4, 4}, {2, 1, 4, 4}, {1, 1, 4, 4}},
+               {{1, 16, 16, 128}, {1, 16, 16, 128}, {1, 16, 32, 128}, {1, 16, 32}, {1, 16, 32},
+                {1, 32, 128, 128}, {16, 16}, {1, 1, 16, 16}, {4, 1, 16, 16}, {1, 1, 16, 16}},
+               {{1, 64, 16, 128}, {1, 64, 16, 128}, {1, 64, 32, 128}, {1, 64, 32}, {1, 64, 32},
+                {1, 32, 128, 128}, {64, 64}, {1, 1, 64, 64}, {6, 1, 64, 64}, {1, 1, 64, 64}},
+               {{1, 256, 16, 128}, {1, 256, 16, 128}, {1, 256, 32, 128}, {1, 256, 32}, {1, 256, 32},
+                {1, 32, 128, 128}, {64, 64}, {1, 1, 64, 64}, {6, 1, 64, 64}, {1, 1, 64, 64}},
+               {{1, 512, 16, 128}, {1, 512, 16, 128}, {1, 512, 32, 128}, {1, 512, 32}, {1, 512, 32},
+                {1, 32, 128, 128}, {64, 64}, {1, 1, 64, 64}, {6, 1, 64, 64}, {1, 1, 64, 64}},
+               {{1, 1024, 16, 128}, {1, 1024, 16, 128}, {1, 1024, 32, 128}, {1, 1024, 32}, {1, 1024, 32},
+                {1, 32, 128, 128}, {64, 64}, {1, 1, 64, 64}, {6, 1, 64, 64}, {1, 1, 64, 64}}},
+              std::vector<bm_data_type_t>(10, BM_BFLOAT16),
+              {{{1, 4, 32, 128}, {1, 32, 128, 128}}, {{1, 16, 32, 128}, {1, 32, 128, 128}},
+               {{1, 64, 32, 128}, {1, 32, 128, 128}}, {{1, 256, 32, 128}, {1, 32, 128, 128}},
+               {{1, 512, 32, 128}, {1, 32, 128, 128}}, {{1, 1024, 32, 128}, {1, 32, 128, 128}}},
+              {BM_BFLOAT16, BM_BFLOAT16});
+  {
+    std::vector<std::vector<std::vector<int>>> hi, ho;
+    for (int L : pf_lens) {
+      hi.push_back({{1, L, 8192}, {1, L, 2048}, {1, L, 4}});
+      ho.push_back({{1, L, 8192}});
+    }
+    h.add_multi("qwen4_pf_hc_add", hi, {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16}, ho, {BM_BFLOAT16});
+  }
+  h.add("qwen4_lm_head", {{1, 1, 8192}}, {BM_BFLOAT16},
+        {{1, 62080}, {1, 62080}, {1, 62080}, {1, 62080}, {1, 4}, {1, 4}},
+        {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
+  h.add_multi("qwen4_pf_fa",
+              {{{1, 4, 16, 256}, {1, 2112, 2, 256}, {1, 2112, 2, 256}, {1, 1, 4, 2112}},
+               {{1, 16, 16, 256}, {1, 2112, 2, 256}, {1, 2112, 2, 256}, {1, 1, 16, 2112}},
+               {{1, 64, 16, 256}, {1, 2112, 2, 256}, {1, 2112, 2, 256}, {1, 1, 64, 2112}},
+               {{1, 256, 16, 256}, {1, 2304, 2, 256}, {1, 2304, 2, 256}, {1, 1, 256, 2304}},
+               {{1, 512, 16, 256}, {1, 2560, 2, 256}, {1, 2560, 2, 256}, {1, 1, 512, 2560}}},
+              {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16},
+              {{{1, 4, 4096}}, {{1, 16, 4096}}, {{1, 64, 4096}}, {{1, 256, 4096}}, {{1, 512, 4096}}},
+              {BM_BFLOAT16});
+
+  // 5) O6 BF16 QSA score (mq=1 + prefill) + BF16 qsa_group_{3..39} + qsa_kv_gather + qsa_select (13 nets)
+  {
+    std::vector<std::vector<std::vector<int>>> si, so;
+    for (int G : {1024, 2048, 4096, 8192, 16384, 32768}) {
+      si.push_back({{1, 4, 128}, {G, 128}});
+      so.push_back({{G}});
+    }
+    for (int mq : {4, 16, 64}) {
+      for (int G : {1024, 4096, 32768}) {
+        si.push_back({{mq, 4, 128}, {G, 128}});
+        so.push_back({{G}});
+      }
+    }
+    for (int G : {1024, 2048, 4096, 8192, 16384, 32768}) {
+      si.push_back({{256, 4, 128}, {G, 128}});
+      so.push_back({{G}});
+    }
+    h.add_multi("qwen4_qsa_score", si, {BM_BFLOAT16, BM_BFLOAT16}, so, {BM_FLOAT32});
+  }
+  for (int s = 0; s < 10; ++s) {
+    h.add_multi("qsa_group_" + std::to_string(s * 4 + 3),
+                {{{4, 2048}, {4, 64}, {4, 64}}, {{256, 2048}, {256, 64}, {256, 64}}},
+                {BM_BFLOAT16, BM_FLOAT32, BM_FLOAT32},
+                {{{4, 4, 128}, {1, 128}}, {{256, 4, 128}, {64, 128}}},
+                {BM_BFLOAT16, BM_BFLOAT16});
+  }
+  {
+    std::vector<std::vector<std::vector<int>>> ki, ko;
+    for (int G : {2048, 4096, 8192, 16384, 32768}) {
+      for (int N : {513, 576}) {
+        ki.push_back({{G, 2048}, {G, 2048}, {N}});
+        ko.push_back({{N, 2048}, {N, 2048}});
+      }
+    }
+    h.add_multi("qwen4_qsa_kv_gather", ki, {BM_BFLOAT16, BM_BFLOAT16, BM_INT32},
+                ko, {BM_BFLOAT16, BM_BFLOAT16});
+  }
+  h.add("qsa_select",
+        {{4, 128}, {qsa_groups, 128}, {1}}, {BM_FLOAT32, BM_FLOAT32, BM_FLOAT32},
+        {{2051}}, {BM_INT32});
+
+  // 6) Vision (29 nets) -> total 11 + 80 + 4 + 4 + 13 + 29 = 141 nets
+  h.add("qwen4_vision_stem", {{256, 1536}}, {BM_FLOAT32}, {{256, 1152}}, {BM_FLOAT32});
+  for (int i = 0; i < 27; ++i) {
+    h.add("qwen4_vision_" + std::to_string(i),
+          {{256, 1152}, {256, 72}, {256, 72}}, {BM_FLOAT32, BM_FLOAT32, BM_FLOAT32},
+          {{256, 1152}}, {BM_FLOAT32});
+  }
+  h.add("qwen4_vision_merger", {{256, 1152}}, {BM_FLOAT32}, {{64, 2048}}, {BM_FLOAT32});
+  return backing;
+}
+
+void test_engine_p1_o6_o9_shift_short_and_ion_qsa_decode() {
+  char tmpl[] = "/tmp/q4f_p1o6_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 O6+O9 test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_shift141.bmodel";
+
+  // Mode A: 64 GB ION-resident QSA + ShiftStage 1-Pass
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_141_p1_shift_nets(nets, 2304, 16384);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_ION_KV", "1", 1);
+    ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);  // keep fast in test
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    CHECK(h != nullptr, "P1 141-net ShiftStage open succeeds");
+    if (!h) return;
+    CHECK(cv_q4f_net_count(h) == 141, "P1 ShiftStage net count == 141");
+    CHECK(fake_bm::unaligned_mmap_errors == 0, "P1 ShiftStage all ION mmaps 4KB-aligned");
+
+    // 1) O9 Short Decode: single burst of 12 launches, 1 sync, zero-Concat mask [1,1,1,64]
+    fake_bm::launches.clear();
+    fake_bm::syncs = 0;
+    int32_t tok0 = 42;
+    int next_tok = -1;
+    CHECK(cv_q4f_append(h, &tok0, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O9 short decode step 0 succeeds");
+    CHECK(fake_bm::launches.size() == 12 && fake_bm::syncs == 1,
+          "P1 O9 short decode issues 12 launches (head+9*shift+tail+lm) in 1 sync");
+    CHECK(fake_bm::launches[0].net == "qwen4_shift_head" &&
+              fake_bm::launches[1].net == "qwen4_shift_stage_0" &&
+              fake_bm::launches[10].net == "qwen4_shift_tail" &&
+              fake_bm::launches[11].net == "qwen4_lm_head",
+          "P1 O9 short decode follows exact shift_head -> shift_stage_0..8 -> shift_tail -> lm_head order");
+    CHECK(fake_bm::launches[1].in_dims.size() >= 6 &&
+              fake_bm::launches[1].in_dims[5].size() == 4 &&
+              fake_bm::launches[1].in_dims[5][3] == 64,
+          "P1 O9 zero-Concat FA mask has exact width win=64 (not win+1=65)");
+    CHECK(cv_q4f_reset(h), "P1 reset before 4096 prefill");
+
+    // 2) O6 ION-Resident 1-Pass QSA Decode across all 4 pos%4 phases & lazy 8K growth
+    int last_s0_vis = -1;
+    std::vector<int32_t> last_s0_gather_idx;
+    int last_s0_arch_groups = 0;
+    int step_pos = 0;
+    bool force_cur_grp_in_top512 = true;
+    int stage_score_idx = 0;
+    int stage_gather_idx = 0;
+
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      std::string s(net_name ? net_name : "");
+      if (s == "qwen4_qsa_score" && in_num >= 2 && outs && out_num >= 1 &&
+          ins[0].shape.dims[0] == 1) {
+        const int gpad = outs[0].shape.dims[0];
+        auto* sp = static_cast<float*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+        if (sp) {
+          for (int g = 0; g < gpad; ++g) sp[g] = float(g % 257) * 0.01f;
+          const int cur_grp = step_pos / 4;
+          if (stage_score_idx == 0 && cur_grp < gpad) {
+            sp[cur_grp] = force_cur_grp_in_top512 ? 999.0f : -999.0f;
+          }
+        }
+        ++stage_score_idx;
+      } else if (s == "qwen4_qsa_kv_gather" && in_num >= 3 && ins[2].shape.dims[0] == 513) {
+        if (stage_gather_idx == 0) {
+          last_s0_arch_groups = ins[0].shape.dims[0];
+          const auto* ip = static_cast<const int32_t*>(
+              fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+          if (ip) last_s0_gather_idx.assign(ip, ip + 513);
+        }
+        ++stage_gather_idx;
+      } else if (s == "qwen4_shift_stage_0" && in_num >= 6) {
+        const int w = ins[5].shape.dims[3];
+        const auto* mp = static_cast<const uint16_t*>(
+            fake_bm::host_ptr(ins[5].device_mem.u.device.device_addr));
+        if (mp && w == 2304) {
+          int vis = 0;
+          for (int i = 0; i < w; ++i) {
+            if (mp[i] == 0) ++vis;
+          }
+          last_s0_vis = vis;
+        }
+      }
+    };
+
+    std::vector<int32_t> p4096(4096, 15);
+    CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O6 4096 prefill succeeds");
+    CHECK(cv_q4f_length(h) == 4096, "P1 O6 length == 4096");
+
+    // Step across pos = 4096 (r=0), 4097 (r=1), 4098 (r=2), 4099 (r=3, in top512), 4100 (r=0),
+    // plus 4101 (r=1), 4102 (r=2), 4103 (r=3, NOT in top512!)
+    for (int st = 0; st < 8; ++st) {
+      step_pos = 4096 + st;
+      force_cur_grp_in_top512 = (st < 5);  // st==3 tests cur_grp IN top512; st==7 tests NOT in top512
+      stage_score_idx = 0;
+      stage_gather_idx = 0;
+      fake_bm::launches.clear();
+      fake_bm::syncs = 0;
+      int32_t tk = 50 + st;
+      CHECK(cv_q4f_append(h, &tk, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+            "P1 O6 1-Pass ION QSA decode step succeeds");
+
+      int n_head = 0, n_sh = 0, n_tail = 0, n_kvg = 0, n_sc1 = 0, n_qsel = 0;
+      for (const auto& l : fake_bm::launches) {
+        if (l.net == "qwen4_shift_head") ++n_head;
+        else if (l.net.rfind("qwen4_shift_stage_", 0) == 0) ++n_sh;
+        else if (l.net == "qwen4_shift_tail") ++n_tail;
+        else if (l.net == "qwen4_qsa_kv_gather" && l.in_dims[2][0] == 513) ++n_kvg;
+        else if (l.net == "qwen4_qsa_score" && l.in_dims[0][0] == 1) ++n_sc1;
+        else if (l.net == "qsa_select") ++n_qsel;
+      }
+      CHECK(n_head == 1 && n_sh == 9 && n_tail == 1 && n_kvg == 10 && n_sc1 == 10 && n_qsel == 0,
+            "P1 O6 1-Pass ION QSA runs 1x head + 9x shift + 1x tail + 10x kv_gather(513) + 10x qsa_score(mq=1) + 0 qsa_select");
+      CHECK(fake_bm::syncs == 11, "P1 O6 1-Pass ION QSA completes in exactly 11 syncs");
+      CHECK(last_s0_arch_groups == 2048, "P1 O6 4K context uses lazy 8K (G_arch=2048) ION KV archive");
+
+      const int r = step_pos % 4;
+      if (r == 0) {
+        CHECK(last_s0_vis == 2049, "P1 O6 pos%4==0 mask has 2048 top + 1 self = 2049 visible");
+      } else if (r == 1) {
+        CHECK(last_s0_vis == 2050, "P1 O6 pos%4==1 mask has 2048 top + 2 tail(incl self) = 2050 visible");
+      } else if (r == 2) {
+        CHECK(last_s0_vis == 2051, "P1 O6 pos%4==2 mask has 2048 top + 3 tail(incl self) = 2051 visible");
+      } else if (r == 3 && force_cur_grp_in_top512) {
+        CHECK(last_s0_vis == 2048,
+              "P1 O6 pos%4==3 (cur_grp in top512) has 512*4=2048 visible incl self row 3");
+      } else if (r == 3 && !force_cur_grp_in_top512) {
+        CHECK(last_s0_vis == 2049,
+              "P1 O6 pos%4==3 (cur_grp NOT in top512) unmasks 2048 top + 1 self at slot 2051 -> 2049 visible");
+        CHECK(last_s0_gather_idx.size() == 513 && last_s0_gather_idx[512] == step_pos / 4,
+              "P1 O6 pos%4==3 (cur_grp NOT in top512) places cur_grp into gather slot 512");
+      }
+    }
+
+    // 3) Lazy ION growth across 8K (4104 -> 8200) must seamlessly promote G_arch 2048 -> 4096!
+    std::vector<int32_t> p4096b(4096, 21);
+    CHECK(cv_q4f_append(h, p4096b.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O6 lazy ION growth across 8K boundary (4104->8200) succeeds");
+    step_pos = cv_q4f_length(h);
+    stage_score_idx = 0;
+    stage_gather_idx = 0;
+    int32_t tk8k = 88;
+    CHECK(cv_q4f_append(h, &tk8k, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O6 decode after 8K lazy ION growth succeeds");
+    CHECK(last_s0_arch_groups == 4096,
+          "P1 O6 crossing 8K grows ION KV archive lazily from G_arch=2048 to G_arch=4096");
+
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+          "P1 O6 ION mode closes with 0 leaked ION allocs/mmaps");
+  }
+
+  // Mode B: 32 GB Host Fallback (CV_Q4F_ION_KV=0) still runs 1-Pass ShiftStage cleanly
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_141_p1_shift_nets(nets, 2304, 16384);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_ION_KV", "0", 1);
+    ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    CHECK(h != nullptr, "P1 O6 32 GB Host fallback (CV_Q4F_ION_KV=0) open succeeds");
+    if (h) {
+      std::vector<int32_t> p4096(4096, 19);
+      int next_tok = -1;
+      CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+            "P1 O6 Host fallback 4096 prefill succeeds");
+      fake_bm::launches.clear();
+      fake_bm::syncs = 0;
+      for (int st = 0; st < 4; ++st) {
+        int32_t tk = 60 + st;
+        CHECK(cv_q4f_append(h, &tk, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+              "P1 O6 Host fallback 1-Pass ShiftStage QSA decode succeeds");
+      }
+      int n_kvg = 0, n_head = 0, n_sh = 0, n_tail = 0;
+      for (const auto& l : fake_bm::launches) {
+        if (l.net == "qwen4_qsa_kv_gather") ++n_kvg;
+        else if (l.net == "qwen4_shift_head") ++n_head;
+        else if (l.net.rfind("qwen4_shift_stage_", 0) == 0) ++n_sh;
+        else if (l.net == "qwen4_shift_tail") ++n_tail;
+      }
+      CHECK(n_kvg == 0 && n_head == 4 && n_sh == 36 && n_tail == 4 && fake_bm::syncs == 84,
+            "P1 O6 Host fallback issues 0 qsa_kv_gather and runs 1-Pass ShiftStage (1 head + 9 shift + 1 tail per step)");
+      cv_q4f_close(h);
+      fake_bm::coeff_infos.clear();
+      CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+            "P1 O6 Host fallback closes with 0 leaked ION allocs/mmaps");
+    }
+  }
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_p1_o7_packed_scales_4x_moe_and_row_gather() {
+  char tmpl[] = "/tmp/q4f_p1o7_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 O7 test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_o7.bmodel";
+
+  auto run_o7 = [&](const char* scale_mode, const char* rg_mode,
+                    int* out_4x, int* out_rg, bool* out_scale_exact, int* out_inv_calls) -> bool {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    FakeP1ScaleBacking backing = populate_141_p1_shift_nets(nets, 2304, 4096);
+
+    // Fill deterministic non-trivial patterns into expert 0 of gs/us/ds to verify bit-exact packing!
+    auto* gs_p = static_cast<uint16_t*>(fake_bm::host_ptr(backing.gs_addr));
+    auto* us_p = static_cast<uint16_t*>(fake_bm::host_ptr(backing.us_addr));
+    auto* ds_p = static_cast<uint16_t*>(fake_bm::host_ptr(backing.ds_addr));
+    for (int l = 0; l < 16; ++l) {
+      for (int il = 0; il < 32; ++il) {
+        for (int gh = 0; gh < 16; ++gh) {
+          const size_t idx = (size_t(l) * 32u + size_t(il)) * 16u + size_t(gh);
+          gs_p[idx] = static_cast<uint16_t>(0x3C00u + ((l * 17 + il * 5 + gh) & 0xFFu));
+          us_p[idx] = static_cast<uint16_t>(0x3D00u + ((l * 13 + il * 7 + gh) & 0xFFu));
+        }
+      }
+    }
+    for (int gi = 0; gi < 4; ++gi) {
+      for (int h = 0; h < 2048; ++h) {
+        ds_p[size_t(gi) * 2048u + size_t(h)] = static_cast<uint16_t>(0x3E00u + ((gi * 31 + h) & 0xFFu));
+      }
+    }
+
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_PACKED_SCALES", scale_mode, 1);
+    ::setenv("CV_Q4F_TPU_ROW_GATHER", rg_mode, 1);
+    ::setenv("CV_Q4F_MOE_SYNC_LAUNCH", "1", 1);
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 4096);
+    if (!h) return false;
+
+    *out_scale_exact = false;
+    bool checked_scale = false;
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      std::string s(net_name ? net_name : "");
+      if (s.rfind("qwen4_pf_L", 0) == 0 && s.find("_mid") != std::string::npos && out_num >= 5) {
+        // Assign uniform routing across 16 experts so multiple M buckets have >= 4 experts -> triggers 4x!
+        const int L = outs[3].shape.dims[1];
+        auto* idx_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[3].device_mem.u.device.device_addr));
+        auto* w_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr));
+        if (idx_p && w_p) {
+          for (int t = 0; t < L; ++t) {
+            for (int k = 0; k < 8; ++k) {
+              const int e = (t * 8 + k) % 16;
+              idx_p[size_t(t) * 8 + k] = f32_to_bf16(float(e));
+              w_p[size_t(t) * 8 + k] = f32_to_bf16(0.125f);
+            }
+          }
+        }
+      } else if (!checked_scale &&
+                 (s == "qwen4_pf_expert_mlp_4x" || s == "qwen4_pf_expert_mlp_2x" ||
+                  s == "qwen4_pf_expert_mlp") &&
+                 in_num >= 5) {
+        // Verify slot 0's packed scale buffer matches exact (0x4100, scale) transpose & interleaving for expert 0
+        // (expert 0 is always scheduled first in slot 0 when bucket contains experts 0..15)
+        const auto* sp = static_cast<const uint16_t*>(
+            fake_bm::host_ptr(ins[4].device_mem.u.device.device_addr));
+        if (sp) {
+          checked_scale = true;
+          bool ok_s = true;
+          // Check gs slice [0 .. 16384): dst[il*256 + l*16 + gh] -> (0x4100, gs[l*512 + il*16 + gh])
+          for (int il = 0; il < 32 && ok_s; ++il) {
+            for (int l = 0; l < 16 && ok_s; ++l) {
+              for (int gh = 0; gh < 16 && ok_s; ++gh) {
+                const size_t pos = (size_t(il) * 16u + size_t(l)) * 16u + size_t(gh);
+                const uint16_t exp_gs = gs_p[(size_t(l) * 32u + size_t(il)) * 16u + size_t(gh)];
+                const uint16_t exp_us = us_p[(size_t(l) * 32u + size_t(il)) * 16u + size_t(gh)];
+                if (sp[pos * 2u] != 0x4100u || sp[pos * 2u + 1u] != exp_gs) ok_s = false;
+                if (sp[16384u + pos * 2u] != 0x4100u || sp[16384u + pos * 2u + 1u] != exp_us) ok_s = false;
+              }
+            }
+          }
+          // Check ds slice [32768 .. 49152): dst[h*4 + gi] -> (0x4100, ds[gi*2048 + h])
+          for (int hh = 0; hh < 2048 && ok_s; ++hh) {
+            for (int gi = 0; gi < 4 && ok_s; ++gi) {
+              const size_t pos = size_t(hh) * 4u + size_t(gi);
+              const uint16_t exp_ds = ds_p[size_t(gi) * 2048u + size_t(hh)];
+              if (sp[32768u + pos * 2u] != 0x4100u || sp[32768u + pos * 2u + 1u] != exp_ds) ok_s = false;
+            }
+          }
+          *out_scale_exact = ok_s;
+        }
+      }
+    };
+
+    fake_bm::launches.clear();
+    const int inv0 = fake_bm::invalidate_partial_calls;
+    std::vector<int32_t> toks(256, 25);
+    int next_tok = -1;
+    bool ok = cv_q4f_append(h, toks.data(), 256, nullptr, nullptr, 0, &next_tok, nullptr);
+    *out_inv_calls = fake_bm::invalidate_partial_calls - inv0;
+    *out_4x = 0;
+    *out_rg = 0;
+    for (const auto& l : fake_bm::launches) {
+      if (l.net == "qwen4_pf_expert_mlp_4x") ++(*out_4x);
+      else if (l.net == "qwen4_pf_row_gather") ++(*out_rg);
+    }
+
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    return ok && fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() &&
+           fake_bm::free_while_mapped_errors == 0;
+  };
+
+  int n4x_all = 0, rg_all = 0, inv_all = 0;
+  bool sc_ion = false;
+  CHECK(run_o7("ion", "all", &n4x_all, &rg_all, &sc_ion, &inv_all),
+        "P1 O7 ION packed scales + TPU row gather (all) succeeds and cleans ION");
+  CHECK(sc_ion, "P1 O7 pre-interleaved packed scales (gs/us/ds) match (0x4100, scale) transpose bit-exact");
+  CHECK(n4x_all >= 40 * 4, "P1 O7 schedules 18-IO qwen4_pf_expert_mlp_4x across all 40 layers");
+  CHECK(rg_all >= 80, "P1 O7 TPU row gather (all) dispatches qwen4_pf_row_gather for every wave");
+
+  int n4x_w0 = 0, rg_w0 = 0, inv_w0 = 0;
+  bool sc_host = false;
+  CHECK(run_o7("host", "wave0", &n4x_w0, &rg_w0, &sc_host, &inv_w0),
+        "P1 O7 Host 24MiB scratch fallback + TPU row gather (wave0) succeeds and cleans ION");
+  CHECK(sc_host, "P1 O7 Host fallback packed scales match (0x4100, scale) bit-exact");
+  CHECK(rg_w0 == 40, "P1 O7 TPU row gather (wave0) runs exactly 1 gather per layer (40 total)");
+
+  int n4x_off = 0, rg_off = 0, inv_off = 0;
+  bool sc_off = false;
+  CHECK(run_o7("host", "off", &n4x_off, &rg_off, &sc_off, &inv_off),
+        "P1 O7 TPU row gather (off) succeeds and cleans ION");
+  CHECK(rg_off == 0 && inv_all < inv_off,
+        "P1 O7 row gather (off) issues 0 qwen4_pf_row_gather and (all) skips pf_mm_buf invalidates");
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unsetenv("CV_Q4F_TPU_ROW_GATHER");
+  ::unsetenv("CV_Q4F_MOE_SYNC_LAUNCH");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot() {
+  char tmpl[] = "/tmp/q4f_p1pf_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 O6+O8 prefill+snapshot test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_pf.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_141_p1_shift_nets(nets, 2304, 16384);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "P1 O6+O8 prefill+snapshot open succeeds");
+  if (!h) return;
+
+  // 1) Causal 2048 prefill -> verify O8 GDN L=1024 executes 60x (2 per linear layer x 30)!
+  fake_bm::launches.clear();
+  std::vector<int32_t> p2048(2048, 31);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr),
+        "P1 O8 2048 causal prefill succeeds");
+  int gdn1024_cnt = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_pf_gdn" && !l.in_dims.empty() && l.in_dims[0][1] == 1024) ++gdn1024_cnt;
+  }
+  CHECK(gdn1024_cnt == 60, "P1 O8 2048 prefill dispatches exactly 60x qwen4_pf_gdn(L=1024)");
+
+  // 2) QSA +2048 prefill (2048->4096) -> verify ION-resident D2D qsa_kv_gather(N=576) x 80!
+  fake_bm::launches.clear();
+  CHECK(cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+            cv_q4f_length(h) == 4096,
+        "P1 O6 ION-resident D2D QSA prefill (2048->4096) succeeds");
+  int kvg576_cnt = 0, fa256_cnt = 0, sc256_cnt = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qwen4_qsa_kv_gather" && l.in_dims[2][0] == 576) ++kvg576_cnt;
+    else if (l.net == "qwen4_pf_fa" && l.in_dims[0][1] == 256) ++fa256_cnt;
+    else if (l.net == "qwen4_qsa_score" && l.in_dims[0][0] == 256) ++sc256_cnt;
+  }
+  CHECK(kvg576_cnt == 80 && fa256_cnt == 80 && sc256_cnt == 80,
+        "P1 O6 ION QSA prefill (2048->4096) issues 80x kv_gather(576) + 80x pf_fa(256) + 80x BF16 qsa_score(256)");
+
+  // 3) Snapshot save + reset + restore at 4096 + 1-Pass QSA decode step
+  const size_t snap_sz = cv_q4f_snapshot_size(h);
+  std::vector<uint8_t> snap(snap_sz);
+  size_t out_sz = 0;
+  CHECK(cv_q4f_snapshot_save(h, snap.data(), snap.size(), &out_sz) && out_sz == snap_sz,
+        "P1 O6 BF16 ION snapshot_save at 4096 succeeds");
+  CHECK(cv_q4f_reset(h) && cv_q4f_length(h) == 0, "P1 O6 reset clears length");
+  CHECK(cv_q4f_snapshot_restore(h, snap.data(), snap.size()) && cv_q4f_length(h) == 4096,
+        "P1 O6 BF16 ION snapshot_restore at 4096 succeeds");
+  int32_t dt = 77;
+  CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr) && cv_q4f_length(h) == 4097,
+        "P1 O6 1-Pass ION QSA decode after snapshot_restore reaches 4097");
+
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "P1 O6+O8 close cleans all ION buffers");
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_p1_o10_multislot_isolation_and_zero_leak() {
+  char tmpl[] = "/tmp/q4f_p1o10_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 O10 multi-slot test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_o10.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_141_p1_shift_nets(nets, 2304, 16384);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "P1 O10 open succeeds");
+  if (!h) return;
+
+  const size_t state_b = cv_q4f_session_state_bytes(h);
+  const size_t kv_tok_b = cv_q4f_kv_bytes_per_token(h);
+  const size_t lin_b = cv_q4f_linear_state_bytes(h);
+  CHECK(state_b > 50u * 1024u * 1024u && state_b < 200u * 1024u * 1024u,
+        "P1 O10 slot_base_ion_bytes reports realistic ~84 MiB per-slot base ION footprint");
+  CHECK(kv_tok_b == 20480u && lin_b > 30u * 1024u * 1024u,
+        "P1 O10 kv_bytes_per_token (20 KiB) and linear_state_bytes (>30 MiB) match engine layout");
+
+  const size_t base_allocs = fake_bm::active_allocs.size();
+  const size_t base_mmaps = fake_bm::active_mmaps.size();
+
+  // Create 4 independent SessionSlots
+  int slots[4] = {-1, -1, -1, -1};
+  for (int i = 0; i < 4; ++i) {
+    slots[i] = cv_q4f_session_create(h);
+    CHECK(slots[i] > 0, "P1 O10 cv_q4f_session_create returns positive slot_id");
+  }
+  CHECK(fake_bm::active_allocs.size() > base_allocs,
+        "P1 O10 creating 4 slots allocates independent per-slot ION buffers");
+
+  // Track unique per-slot rec_buf[0] device address and value markers across interleaved runs
+  uint64_t seen_rec0_addr[4] = {0, 0, 0, 0};
+  uint32_t observed_marker = 0;
+  uint32_t write_marker = 0;
+  int cur_slot_idx = -1;
+
+  fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t*, int) {
+    if (cur_slot_idx < 0 || !net_name) return;
+    if (std::strcmp(net_name, "qwen4_shift_head") == 0 && in_num >= 3) {
+      const uint64_t addr = ins[2].device_mem.u.device.device_addr;
+      if (seen_rec0_addr[cur_slot_idx] == 0) seen_rec0_addr[cur_slot_idx] = addr;
+      auto* p = static_cast<uint32_t*>(fake_bm::host_ptr(addr));
+      if (p) {
+        observed_marker = p[0];
+        if (write_marker != 0) p[0] = write_marker;
+      }
+    }
+  };
+
+  // Seed each slot with distinct prompt lengths & distinct rec_buf[0] markers
+  const int init_lens[4] = {8, 24, 4096, 5};
+  int next_tok = -1;
+  for (int i = 0; i < 4; ++i) {
+    CHECK(cv_q4f_session_select(h, slots[i]), "P1 O10 select slot before prefill");
+    cur_slot_idx = i;
+    write_marker = 0x51070000u | uint32_t(i + 1);
+    std::vector<int32_t> prompt(size_t(init_lens[i]), 10 + i);
+    CHECK(cv_q4f_append(h, prompt.data(), init_lens[i], nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O10 slot initial prompt succeeds");
+    // Step 1 decode token so shift_head tags rec_buf[0] with slot i's unique marker
+    int32_t dt = 200 + i;
+    CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "P1 O10 slot initial decode tag step succeeds");
+    CHECK(cv_q4f_length(h) == init_lens[i] + 1, "P1 O10 slot length matches after seed");
+  }
+
+  // Verify all 4 slots have distinct device addresses for rec_buf[0] (zero D2D copy!)
+  bool distinct_addrs = true;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = i + 1; j < 4; ++j) {
+      if (seen_rec0_addr[i] == 0 || seen_rec0_addr[i] == seen_rec0_addr[j]) distinct_addrs = false;
+    }
+  }
+  CHECK(distinct_addrs, "P1 O10 all 4 slots own distinct rec_buf[0] ION device addresses");
+
+  // Interleave 3 rounds across all 4 slots (including QSA slot 2!) verifying 0 D2D switch copies & 0 state bleed
+  bool zero_bleed = true;
+  const size_t d2d_before_switch = fake_bm::d2d_ops.size();
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 4; ++i) {
+      const size_t d2d_pre = fake_bm::d2d_ops.size();
+      CHECK(cv_q4f_session_select(h, slots[i]), "P1 O10 select slot succeeds");
+      CHECK(fake_bm::d2d_ops.size() == d2d_pre, "P1 O10 session_select issues 0 D2D copies (pure pointer swap)");
+      CHECK(cv_q4f_length(h) == init_lens[i] + 1 + round,
+            "P1 O10 slot length preserved across interleaved switches");
+      cur_slot_idx = i;
+      write_marker = 0;  // read-only verify!
+      observed_marker = 0;
+      int32_t dt = 300 + round * 10 + i;
+      CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+            "P1 O10 interleaved decode step succeeds (incl QSA slot 2)");
+      if (observed_marker != (0x51070000u | uint32_t(i + 1))) zero_bleed = false;
+    }
+  }
+  (void)d2d_before_switch;
+  CHECK(zero_bleed, "P1 O10 zero cross-slot state bleed across 3 interleaved rounds (short + QSA slots)");
+
+  // Destroy currently-active slot first, then remaining 3 slots -> must return to exact Slot 0 baseline!
+  fake_bm::on_launch = nullptr;
+  CHECK(cv_q4f_session_destroy(h, slots[3]), "P1 O10 destroy currently active slot succeeds (auto-switches to slot 0)");
+  CHECK(cv_q4f_session_destroy(h, slots[2]), "P1 O10 destroy QSA slot (with ION KV archive) frees all buffers");
+  CHECK(cv_q4f_session_destroy(h, slots[1]), "P1 O10 destroy slot 1 succeeds");
+  CHECK(cv_q4f_session_destroy(h, slots[0]), "P1 O10 destroy slot 0 succeeds");
+  CHECK(!cv_q4f_session_destroy(h, 0), "P1 O10 permanent default slot 0 cannot be destroyed");
+  CHECK(fake_bm::active_allocs.size() == base_allocs && fake_bm::active_mmaps.size() == base_mmaps,
+        "P1 O10 destroying all 4 slots restores exact Slot-0 ION alloc/mmap count (0 leak)");
+  CHECK(fake_bm::free_while_mapped_errors == 0, "P1 O10 0 free-while-mapped errors during slot destroy");
+
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "P1 O10 close cleans every ION buffer");
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -2883,6 +3690,10 @@ int main() {
   test_engine_o3_qsa_prefill_overlap_and_pos2048_boundary();
   test_engine_o4_snapshot_slimming_cached_rec_and_precompress();
   test_engine_o5_emmc_l0_overlap_cross4k_and_qsa_spec();
+  test_engine_p1_o6_o9_shift_short_and_ion_qsa_decode();
+  test_engine_p1_o7_packed_scales_4x_moe_and_row_gather();
+  test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot();
+  test_engine_p1_o10_multislot_isolation_and_zero_leak();
   std::printf("test_qwen4_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
