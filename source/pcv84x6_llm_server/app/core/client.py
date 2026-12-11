@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import secrets
+import socket
 import time
 from dataclasses import dataclass
 from typing import AsyncIterator
@@ -168,6 +169,10 @@ class WorkerClient:
                 return
             reader, writer = await asyncio.open_connection(
                 "127.0.0.1", self.port, limit=_line_limit())
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                with contextlib.suppress(OSError, AttributeError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             # ``close`` does not take this lock (it is called from the unload,
             # which must not queue behind an in-flight request), so it can run
             # *while* the line above is awaiting. Re-check after the await: a

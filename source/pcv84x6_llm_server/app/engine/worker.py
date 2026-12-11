@@ -370,8 +370,13 @@ async def handle_generate(sched: Scheduler, backend, msg: dict, write) -> None:
     tps = None
     if req.generated and req.first_token_at and req.finished_at:
         span = req.finished_at - req.first_token_at
-        if span > 0:
-            tps = len(req.generated) / span
+        # Only decode steps executed strictly after first_token_at fall inside
+        # [first_token_at, finished_at]: length-stopped N-token replies ran N-1
+        # decode steps (1-token replies ran 0 -> None), while EOS replies ran
+        # len(generated) steps (tokens 2..K plus the EOS step).
+        steps = getattr(req, "decode_steps", 0)
+        if span > 0 and steps > 0:
+            tps = steps / span
 
     await write({
         "op": "done", "req_id": req_id,
@@ -936,6 +941,11 @@ def _block_payload(block: dict) -> dict:
 
 async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sched, backend,
                 model_id, ready: asyncio.Event | None = None):
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        with contextlib.suppress(OSError, AttributeError):
+            import socket as _socket
+            sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_NODELAY, 1)
     inflight: set[str] = set()
     model_kind = getattr(backend, "kind", "chat")
 
