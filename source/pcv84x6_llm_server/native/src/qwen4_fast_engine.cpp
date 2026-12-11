@@ -789,6 +789,10 @@ struct FastEngine {
   bool qsa_group_is_bf16 = false;
   bool qsa_group_cs_is_bf16 = false;
   bool qsa_score_is_bf16 = false;
+  bool qsa_score_output_is_bf16 = false;
+  int topk_mt_threads = 0;  // 0=auto (NEON 1T<8K, 2T@8K+, 4T@16K+), override via CV_Q4F_TOPK_THREADS
+  bool log_qsa_overlap = false;  // CV_Q4F_LOG_QSA_OVERLAP=1 (diagnostic overlap-rate probe)
+  std::vector<int32_t> qsa_prev_top[kNumStages];
   bool exp_mlp_packed_scales = false;
   bool exp_packed_scales_resident = false;
   bool ion_kv_default_enabled = false;
@@ -800,6 +804,7 @@ struct FastEngine {
   int pf_fa_max_mq = 0;
   int pf_fa_max_mk = 0;
   int qsa_group_batch_len = 0;
+  int qsa_group_q1_stage = -1;  // Tier-2 Stage 2 (N=1 Q-only) for grp_row in {0,1,2}
   int qsa_score_max_gpad = 0;
   int kv_dev_cap = 2304;
   std::vector<int> pf_lens;
@@ -976,6 +981,7 @@ struct FastEngine {
   int ion_kv_groups_cap = 0;
   int ion_kv_archived_len = 0;
   int ion_kv_dirty_rows = 0;
+  int ion_kv_zeroed_end = 0;  // [ion_kv_archived_len .. ion_kv_zeroed_end) guaranteed zeroed in ION KV archive
   bm_device_mem_t ion_hk_arch[kNumStages]{};
   bm_device_mem_t ion_hv_arch[kNumStages]{};
   bm_device_mem_t ion_qsa_keys[kNumStages]{};
@@ -1374,9 +1380,25 @@ struct FastEngine {
   }
 
   // Exact O(G) top-K selector returning ascending sorted group indices (bit-for-bit identical tie-breaking
-  // to std::iota + std::nth_element + std::sort, ~5-7x faster on Cortex-A53 at 16K-128K).
+  // to std::iota + std::nth_element + std::sort). Vectorized with branchless ARM NEON + optional pool4
+  // parallelism for large complete (16K-128K).
   std::vector<int> qsa_radix_strict;
   std::vector<int> qsa_radix_tie;
+  std::vector<int> qsa_mt_strict[4];
+  std::vector<int> qsa_mt_tie[4];
+
+  int resolve_topk_threads(int complete, bool is_bf16 = false) const {
+    if (!pool4.started || pool4.num_threads <= 1) return 1;
+    if (topk_mt_threads > 0) {
+      return std::max(1, std::min(pool4.num_threads, std::min(4, topk_mt_threads)));
+    }
+    // Empirically calibrated on 8-core Cortex-A55 (CV84X6): 1-pass dual-threshold NEON
+    // runs in ~36 us at 64K / ~55 us at 128K on 1 thread, beating pool4 condvar wakeups (~40 us).
+    if (is_bf16) return 1;
+    if (complete >= 16384) return std::min(pool4.num_threads, 2);
+    return 1;
+  }
+
   void fast_top_k_sorted(const float* scores, int complete, int top_k, int32_t* out_sorted) {
     if (top_k <= 0 || complete <= 0) return;
     if (complete <= top_k) {
@@ -1402,23 +1424,54 @@ struct FastEngine {
       if (!na && sa != sb) return sa > sb;
       return a < b;
     };
-    const int32_t* raw_i32 = reinterpret_cast<const int32_t*>(scores);
+    auto hist_range = [&](int lo, int hi, uint32_t* h) {
+      const int32_t* raw_i32 = reinterpret_cast<const int32_t*>(scores);
+      int g = lo;
+#if defined(__aarch64__)
+      const int32x4_t vbase = vdupq_n_s32(kBaseI32);
+      const int32x4_t vmax = vdupq_n_s32(kMaxI32);
+      const uint32x4_t vabs_mask = vdupq_n_u32(0x7FFFFFFFu);
+      const uint32x4_t vinf = vdupq_n_u32(0x7F800000u);
+      alignas(16) uint32_t b0[4];
+      alignas(16) uint32_t b1[4];
+      for (; g + 8 <= hi; g += 8) {
+        const int32x4_t s0 = vld1q_s32(raw_i32 + g);
+        const int32x4_t s1 = vld1q_s32(raw_i32 + g + 4);
+        const uint32x4_t nan0 = vcgtq_u32(vandq_u32(vreinterpretq_u32_s32(s0), vabs_mask), vinf);
+        const uint32x4_t nan1 = vcgtq_u32(vandq_u32(vreinterpretq_u32_s32(s1), vabs_mask), vinf);
+        const int32x4_t c0 = vbslq_s32(nan0, vbase, vminq_s32(vmaxq_s32(s0, vbase), vmax));
+        const int32x4_t c1 = vbslq_s32(nan1, vbase, vminq_s32(vmaxq_s32(s1, vbase), vmax));
+        vst1q_u32(b0, vshrq_n_u32(vreinterpretq_u32_s32(vsubq_s32(c0, vbase)), 19));
+        vst1q_u32(b1, vshrq_n_u32(vreinterpretq_u32_s32(vsubq_s32(c1, vbase)), 19));
+        ++h[b0[0]]; ++h[b0[1]]; ++h[b0[2]]; ++h[b0[3]];
+        ++h[b1[0]]; ++h[b1[1]]; ++h[b1[2]]; ++h[b1[3]];
+      }
+#endif
+      for (; g + 4 <= hi; g += 4) {
+        ++h[bucket_of(raw_i32[g + 0])];
+        ++h[bucket_of(raw_i32[g + 1])];
+        ++h[bucket_of(raw_i32[g + 2])];
+        ++h[bucket_of(raw_i32[g + 3])];
+      }
+      for (; g < hi; ++g) ++h[bucket_of(raw_i32[g])];
+    };
+
+    const int nt = resolve_topk_threads(complete);
     uint32_t hist[512]{};
-    // Pass 1: 4-way unrolled signed int32 bucket count (all NaNs, negatives & [0..3.05e-5f] -> bucket 0).
-    int g0 = 0;
-    for (; g0 + 4 <= complete; g0 += 4) {
-      const uint32_t b0 = bucket_of(raw_i32[g0 + 0]);
-      const uint32_t b1 = bucket_of(raw_i32[g0 + 1]);
-      const uint32_t b2 = bucket_of(raw_i32[g0 + 2]);
-      const uint32_t b3 = bucket_of(raw_i32[g0 + 3]);
-      ++hist[b0];
-      ++hist[b1];
-      ++hist[b2];
-      ++hist[b3];
+    if (nt <= 1) {
+      hist_range(0, complete, hist);
+    } else {
+      uint32_t local_h[4][512]{};
+      pool4.run_n(nt, [&](int tid, int n) {
+        const int lo = (complete * tid) / n;
+        const int hi = (complete * (tid + 1)) / n;
+        hist_range(lo, hi, local_h[tid]);
+      });
+      for (int t = 0; t < nt; ++t) {
+        for (int b = 0; b < 512; ++b) hist[b] += local_h[t][b];
+      }
     }
-    for (; g0 < complete; ++g0) {
-      ++hist[bucket_of(raw_i32[g0])];
-    }
+
     int above = 0;
     int b_cut = 511;
     while (b_cut > 0 && above + int(hist[b_cut]) < top_k) {
@@ -1433,24 +1486,56 @@ struct FastEngine {
       float lo_f = 0.0f, hi_f = 0.0f;
       std::memcpy(&lo_f, &lo_i, 4);
       std::memcpy(&hi_f, &hi_i, 4);
-      int g = 0;
+      auto scan_mid = [&](int lo, int hi, std::vector<int>& out_s, std::vector<int>& out_t) {
+        int g = lo;
 #if defined(__aarch64__)
-      const float32x4_t vlo = vdupq_n_f32(lo_f);
-      for (; g + 4 <= complete; g += 4) {
-        const float32x4_t v = vld1q_f32(scores + g);
-        const uint32x4_t m = vcgeq_f32(v, vlo);
-        if (vmaxvq_u32(m) == 0u) continue;
-        for (int k = 0; k < 4; ++k) {
-          const float s = scores[g + k];
-          if (s >= hi_f) qsa_radix_strict.push_back(g + k);
-          else if (s >= lo_f) qsa_radix_tie.push_back(g + k);
+        const float32x4_t vlo = vdupq_n_f32(lo_f);
+        for (; g + 8 <= hi; g += 8) {
+          const float32x4_t v0 = vld1q_f32(scores + g);
+          const float32x4_t v1 = vld1q_f32(scores + g + 4);
+          const uint32x4_t m0 = vcgeq_f32(v0, vlo);
+          const uint32x4_t m1 = vcgeq_f32(v1, vlo);
+          if (vmaxvq_u32(vorrq_u32(m0, m1)) == 0u) continue;
+          if (vmaxvq_u32(m0) != 0u) {
+            for (int k = 0; k < 4; ++k) {
+              const float s = scores[g + k];
+              if (s >= hi_f) out_s.push_back(g + k);
+              else if (s >= lo_f) out_t.push_back(g + k);
+            }
+          }
+          if (vmaxvq_u32(m1) != 0u) {
+            for (int k = 4; k < 8; ++k) {
+              const float s = scores[g + k];
+              if (s >= hi_f) out_s.push_back(g + k);
+              else if (s >= lo_f) out_t.push_back(g + k);
+            }
+          }
         }
-      }
 #endif
-      for (; g < complete; ++g) {
-        const float s = scores[g];
-        if (s >= hi_f) qsa_radix_strict.push_back(g);
-        else if (s >= lo_f) qsa_radix_tie.push_back(g);
+        for (; g < hi; ++g) {
+          const float s = scores[g];
+          if (s >= hi_f) out_s.push_back(g);
+          else if (s >= lo_f) out_t.push_back(g);
+        }
+      };
+      if (nt <= 1) {
+        scan_mid(0, complete, qsa_radix_strict, qsa_radix_tie);
+      } else {
+        for (int t = 0; t < nt; ++t) {
+          qsa_mt_strict[t].clear();
+          qsa_mt_tie[t].clear();
+          if (int(qsa_mt_strict[t].capacity()) < top_k) qsa_mt_strict[t].reserve(size_t(top_k));
+          if (int(qsa_mt_tie[t].capacity()) < top_k) qsa_mt_tie[t].reserve(size_t(top_k));
+        }
+        pool4.run_n(nt, [&](int tid, int n) {
+          const int lo = (complete * tid) / n;
+          const int hi = (complete * (tid + 1)) / n;
+          scan_mid(lo, hi, qsa_mt_strict[tid], qsa_mt_tie[tid]);
+        });
+        for (int t = 0; t < nt; ++t) {
+          qsa_radix_strict.insert(qsa_radix_strict.end(), qsa_mt_strict[t].begin(), qsa_mt_strict[t].end());
+          qsa_radix_tie.insert(qsa_radix_tie.end(), qsa_mt_tie[t].begin(), qsa_mt_tie[t].end());
+        }
       }
     } else if (b_cut == 511) {
       float max_f = 0.0f;
@@ -1470,8 +1555,6 @@ struct FastEngine {
     const int n_strict = static_cast<int>(qsa_radix_strict.size());
     const int need = top_k - n_strict;
     if (n_strict > top_k || need < 0 || need > static_cast<int>(qsa_radix_tie.size())) {
-      // Defensive fallback: mathematically unreachable with NaN-safe bucketing,
-      // but guarantees zero OOB heap corruption for any anomalous float input.
       qsa_radix_tie.resize(size_t(complete));
       for (int g = 0; g < complete; ++g) qsa_radix_tie[size_t(g)] = g;
       std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + top_k, qsa_radix_tie.end(),
@@ -1487,7 +1570,298 @@ struct FastEngine {
     if (need > 0) {
       std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need);
     }
-    // Linear merge of two sorted ascending arrays -> out_sorted[0..top_k)
+    int i = 0, j = 0, out_i = 0;
+    const int* sp = qsa_radix_strict.data();
+    const int* tp = qsa_radix_tie.data();
+    while (i < n_strict && j < need) {
+      out_sorted[out_i++] = (sp[i] < tp[j]) ? sp[i++] : tp[j++];
+    }
+    while (i < n_strict) out_sorted[out_i++] = sp[i++];
+    while (j < need) out_sorted[out_i++] = tp[j++];
+  }
+
+  // Exact O(G) top-K selector over raw BF16 scores (bit-for-bit identical to converting
+  // BF16->FP32 and running fast_top_k_sorted, 2x narrower NEON width = 8 elements/vector).
+  void fast_top_k_sorted_bf16(const uint16_t* scores, int complete, int top_k, int32_t* out_sorted) {
+    if (top_k <= 0 || complete <= 0) return;
+    if (complete <= top_k) {
+      for (int g = 0; g < complete; ++g) out_sorted[g] = g;
+      return;
+    }
+    const int nt = resolve_topk_threads(complete, /*is_bf16=*/true);
+    // Fast 1-pass dual-threshold NEON bitmask filter (zero 512-bucket histogram writes!):
+    // ~36 us/layer (0.36 ms for 10x) at 64K and ~55 us/layer at 128K on Cortex-A55,
+    // bit-for-bit identical to exact sort/nth_element; falls back to exact radix below if
+    // thresholds miss (e.g. heavy ties/all-zero/adversarial distributions).
+    if (nt <= 1 && complete >= top_k + 64) {
+      constexpr int kSamples = 256;
+      uint16_t smp[kSamples];
+      const int stride = std::max(1, complete / kSamples);
+      int ns = 0;
+      for (int i = 0; i < complete && ns < kSamples; i += stride) {
+        const uint16_t u = scores[i];
+        smp[ns++] = (u <= 0x7F80u) ? u : 0u;
+      }
+      const int r_hi = std::min(ns - 1, std::max(0, int((int64_t(top_k) * ns * 82) / (int64_t(complete) * 100)) - 1));
+      const int r_lo = std::min(ns - 1, std::max(r_hi + 1, int((int64_t(top_k) * ns * 138) / (int64_t(complete) * 100)) + 2));
+      std::nth_element(smp, smp + r_lo, smp + ns, std::greater<uint16_t>());
+      const uint16_t t_lo = smp[r_lo];
+      std::nth_element(smp, smp + r_hi, smp + r_lo, std::greater<uint16_t>());
+      const uint16_t t_hi = smp[r_hi];
+      if (t_lo > 0u && t_lo <= 0x7F80u && t_hi >= t_lo) {
+        qsa_radix_strict.clear();
+        qsa_radix_tie.clear();
+        const uint16_t range = static_cast<uint16_t>(0x7F80u - t_lo);
+        int g = 0;
+#if defined(__aarch64__)
+        const uint16x8_t vt = vdupq_n_u16(t_lo);
+        const uint16x8_t vr = vdupq_n_u16(range);
+        auto emit_vec = [&](uint16x8_t m, int base) {
+          uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(m, 8)), 0);
+          while (bits) {
+            const int lane = __builtin_ctzll(bits) >> 3;
+            bits &= ~(0xFFull << (lane << 3));
+            const int idx = base + lane;
+            if (scores[idx] > t_hi) qsa_radix_strict.push_back(idx);
+            else qsa_radix_tie.push_back(idx);
+          }
+        };
+        for (; g + 32 <= complete; g += 32) {
+          __builtin_prefetch(scores + g + 128, 0, 0);
+          const uint16x8_t u0 = vld1q_u16(scores + g);
+          const uint16x8_t u1 = vld1q_u16(scores + g + 8);
+          const uint16x8_t u2 = vld1q_u16(scores + g + 16);
+          const uint16x8_t u3 = vld1q_u16(scores + g + 24);
+          const uint16x8_t m0 = vcleq_u16(vsubq_u16(u0, vt), vr);
+          const uint16x8_t m1 = vcleq_u16(vsubq_u16(u1, vt), vr);
+          const uint16x8_t m2 = vcleq_u16(vsubq_u16(u2, vt), vr);
+          const uint16x8_t m3 = vcleq_u16(vsubq_u16(u3, vt), vr);
+          const uint16x8_t m01 = vorrq_u16(m0, m1);
+          const uint16x8_t m23 = vorrq_u16(m2, m3);
+          if (vmaxvq_u16(vorrq_u16(m01, m23)) == 0u) continue;
+          if (vmaxvq_u16(m01) != 0u) {
+            if (vmaxvq_u16(m0) != 0u) emit_vec(m0, g);
+            if (vmaxvq_u16(m1) != 0u) emit_vec(m1, g + 8);
+          }
+          if (vmaxvq_u16(m23) != 0u) {
+            if (vmaxvq_u16(m2) != 0u) emit_vec(m2, g + 16);
+            if (vmaxvq_u16(m3) != 0u) emit_vec(m3, g + 24);
+          }
+        }
+#endif
+        for (; g < complete; ++g) {
+          const uint16_t u = scores[g];
+          if (static_cast<uint16_t>(u - t_lo) <= range) {
+            if (u > t_hi) qsa_radix_strict.push_back(g);
+            else qsa_radix_tie.push_back(g);
+          }
+        }
+        auto u16_better = [scores](int a, int b) -> bool {
+          const uint16_t ua = scores[a];
+          const uint16_t ub = scores[b];
+          return (ua != ub) ? (ua > ub) : (a < b);
+        };
+        const int n_strict = static_cast<int>(qsa_radix_strict.size());
+        if (n_strict > top_k) {
+          std::nth_element(qsa_radix_strict.begin(), qsa_radix_strict.begin() + top_k,
+                           qsa_radix_strict.end(), u16_better);
+          std::sort(qsa_radix_strict.begin(), qsa_radix_strict.begin() + top_k);
+          for (int i = 0; i < top_k; ++i) out_sorted[i] = qsa_radix_strict[size_t(i)];
+          return;
+        }
+        const int need = top_k - n_strict;
+        if (need <= static_cast<int>(qsa_radix_tie.size())) {
+          if (static_cast<int>(qsa_radix_tie.size()) > need) {
+            std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need,
+                             qsa_radix_tie.end(), u16_better);
+          }
+          if (need > 0) std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need);
+          int i = 0, j = 0, out_i = 0;
+          const int* sp = qsa_radix_strict.data();
+          const int* tp = qsa_radix_tie.data();
+          while (i < n_strict && j < need) {
+            out_sorted[out_i++] = (sp[i] < tp[j]) ? sp[i++] : tp[j++];
+          }
+          while (i < n_strict) out_sorted[out_i++] = sp[i++];
+          while (j < need) out_sorted[out_i++] = tp[j++];
+          return;
+        }
+      }
+    }
+    constexpr int16_t kBaseI16 = 0x3800;  // +3.0517578e-5f
+    constexpr int16_t kMaxI16 = 0x47F8;   // kBaseI16 + (511 << 3)
+    auto bucket_of16 = [](uint16_t u) -> uint32_t {
+      if ((u & 0x7FFFu) > 0x7F80u) return 0u;
+      const int16_t su = static_cast<int16_t>(u);
+      if (su <= kBaseI16) return 0u;
+      if (su >= kMaxI16) return 511u;
+      return static_cast<uint32_t>(int(su) - int(kBaseI16)) >> 3;
+    };
+    auto score_better = [scores](int a, int b) -> bool {
+      const float sa = bf16_to_f32(scores[a]);
+      const float sb = bf16_to_f32(scores[b]);
+      const bool na = std::isnan(sa);
+      const bool nb = std::isnan(sb);
+      if (na != nb) return !na;
+      if (!na && sa != sb) return sa > sb;
+      return a < b;
+    };
+    auto hist_range16 = [&](int lo, int hi, uint32_t* h) {
+      int g = lo;
+#if defined(__aarch64__)
+      const int16x8_t vbase = vdupq_n_s16(kBaseI16);
+      const int16x8_t vmax = vdupq_n_s16(kMaxI16);
+      const uint16x8_t vabs_mask = vdupq_n_u16(0x7FFFu);
+      const uint16x8_t vinf = vdupq_n_u16(0x7F80u);
+      alignas(16) uint16_t b0[8];
+      alignas(16) uint16_t b1[8];
+      for (; g + 16 <= hi; g += 16) {
+        const uint16x8_t u0 = vld1q_u16(scores + g);
+        const uint16x8_t u1 = vld1q_u16(scores + g + 8);
+        const uint16x8_t nan0 = vcgtq_u16(vandq_u16(u0, vabs_mask), vinf);
+        const uint16x8_t nan1 = vcgtq_u16(vandq_u16(u1, vabs_mask), vinf);
+        const int16x8_t c0 = vbslq_s16(nan0, vbase, vminq_s16(vmaxq_s16(vreinterpretq_s16_u16(u0), vbase), vmax));
+        const int16x8_t c1 = vbslq_s16(nan1, vbase, vminq_s16(vmaxq_s16(vreinterpretq_s16_u16(u1), vbase), vmax));
+        vst1q_u16(b0, vshrq_n_u16(vreinterpretq_u16_s16(vsubq_s16(c0, vbase)), 3));
+        vst1q_u16(b1, vshrq_n_u16(vreinterpretq_u16_s16(vsubq_s16(c1, vbase)), 3));
+        ++h[b0[0]]; ++h[b0[1]]; ++h[b0[2]]; ++h[b0[3]];
+        ++h[b0[4]]; ++h[b0[5]]; ++h[b0[6]]; ++h[b0[7]];
+        ++h[b1[0]]; ++h[b1[1]]; ++h[b1[2]]; ++h[b1[3]];
+        ++h[b1[4]]; ++h[b1[5]]; ++h[b1[6]]; ++h[b1[7]];
+      }
+#endif
+      for (; g + 4 <= hi; g += 4) {
+        ++h[bucket_of16(scores[g + 0])];
+        ++h[bucket_of16(scores[g + 1])];
+        ++h[bucket_of16(scores[g + 2])];
+        ++h[bucket_of16(scores[g + 3])];
+      }
+      for (; g < hi; ++g) ++h[bucket_of16(scores[g])];
+    };
+
+    uint32_t hist[512]{};
+    if (nt <= 1) {
+      hist_range16(0, complete, hist);
+    } else {
+      uint32_t local_h[4][512]{};
+      pool4.run_n(nt, [&](int tid, int n) {
+        const int lo = (complete * tid) / n;
+        const int hi = (complete * (tid + 1)) / n;
+        hist_range16(lo, hi, local_h[tid]);
+      });
+      for (int t = 0; t < nt; ++t) {
+        for (int b = 0; b < 512; ++b) hist[b] += local_h[t][b];
+      }
+    }
+
+    int above = 0;
+    int b_cut = 511;
+    while (b_cut > 0 && above + int(hist[b_cut]) < top_k) {
+      above += int(hist[b_cut]);
+      --b_cut;
+    }
+    qsa_radix_strict.clear();
+    qsa_radix_tie.clear();
+    if (b_cut > 0 && b_cut < 511) {
+      const int16_t lo_i = static_cast<int16_t>(int(kBaseI16) + (b_cut << 3));
+      const int16_t hi_i = static_cast<int16_t>(int(kBaseI16) + ((b_cut + 1) << 3));
+      auto scan_mid16 = [&](int lo, int hi, std::vector<int>& out_s, std::vector<int>& out_t) {
+        int g = lo;
+#if defined(__aarch64__)
+        const int16x8_t vlo = vdupq_n_s16(lo_i);
+        const uint16x8_t vabs_mask = vdupq_n_u16(0x7FFFu);
+        const uint16x8_t vinf = vdupq_n_u16(0x7F80u);
+        for (; g + 16 <= hi; g += 16) {
+          const uint16x8_t u0 = vld1q_u16(scores + g);
+          const uint16x8_t u1 = vld1q_u16(scores + g + 8);
+          const uint16x8_t m0 = vandq_u16(vcgeq_s16(vreinterpretq_s16_u16(u0), vlo),
+                                          vcleq_u16(vandq_u16(u0, vabs_mask), vinf));
+          const uint16x8_t m1 = vandq_u16(vcgeq_s16(vreinterpretq_s16_u16(u1), vlo),
+                                          vcleq_u16(vandq_u16(u1, vabs_mask), vinf));
+          if (vmaxvq_u16(vorrq_u16(m0, m1)) == 0u) continue;
+          if (vmaxvq_u16(m0) != 0u) {
+            for (int k = 0; k < 8; ++k) {
+              const uint16_t u = scores[g + k];
+              if ((u & 0x7FFFu) > 0x7F80u) continue;
+              const int16_t su = static_cast<int16_t>(u);
+              if (su >= hi_i) out_s.push_back(g + k);
+              else if (su >= lo_i) out_t.push_back(g + k);
+            }
+          }
+          if (vmaxvq_u16(m1) != 0u) {
+            for (int k = 8; k < 16; ++k) {
+              const uint16_t u = scores[g + k];
+              if ((u & 0x7FFFu) > 0x7F80u) continue;
+              const int16_t su = static_cast<int16_t>(u);
+              if (su >= hi_i) out_s.push_back(g + k);
+              else if (su >= lo_i) out_t.push_back(g + k);
+            }
+          }
+        }
+#endif
+        for (; g < hi; ++g) {
+          const uint16_t u = scores[g];
+          if ((u & 0x7FFFu) > 0x7F80u) continue;
+          const int16_t su = static_cast<int16_t>(u);
+          if (su >= hi_i) out_s.push_back(g);
+          else if (su >= lo_i) out_t.push_back(g);
+        }
+      };
+      if (nt <= 1) {
+        scan_mid16(0, complete, qsa_radix_strict, qsa_radix_tie);
+      } else {
+        for (int t = 0; t < nt; ++t) {
+          qsa_mt_strict[t].clear();
+          qsa_mt_tie[t].clear();
+          if (int(qsa_mt_strict[t].capacity()) < top_k) qsa_mt_strict[t].reserve(size_t(top_k));
+          if (int(qsa_mt_tie[t].capacity()) < top_k) qsa_mt_tie[t].reserve(size_t(top_k));
+        }
+        pool4.run_n(nt, [&](int tid, int n) {
+          const int lo = (complete * tid) / n;
+          const int hi = (complete * (tid + 1)) / n;
+          scan_mid16(lo, hi, qsa_mt_strict[tid], qsa_mt_tie[tid]);
+        });
+        for (int t = 0; t < nt; ++t) {
+          qsa_radix_strict.insert(qsa_radix_strict.end(), qsa_mt_strict[t].begin(), qsa_mt_strict[t].end());
+          qsa_radix_tie.insert(qsa_radix_tie.end(), qsa_mt_tie[t].begin(), qsa_mt_tie[t].end());
+        }
+      }
+    } else if (b_cut == 511) {
+      for (int g = 0; g < complete; ++g) {
+        const uint16_t u = scores[g];
+        if ((u & 0x7FFFu) <= 0x7F80u && static_cast<int16_t>(u) >= kMaxI16) {
+          qsa_radix_tie.push_back(g);
+        }
+      }
+    } else {
+      const int16_t hi_i = static_cast<int16_t>(int(kBaseI16) + (1 << 3));
+      for (int g = 0; g < complete; ++g) {
+        const uint16_t u = scores[g];
+        if ((u & 0x7FFFu) <= 0x7F80u && static_cast<int16_t>(u) >= hi_i) {
+          qsa_radix_strict.push_back(g);
+        } else {
+          qsa_radix_tie.push_back(g);
+        }
+      }
+    }
+    const int n_strict = static_cast<int>(qsa_radix_strict.size());
+    const int need = top_k - n_strict;
+    if (n_strict > top_k || need < 0 || need > static_cast<int>(qsa_radix_tie.size())) {
+      qsa_radix_tie.resize(size_t(complete));
+      for (int g = 0; g < complete; ++g) qsa_radix_tie[size_t(g)] = g;
+      std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + top_k, qsa_radix_tie.end(),
+                       score_better);
+      std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + top_k);
+      for (int g = 0; g < top_k; ++g) out_sorted[g] = qsa_radix_tie[size_t(g)];
+      return;
+    }
+    if (static_cast<int>(qsa_radix_tie.size()) > need) {
+      std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need, qsa_radix_tie.end(),
+                       score_better);
+    }
+    if (need > 0) {
+      std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need);
+    }
     int i = 0, j = 0, out_i = 0;
     const int* sp = qsa_radix_strict.data();
     const int* tp = qsa_radix_tie.data();
@@ -1616,6 +1990,7 @@ struct FastEngine {
   std::vector<int> qsa_cpu_order;
 
   void invalidate_qsa_slot_cache() {
+    if (!qsa_slot_any_valid) return;
     qsa_slot_any_valid = false;
     for (int s = 0; s < kNumStages; ++s) {
       qsa_slot_valid[s] = false;
@@ -1693,6 +2068,7 @@ struct FastEngine {
     int ion_kv_groups_cap = 0;
     int ion_kv_archived_len = 0;
     int ion_kv_dirty_rows = 0;
+    int ion_kv_zeroed_end = 0;
     bm_device_mem_t ion_hk_arch[kNumStages]{};
     bm_device_mem_t ion_hv_arch[kNumStages]{};
     bm_device_mem_t ion_qsa_keys[kNumStages]{};
@@ -1796,7 +2172,7 @@ struct FastEngine {
     return sz;
   }
 
-  void free_slot_ion_kv_arrays(bool& active, int& g_cap, int& arch_len, int& dirty_rows,
+  void free_slot_ion_kv_arrays(bool& active, int& g_cap, int& arch_len, int& dirty_rows, int& zeroed_end,
                                bm_device_mem_t hk[kNumStages], bm_device_mem_t hv[kNumStages],
                                bm_device_mem_t qk[kNumStages], void* qk_va[kNumStages], int& qk_cap) {
     for (int s = 0; s < kNumStages; ++s) {
@@ -1821,18 +2197,21 @@ struct FastEngine {
     g_cap = 0;
     arch_len = 0;
     dirty_rows = 0;
+    zeroed_end = 0;
     qk_cap = 0;
   }
 
   void free_active_ion_kv() {
     free_slot_ion_kv_arrays(ion_kv_active, ion_kv_groups_cap, ion_kv_archived_len, ion_kv_dirty_rows,
-                            ion_hk_arch, ion_hv_arch, ion_qsa_keys, ion_qsa_keys_vaddr, ion_qsa_keys_cap);
+                            ion_kv_zeroed_end, ion_hk_arch, ion_hv_arch, ion_qsa_keys, ion_qsa_keys_vaddr,
+                            ion_qsa_keys_cap);
     ion_qsa_keys_synced = 0;
   }
 
   void free_slot(SessionSlot& sl) {
     free_slot_ion_kv_arrays(sl.ion_kv_active, sl.ion_kv_groups_cap, sl.ion_kv_archived_len, sl.ion_kv_dirty_rows,
-                            sl.ion_hk_arch, sl.ion_hv_arch, sl.ion_qsa_keys, sl.ion_qsa_keys_vaddr, sl.ion_qsa_keys_cap);
+                            sl.ion_kv_zeroed_end, sl.ion_hk_arch, sl.ion_hv_arch, sl.ion_qsa_keys,
+                            sl.ion_qsa_keys_vaddr, sl.ion_qsa_keys_cap);
     for (auto it = sl.slot_mapped.rbegin(); it != sl.slot_mapped.rend(); ++it) {
       if (it->vaddr && dev) {
         bm_mem_unmap_device_mem(dev, it->vaddr, static_cast<int>(it->map_size));
@@ -1880,7 +2259,7 @@ struct FastEngine {
         ok &= alloc_mapped_raw(sl.slot_mapped, &sl.qsa_tail_mixed_buf[s], &sl.qsa_tail_mixed_vaddr[s],
                                4u * kHidden * 2u, /*cached=*/true);
       }
-      sl.qsa_group_to_slot[s].assign(size_t(qsa_max_groups), int16_t(-1));
+      // Lazy-allocate Host-RAM qsa_group_to_slot only when Host incremental gather runs.
       std::fill(std::begin(sl.qsa_slot_group[s]), std::end(sl.qsa_slot_group[s]), -1);
     }
     if (!use_cpu_rope && decode_prep_is_rope) {
@@ -1905,20 +2284,40 @@ struct FastEngine {
         return false;
       }
     }
-    for (int i = 0; i < kNumLinear; ++i) {
-      std::memset(sl.rec_vaddr[i], 0, kRecElems * 2u);
-      if (!flush_cached(sl.rec_buf[i], kRecElems * 2u)) return false;
-    }
     if (bm_memcpy_s2d_partial(dev, sl.ple_hist_buf[0], z.data(), kResDim * kPleHistCols * 2u) != BM_SUCCESS) {
       return false;
     }
+    auto zero_mapped = [&](int lo, int hi) {
+      for (int idx = lo; idx < hi; ++idx) {
+        if (idx < kNumLinear) {
+          std::memset(sl.rec_vaddr[idx], 0, kRecElems * 2u);
+        } else {
+          const int kvi = idx - kNumLinear;
+          const int s = kvi / 2;
+          if ((kvi & 1) == 0) {
+            std::memset(sl.hk_vaddr[s], 0, kv_dev_bytes);
+            if (sl.qsa_tail_mixed_vaddr[s]) std::memset(sl.qsa_tail_mixed_vaddr[s], 0, 4u * kHidden * 2u);
+          } else {
+            std::memset(sl.hv_vaddr[s], 0, kv_dev_bytes);
+          }
+        }
+      }
+    };
+    const int total_bufs = kNumLinear + kNumStages * 2;
+    if (pool4.started && pool4.num_threads > 1) {
+      pool4.run_n(std::min(4, pool4.num_threads), [&](int tid, int nt) {
+        zero_mapped((total_bufs * tid) / nt, (total_bufs * (tid + 1)) / nt);
+      });
+    } else {
+      zero_mapped(0, total_bufs);
+    }
+    for (int i = 0; i < kNumLinear; ++i) {
+      if (!flush_cached(sl.rec_buf[i], kRecElems * 2u)) return false;
+    }
     for (int s = 0; s < kNumStages; ++s) {
-      std::memset(sl.hk_vaddr[s], 0, kv_dev_bytes);
-      std::memset(sl.hv_vaddr[s], 0, kv_dev_bytes);
       if (!flush_cached(sl.hk_buf[s], kv_dev_bytes)) return false;
       if (!flush_cached(sl.hv_buf[s], kv_dev_bytes)) return false;
       if (sl.qsa_tail_mixed_vaddr[s]) {
-        std::memset(sl.qsa_tail_mixed_vaddr[s], 0, 4u * kHidden * 2u);
         if (!flush_cached(sl.qsa_tail_mixed_buf[s], 4u * kHidden * 2u)) return false;
       }
     }
@@ -1974,6 +2373,7 @@ struct FastEngine {
     std::swap(ion_kv_groups_cap, sl.ion_kv_groups_cap);
     std::swap(ion_kv_archived_len, sl.ion_kv_archived_len);
     std::swap(ion_kv_dirty_rows, sl.ion_kv_dirty_rows);
+    std::swap(ion_kv_zeroed_end, sl.ion_kv_zeroed_end);
     std::swap(ion_qsa_keys_cap, sl.ion_qsa_keys_cap);
     std::swap(ion_qsa_keys_synced, sl.ion_qsa_keys_synced);
     std::swap(host_kv_len, sl.host_kv_len);
@@ -2163,9 +2563,34 @@ struct FastEngine {
     return true;
   }
 
+  static constexpr int kIonKvZeroAheadRows = 256;
+  static constexpr int kIonKvDecodeHeadroom = 256;
+
+  // Guarantee every unpopulated row in [valid_rows_start .. align_up_4(need_rows_end)) of
+  // ion_hk_arch / ion_hv_arch is zeroed (in 256-row ~5 MiB windows = ~0.25 ms once per 256
+  // tokens instead of zeroing 640-1280 MiB upfront on power-of-2 capacity growth).
+  bool ensure_ion_kv_zeroed_upto(int need_rows_end, int valid_rows_start, bool latch_fault = true) {
+    if (!ion_kv_active || ion_kv_groups_cap <= 0) return true;
+    const int cap_rows = ion_kv_groups_cap * kQsaGroup;
+    const int req = std::min(cap_rows, ((std::max(0, need_rows_end) + kQsaGroup - 1) / kQsaGroup) * kQsaGroup);
+    if (ion_kv_zeroed_end >= req) return true;
+    const int start = std::min(cap_rows, std::max(ion_kv_zeroed_end, std::max(0, valid_rows_start)));
+    const int target = std::min(cap_rows, std::max(req, start + kIonKvZeroAheadRows));
+    if (target > start) {
+      if (!zero_ion_kv_range(ion_hk_arch, ion_hv_arch,
+                             size_t(start) * kKvRowBytes,
+                             size_t(target - start) * kKvRowBytes,
+                             latch_fault)) {
+        return false;
+      }
+    }
+    ion_kv_zeroed_end = std::max(ion_kv_zeroed_end, target);
+    return true;
+  }
+
   // O6: Lazy ION-resident 128K QSA KV archive allocator (8K->16K->32K->64K->128K, each alloc <= 128 MiB).
-  // Zero-initializes all unpopulated KV rows so recycled ION memory can never inject NaN into masked
-  // tail rows during 4-row QSA block gather. Falls back cleanly to Host RAM on OOM.
+  // Zero-initializes a small sliding lookahead window (256 rows) on alloc/growth and before any partial
+  // 4-row QSA block gather so recycled ION pages can never inject NaN without a 100-200 ms tail-zero spike.
   bool ensure_ion_kv_capacity(int need_rows) {
     if (!ion_kv_default_enabled || !qsa_kv_gather_net || qsa_kv_gather_arch_groups.empty()) return false;
     const int need_g = std::max(1, (need_rows + kQsaGroup - 1) / kQsaGroup);
@@ -2216,14 +2641,11 @@ struct FastEngine {
     }
     if (!ok) {
       cleanup_new();
-      if (ion_kv_active) {
-        sync_ion_kv_to_host();
-        free_active_ion_kv();
-      }
       return false;
     }
 
-    const size_t old_kv_b = ion_kv_active ? (size_t(ion_kv_archived_len) * kKvRowBytes) : 0u;
+    const int old_rows = ion_kv_active ? ion_kv_archived_len : 0;
+    const size_t old_kv_b = size_t(old_rows) * kKvRowBytes;
     // Preserve existing archived KV & compressed keys on lazy capacity growth (e.g. 8K -> 16K -> 32K),
     // syncing every 4 stages (<= 12 async D2D ops in flight) to stay within the 16-slot hardware FIFO.
     if (ion_kv_active) {
@@ -2256,15 +2678,15 @@ struct FastEngine {
         return false;
       }
     }
-    // Zero-initialize all unpopulated tail bytes [old_kv_b .. kv_alloc_bytes) of new_hk / new_hv
-    // (cv84x6 ION malloc recycles freed physical pages without sanitization).
-    if (kv_alloc_bytes > old_kv_b) {
-      if (!zero_ion_kv_range(new_hk, new_hv, old_kv_b, kv_alloc_bytes - old_kv_b, /*latch_fault=*/false)) {
+    // Zero only the immediate 256-row sliding lookahead past old_rows (<= 5 MiB, ~0.25 ms);
+    // subsequent prefill/decode calls advance ion_kv_zeroed_end via ensure_ion_kv_zeroed_upto().
+    const int cap_rows = target_g * kQsaGroup;
+    const int aligned_old = ((old_rows + kQsaGroup - 1) / kQsaGroup) * kQsaGroup;
+    const int init_zero_end = std::min(cap_rows, aligned_old + kIonKvZeroAheadRows);
+    if (init_zero_end > old_rows) {
+      if (!zero_ion_kv_range(new_hk, new_hv, old_kv_b,
+                             size_t(init_zero_end - old_rows) * kKvRowBytes, /*latch_fault=*/false)) {
         cleanup_new();
-        if (ion_kv_active) {
-          sync_ion_kv_to_host();
-          free_active_ion_kv();
-        }
         return false;
       }
     }
@@ -2286,8 +2708,29 @@ struct FastEngine {
     ion_kv_groups_cap = target_g;
     ion_qsa_keys_cap = target_qk_g;
     ion_kv_dirty_rows = keep_arch;
+    ion_kv_zeroed_end = init_zero_end;
     ion_kv_active = true;
     return true;
+  }
+
+  // Try allocating with decode headroom first so power-of-2 prompts (16K/32K/64K) do not
+  // trigger an ION doubling + D2D archive copy on Decode Step 0; fall back cleanly to exact
+  // need_rows on OOM before ever dropping back to Host-RAM KV.
+  bool ensure_ion_kv_capacity_with_headroom(int exact_rows, int headroom_rows = kIonKvDecodeHeadroom) {
+    const int max_rows = qsa_kv_gather_arch_groups.empty() ? capacity
+                                                           : std::min(capacity, qsa_kv_gather_arch_groups.back() * kQsaGroup);
+    if (headroom_rows > 0) {
+      const int with_hr = std::min(max_rows, exact_rows + headroom_rows);
+      if (with_hr > exact_rows && ensure_ion_kv_capacity(with_hr)) {
+        return true;
+      }
+    }
+    if (ensure_ion_kv_capacity(exact_rows)) return true;
+    if (ion_kv_active) {
+      sync_ion_kv_to_host();
+      free_active_ion_kv();
+    }
+    return false;
   }
 
   bool upload_qsa_keys_to_ion(int g_start, int n_groups) {
@@ -2322,6 +2765,12 @@ struct FastEngine {
     if (qsa_tail_valid_start == grp_start && qsa_tail_valid_rows >= grp_row) return true;
     const size_t full_b = 4u * kHidden * 2u;
     if (grp_row == 0) {
+      if (qsa_group_q1_stage >= 0) {
+        // Stage 2 (N=1) reads only row grp_row on steps 0..2; by step 3 all 4 rows are written by TPU.
+        qsa_tail_valid_start = grp_start;
+        qsa_tail_valid_rows = 0;
+        return true;
+      }
       for (int s = 0; s < kNumStages; ++s) {
         std::memset(qsa_tail_mixed_vaddr[s], 0, full_b);
         if (!flush_cached(qsa_tail_mixed_buf[s], full_b)) return false;
@@ -2346,8 +2795,10 @@ struct FastEngine {
   }
 
   // Archive [ion_kv_archived_len .. length) KV into ION-resident 128K archive (fast D2D from hk_buf or S2D from host_hk).
-  bool ensure_ion_kv_archived(int extra_headroom_rows = 1) {
-    if (!ensure_ion_kv_capacity(length + std::max(0, extra_headroom_rows))) return false;
+  bool ensure_ion_kv_archived(int extra_headroom_rows = 1, int decode_headroom_rows = kIonKvDecodeHeadroom) {
+    if (!ensure_ion_kv_capacity_with_headroom(length + std::max(0, extra_headroom_rows), decode_headroom_rows)) {
+      return false;
+    }
     if (ion_kv_archived_len < length) {
       const size_t start_r = size_t(ion_kv_archived_len);
       const size_t add_r = size_t(length - ion_kv_archived_len);
@@ -3389,6 +3840,7 @@ struct FastEngine {
         if (!zero_ion_kv_range(ion_hk_arch, ion_hv_arch, 0, size_t(clear_rows) * kKvRowBytes)) {
           return false;
         }
+        ion_kv_zeroed_end = std::max(ion_kv_zeroed_end, clear_rows);
       }
       ion_kv_dirty_rows = 0;
       if (ion_qsa_keys_cap > 0) {
@@ -3404,6 +3856,7 @@ struct FastEngine {
     cos_hist.clear();
     sin_hist.clear();
     for (int s = 0; s < kNumStages; ++s) {
+      qsa_prev_top[s].clear();
       mixed_hist[s].clear();
       host_hk[s].clear(3);
       host_hv[s].clear(3);
@@ -6906,6 +7359,9 @@ struct FastEngine {
     if (use_ion_qsa_stage) {
       const bool is_padded = (vL < L);
       ion_kv_dirty_rows = std::max(ion_kv_dirty_rows, pos + (is_padded ? vL : L));
+      if ((vL % kQsaGroup) != 0) {
+        if (!ensure_ion_kv_zeroed_upto(pos + vL + kQsaGroup, pos + vL)) return false;
+      }
       // 1) Pre-FA: write K/V directly to ion_hk_arch[s][pos:] / ion_hv_arch[s][pos:] (zero copy when exact!)
       {
         const double t0 = profile ? now_us() : 0.0;
@@ -7064,7 +7520,8 @@ struct FastEngine {
             make_t(view_mem(ion_qsa_keys[s], 0, size_t(sl.g_pad) * 128u * 2u),
                    sc_net->input_dtypes[1], sc_st.input_shapes[1]),
         };
-        bm_tensor_t sout = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(sl.g_pad) * 4u),
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
+        bm_tensor_t sout = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(sl.g_pad) * sc_elem_b),
                                   sc_net->output_dtypes[0], sc_st.output_shapes[0]);
         return launch(sc_net, sins, &sout);
       };
@@ -7072,13 +7529,17 @@ struct FastEngine {
       int32_t idx_576[kQsaTopGroups + 64];
       auto stage_idx576_from_scores = [&](const IonQsaSlice& sl) -> bool {
         const double tga0 = profile ? now_us() : 0.0;
-        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(sl.g_hist) * 4u));
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(sl.g_hist) * sc_elem_b));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
                                                  static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
-        const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
-        fast_top_k_sorted(scores, sl.g_hist, top_blocks, idx_576);
+        if (qsa_score_output_is_bf16) {
+          fast_top_k_sorted_bf16(static_cast<const uint16_t*>(pf_qsa_scores_vaddr), sl.g_hist, top_blocks, idx_576);
+        } else {
+          fast_top_k_sorted(static_cast<const float*>(pf_qsa_scores_vaddr), sl.g_hist, top_blocks, idx_576);
+        }
         const int g_slice = sl.slice_valid / kQsaGroup;
         for (int i = 0; i < 64; ++i) {
           idx_576[top_blocks + i] = (i < g_slice) ? (sl.g_hist + i) : 0;
@@ -7276,11 +7737,10 @@ struct FastEngine {
     const uint16_t* mixed_p = static_cast<const uint16_t*>(pf_mixed_tmp_vaddr);
     const uint16_t* k_new_p = static_cast<const uint16_t*>(pf_k_tmp_vaddr);
     const uint16_t* v_new_p = static_cast<const uint16_t*>(pf_v_tmp_vaddr);
-    std::vector<int> group_order;
     int qsa_grp_cached_base = -1;
 
     // Helper: 8-core FastPool gather of 512 x 4-row blocks + slice_valid local KV rows into target bank_s
-    auto gather_slice_into_bank = [&](int bank_s, int off, int mq, int slice_valid, const int* sel_g) -> bool {
+    auto gather_slice_into_bank = [&](int bank_s, int off, int mq, int slice_valid, const int32_t* sel_g) -> bool {
       constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;  // 4096 B
       uint8_t* hk_dst = static_cast<uint8_t*>(hk_vaddr[bank_s]);
       uint8_t* hv_dst = static_cast<uint8_t*>(hv_vaddr[bank_s]);
@@ -7337,29 +7797,25 @@ struct FastEngine {
       int slice_valid = 0;
       int fa_st = -1;
       int mk = 0;
-      std::vector<int> sel_groups;
+      std::vector<int32_t> sel_groups;
     };
     std::vector<QsaSlicePlan> plans;
     plans.reserve(size_t((vL + 255) / 256) + 2);
     std::vector<float> pending_scores;
+    std::vector<uint16_t> pending_scores_bf16;
     int pending_plan_idx = -1;
     int pending_g_hist = 0;
     bool plan0_pre_gathered = false;
 
     auto finish_pending_topk = [&]() {
       if (pending_plan_idx < 0) return;
-      const float* scores = pending_scores.data();
-      group_order.resize(size_t(pending_g_hist));
-      std::iota(group_order.begin(), group_order.end(), 0);
-      std::nth_element(group_order.begin(), group_order.begin() + top_blocks, group_order.end(),
-                       [scores](int a, int b) {
-                         if (scores[a] != scores[b]) return scores[a] > scores[b];
-                         return a < b;
-                       });
       auto& dst = plans[size_t(pending_plan_idx)].sel_groups;
       dst.resize(size_t(top_blocks));
-      std::memcpy(dst.data(), group_order.data(), size_t(top_blocks) * sizeof(int));
-      std::sort(dst.begin(), dst.end());
+      if (qsa_score_output_is_bf16) {
+        fast_top_k_sorted_bf16(pending_scores_bf16.data(), pending_g_hist, top_blocks, dst.data());
+      } else {
+        fast_top_k_sorted(pending_scores.data(), pending_g_hist, top_blocks, dst.data());
+      }
       pending_plan_idx = -1;
     };
 
@@ -7441,11 +7897,12 @@ struct FastEngine {
         const double ts0 = profile ? now_us() : 0.0;
         const auto* sc_net = qsa_score_net;
         const auto& sst = sc_net->stages[sc_st];
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
         bm_tensor_t ins[2] = {
             make_t(q_slice_dev, sc_net->input_dtypes[0], sst.input_shapes[0]),
             make_t(view_mem(qsa_sel_k_dev, 0, size_t(g_pad) * 128u * k_sel_elem_b), sc_net->input_dtypes[1], sst.input_shapes[1]),
         };
-        bm_tensor_t out0 = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * 4),
+        bm_tensor_t out0 = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * sc_elem_b),
                                   sc_net->output_dtypes[0], sst.output_shapes[0]);
         if (!launch(sc_net, ins, &out0)) return false;
 
@@ -7510,13 +7967,19 @@ struct FastEngine {
       plans.push_back(std::move(plan));
       {
         const double tga0 = profile ? now_us() : 0.0;
-        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(g_hist) * 4u));
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(g_hist) * sc_elem_b));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
                                                  static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
-        pending_scores.resize(size_t(g_hist));
-        std::memcpy(pending_scores.data(), pf_qsa_scores_vaddr, size_t(g_hist) * 4);
+        if (qsa_score_output_is_bf16) {
+          pending_scores_bf16.resize(size_t(g_hist));
+          std::memcpy(pending_scores_bf16.data(), pf_qsa_scores_vaddr, size_t(g_hist) * 2u);
+        } else {
+          pending_scores.resize(size_t(g_hist));
+          std::memcpy(pending_scores.data(), pf_qsa_scores_vaddr, size_t(g_hist) * 4u);
+        }
         pending_plan_idx = static_cast<int>(plans.size()) - 1;
         pending_g_hist = g_hist;
         if (profile) prof_pf_qsa_gath_us += (now_us() - tga0);
@@ -7987,6 +8450,11 @@ struct FastEngine {
         ion_qsa_keys_synced = qsa_groups_done;
         qsa_tail_valid_start = -1;
         qsa_tail_valid_rows = 0;
+        if (is_last_chunk) {
+          // Pre-zero the next 256-row sliding lookahead window (~5 MiB, ~0.25 ms) at the end of prefill
+          // so Decode Step 0..255 runs zero ION memsets and preserves the exact 11-sync decode path.
+          if (!ensure_ion_kv_zeroed_upto(length + kIonKvZeroAheadRows, length)) return false;
+        }
       } else {
         host_kv_len = length;
         qsa_groups_done = length / kQsaGroup;
@@ -8589,8 +9057,17 @@ struct FastEngine {
     if (local_grp_start < 0 || size_t(local_grp_start + grp_row + 1) * kRopeDim > cos_hist.size()) {
       return false;
     }
+    const bool use_q1 = (use_ion_fast && grp_row < kQsaGroup - 1 && qsa_group_q1_stage >= 0);
     if (use_ion_fast) {
-      if (qsa_group_cs_is_bf16) {
+      if (use_q1) {
+        if (qsa_group_cs_is_bf16) {
+          std::memcpy(qsa_tail_cos_vaddr, h_c, kRopeDim * 2u);
+          std::memcpy(qsa_tail_sin_vaddr, h_s, kRopeDim * 2u);
+        } else {
+          std::memcpy(qsa_tail_cos_vaddr, h_cos, kRopeDim * 4u);
+          std::memcpy(qsa_tail_sin_vaddr, h_sin, kRopeDim * 4u);
+        }
+      } else if (qsa_group_cs_is_bf16) {
         uint16_t* tc_p = static_cast<uint16_t*>(qsa_tail_cos_vaddr);
         uint16_t* ts_p = static_cast<uint16_t*>(qsa_tail_sin_vaddr);
         std::memset(tc_p, 0, 4u * kRopeDim * 2u);
@@ -8654,31 +9131,52 @@ struct FastEngine {
 
       auto enqueue_qsa_grp_and_score = [&](int stg) -> bool {
         const auto* gnet = qsa_group_net[stg];
-        const auto& gst = gnet->stages[0];
-        bm_device_mem_t comp_dst = (grp_row + 1 == kQsaGroup)
-                                       ? view_mem(ion_qsa_keys[stg], size_t(grp_idx) * 128u * 2u, 128u * 2u)
-                                       : view_mem(qsa_comp_out_dev, 0, 128u * 2u);
         const size_t cs_elem_b = qsa_group_cs_is_bf16 ? 2u : 4u;
-        bm_tensor_t gins[3] = {
-            make_t(view_mem(qsa_tail_mixed_buf[stg], 0, 4u * kHidden * 2u), gnet->input_dtypes[0], gst.input_shapes[0]),
-            make_t(view_mem(qsa_tail_cos_buf, 0, 4u * kRopeDim * cs_elem_b), gnet->input_dtypes[1], gst.input_shapes[1]),
-            make_t(view_mem(qsa_tail_sin_buf, 0, 4u * kRopeDim * cs_elem_b), gnet->input_dtypes[2], gst.input_shapes[2]),
-        };
-        bm_tensor_t gouts[2] = {
-            make_t(view_mem(qsa_queries_dev, 0, 4u * 4u * 128u * 2u), gnet->output_dtypes[0], gst.output_shapes[0]),
-            make_t(comp_dst, gnet->output_dtypes[1], gst.output_shapes[1]),
-        };
-        if (!launch(gnet, gins, gouts)) return false;
+        bm_device_mem_t q_for_score{};
+        if (use_q1) {
+          const auto& gst = gnet->stages[qsa_group_q1_stage];
+          bm_tensor_t gins[3] = {
+              make_t(view_mem(qsa_tail_mixed_buf[stg], tail_row_off, kHidden * 2u), gnet->input_dtypes[0], gst.input_shapes[0]),
+              make_t(view_mem(qsa_tail_cos_buf, 0, kRopeDim * cs_elem_b), gnet->input_dtypes[1], gst.input_shapes[1]),
+              make_t(view_mem(qsa_tail_sin_buf, 0, kRopeDim * cs_elem_b), gnet->input_dtypes[2], gst.input_shapes[2]),
+          };
+          bm_tensor_t gouts[2] = {
+              make_t(view_mem(qsa_queries_dev, 0, 4u * 128u * 2u), gnet->output_dtypes[0], gst.output_shapes[0]),
+              make_t(view_mem(qsa_comp_out_dev, 0, 128u * 2u), gnet->output_dtypes[1], gst.output_shapes[1]),
+          };
+          if (!launch(gnet, gins, gouts)) return false;
+          q_for_score = view_mem(qsa_queries_dev, 0, 4u * 128u * 2u);
+        } else {
+          const auto& gst = gnet->stages[0];
+          bm_device_mem_t comp_dst = (grp_row + 1 == kQsaGroup)
+                                         ? view_mem(ion_qsa_keys[stg], size_t(grp_idx) * 128u * 2u, 128u * 2u)
+                                         : view_mem(qsa_comp_out_dev, 0, 128u * 2u);
+          bm_tensor_t gins[3] = {
+              make_t(view_mem(qsa_tail_mixed_buf[stg], 0, 4u * kHidden * 2u), gnet->input_dtypes[0], gst.input_shapes[0]),
+              make_t(view_mem(qsa_tail_cos_buf, 0, 4u * kRopeDim * cs_elem_b), gnet->input_dtypes[1], gst.input_shapes[1]),
+              make_t(view_mem(qsa_tail_sin_buf, 0, 4u * kRopeDim * cs_elem_b), gnet->input_dtypes[2], gst.input_shapes[2]),
+          };
+          bm_tensor_t gouts[2] = {
+              make_t(view_mem(qsa_queries_dev, 0, 4u * 4u * 128u * 2u), gnet->output_dtypes[0], gst.output_shapes[0]),
+              make_t(comp_dst, gnet->output_dtypes[1], gst.output_shapes[1]),
+          };
+          if (!launch(gnet, gins, gouts)) return false;
+          q_for_score = view_mem(qsa_queries_dev, size_t(grp_row) * 4u * 128u * 2u, 4u * 128u * 2u);
+        }
         bm_tensor_t sins[2] = {
-            make_t(view_mem(qsa_queries_dev, size_t(grp_row) * 4u * 128u * 2u, 4u * 128u * 2u),
-                   sc_net->input_dtypes[0], sc_s.input_shapes[0]),
+            make_t(q_for_score, sc_net->input_dtypes[0], sc_s.input_shapes[0]),
             make_t(view_mem(ion_qsa_keys[stg], 0, size_t(g_pad) * 128u * 2u),
                    sc_net->input_dtypes[1], sc_s.input_shapes[1]),
         };
-        bm_tensor_t sout = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * 4u),
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
+        bm_tensor_t sout = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * sc_elem_b),
                                   sc_net->output_dtypes[0], sc_s.output_shapes[0]);
         return launch(sc_net, sins, &sout);
       };
+
+      // Guarantee unpopulated rows in the current 4-row block [pos .. align_up_4(pos+1)) are zeroed
+      // before shift_head/shift_stage writes row pos and qsa_kv_gather gathers grp_idx.
+      if (!ensure_ion_kv_zeroed_upto(pos + 1, pos)) return false;
 
       invalidate_dec_mask_cache();
       // Pre-write invariant QSA decode mask ONCE per token (saves 10x 4.6 KiB WC copies per token!)
@@ -8694,16 +9192,40 @@ struct FastEngine {
       }
       int32_t idx_513[kQsaTopGroups + 1];
       uint16_t* dec_mask_u16 = static_cast<uint16_t*>(dec_mask_vaddr);
+      int overlap_sum = 0;
+      int overlap_cnt = 0;
 
-      auto select_and_stage_gather = [&]() -> bool {
+      auto select_and_stage_gather = [&](int stg) -> bool {
         const double ts0 = profile ? now_us() : 0.0;
-        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(complete) * 4u));
+        const size_t sc_elem_b = qsa_score_output_is_bf16 ? 2u : 4u;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(complete) * sc_elem_b));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
                                                  static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
-        const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
-        fast_top_k_sorted(scores, complete, kQsaTopGroups, idx_513);
+        if (qsa_score_output_is_bf16) {
+          fast_top_k_sorted_bf16(static_cast<const uint16_t*>(pf_qsa_scores_vaddr), complete, kQsaTopGroups, idx_513);
+        } else {
+          fast_top_k_sorted(static_cast<const float*>(pf_qsa_scores_vaddr), complete, kQsaTopGroups, idx_513);
+        }
+        if (log_qsa_overlap && complete > kQsaTopGroups) {
+          auto& prev = qsa_prev_top[stg];
+          if (int(prev.size()) == kQsaTopGroups) {
+            int i = 0, j = 0, common = 0;
+            while (i < kQsaTopGroups && j < kQsaTopGroups) {
+              if (prev[size_t(i)] == idx_513[j]) {
+                ++common; ++i; ++j;
+              } else if (prev[size_t(i)] < idx_513[j]) {
+                ++i;
+              } else {
+                ++j;
+              }
+            }
+            overlap_sum += common;
+            ++overlap_cnt;
+          }
+          prev.assign(idx_513, idx_513 + kQsaTopGroups);
+        }
         if (grp_row < kQsaGroup - 1) {
           idx_513[kQsaTopGroups] = grp_idx;
         } else if (idx_513[kQsaTopGroups - 1] == grp_idx) {
@@ -8737,7 +9259,7 @@ struct FastEngine {
       bm_device_mem_t msk_view = view_mem(dec_mask_bf16, 0, size_t(win2) * 2u);
       // Bursts 1..9: [qsa_kv_gather(s) + shift_stage(s) + qsa_group(s+1) + qsa_score(s+1)] -> sync
       for (int s = 0; s < kNumStages - 1; ++s) {
-        if (!select_and_stage_gather()) return false;
+        if (!select_and_stage_gather(s)) return false;
         if (!launch_qsa_kv_gather(s, s, kQsaTopGroups + 1, qsa_kv_idx_buf) ||
             !launch_shift_stage(s, win_st,
                                 res_buf[(s + 1) & 1], res_buf[s & 1],
@@ -8755,7 +9277,7 @@ struct FastEngine {
       }
 
       // Burst 10: qsa_kv_gather(9) + shift_tail (+ lm_head) -> final sync
-      if (!select_and_stage_gather()) return false;
+      if (!select_and_stage_gather(kNumStages - 1)) return false;
       if (!launch_qsa_kv_gather(kNumStages - 1, kNumStages - 1, kQsaTopGroups + 1, qsa_kv_idx_buf) ||
           !launch_shift_tail(win_st, res_buf[0], res_buf[1],
                              shift_qg_buf[1], shift_ainj_buf[1], msk_view)) {
@@ -8764,6 +9286,14 @@ struct FastEngine {
       if (compute_logits && !launch_lm_head(res_buf[1])) return false;
       if (!sync_dev()) return false;
       spec_cancel.store(true, std::memory_order_release);
+      if (log_qsa_overlap && overlap_cnt > 0) {
+        const double avg_common = double(overlap_sum) / double(overlap_cnt);
+        std::fprintf(stderr,
+                     "[q4f-overlap] pos=%d complete=%d avg_common=%.1f/%d (%.2f%%) avg_new=%.1f\n",
+                     pos, complete, avg_common, kQsaTopGroups,
+                     100.0 * avg_common / double(kQsaTopGroups),
+                     double(kQsaTopGroups) - avg_common);
+      }
 
       ion_kv_archived_len = pos + 1;
       if (grp_row + 1 == kQsaGroup) {
@@ -9259,6 +9789,7 @@ struct FastEngine {
             new_groups[n_new++] = g;
           }
         }
+        qsa_slot_any_valid = true;
         for (int sl = 0; sl < kQsaTopGroups; ++sl) {
           if (sl >= n_grp || !keep_slot[sl]) {
             const int old_g = qsa_slot_group[s][sl];
@@ -10515,7 +11046,8 @@ struct FastEngine {
     const uint8_t* p_kv = p;
     bool restored_ion_kv = false;
     if (hdr.length > kQsaExactThreshold) {
-      if (ion_kv_default_enabled && qsa_kv_gather_net && ensure_ion_kv_capacity(hdr.length + 1)) {
+      if (ion_kv_default_enabled && qsa_kv_gather_net &&
+          ensure_ion_kv_capacity_with_headroom(hdr.length + 1, kIonKvDecodeHeadroom)) {
         // O6: Direct S2D upload from snapshot buffer into ION-resident 128K KV archive (skips 800 MiB Host copy
         // AND eliminates the 385 ms step0 archive upload penalty on 40K Prefix Cache hits!)
         bool s2d_ok = true;
@@ -10532,16 +11064,11 @@ struct FastEngine {
           }
         }
         if (s2d_ok) {
-          const int cap_rows = ion_kv_groups_cap * kQsaGroup;
-          const int aligned_len = std::min(cap_rows, ((hdr.length + kQsaGroup - 1) / kQsaGroup) * kQsaGroup);
-          const int zero_end = std::min(cap_rows, std::max(ion_kv_dirty_rows, aligned_len));
-          if (zero_end > hdr.length) {
-            if (!zero_ion_kv_range(ion_hk_arch, ion_hv_arch,
-                                   size_t(hdr.length) * kKvRowBytes,
-                                   size_t(zero_end - hdr.length) * kKvRowBytes,
-                                   /*latch_fault=*/false)) {
-              s2d_ok = false;
-            }
+          // Reset sliding zero watermark to hdr.length so any stale rows from a prior longer session
+          // or uninitialized tail rows in the partial 4-row block are guaranteed zeroed before gather.
+          ion_kv_zeroed_end = hdr.length;
+          if (!ensure_ion_kv_zeroed_upto(hdr.length + 1, hdr.length, /*latch_fault=*/false)) {
+            s2d_ok = false;
           }
         }
         if (s2d_ok) {
@@ -10631,6 +11158,7 @@ struct FastEngine {
       p += cs_b;
     }
     for (int s = 0; s < kNumStages; ++s) {
+      qsa_prev_top[s].clear();
       qsa_compressed[s].clear();
       qsa_compressed_bf16[s].clear();
       if (qsa_groups_done > 0) {
@@ -10860,6 +11388,12 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
   e->use_qsa_pf_overlap = !(no_qpf_ov_env && std::strcmp(no_qpf_ov_env, "1") == 0);
   const char* no_sprec_env = std::getenv("CV_Q4F_NO_SNAP_PRECOMPRESS");
   e->snap_precompress_enabled = !(no_sprec_env && std::strcmp(no_sprec_env, "1") == 0);
+  const char* topk_th_env = std::getenv("CV_Q4F_TOPK_THREADS");
+  if (topk_th_env && topk_th_env[0]) {
+    e->topk_mt_threads = std::max(1, std::atoi(topk_th_env));
+  }
+  const char* ov_log_env = std::getenv("CV_Q4F_LOG_QSA_OVERLAP");
+  e->log_qsa_overlap = (ov_log_env && std::strcmp(ov_log_env, "1") == 0);
   e->use_lm_argmax = (e->lm_head_net->output_num >= kLmChunks + 2);
   e->conv_is_channel_last = e->conv_packed || (!e->use_shift_stage && e->stage_net[0]->stages[0].input_shapes[1].dims[1] == kConvK);
 
@@ -11066,7 +11600,19 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
             if (gpad > e->qsa_score_max_gpad) e->qsa_score_max_gpad = gpad;
           }
           e->qsa_score_is_bf16 = (e->qsa_score_net->input_dtypes[0] == BM_BFLOAT16);
+          e->qsa_score_output_is_bf16 = (e->qsa_score_net->output_dtypes[0] == BM_BFLOAT16);
           e->qsa_group_batch_len = grp_blen;
+          const char* q1_env = std::getenv("CV_Q4F_QSA_GROUP_Q1");
+          bool allow_q1 = !(q1_env && std::strcmp(q1_env, "0") == 0);
+          bool all_have_q1 = allow_q1;
+          for (int s = 0; all_have_q1 && s < kNumStages; ++s) {
+            if (e->qsa_group_net[s]->stage_num < 3 ||
+                e->qsa_group_net[s]->stages[2].input_shapes[0].dims[0] != 1 ||
+                e->qsa_group_net[s]->stages[2].output_shapes[0].dims[0] != 1) {
+              all_have_q1 = false;
+            }
+          }
+          e->qsa_group_q1_stage = all_have_q1 ? 2 : -1;
           e->has_batched_qsa = !e->qsa_score_configs.empty();
         }
       }
@@ -11085,7 +11631,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       std::fprintf(stderr,
                    "[q4f] decoupled static prefill enabled: shift=%d ion_kv=%d max_L=%d min_L=%d gdn_max=%d moe=%s "
                    "(packed=%d max_M=%d 4x=%zu 2x=%zu tpu_rg=%d) fa=(max_mq=%d max_mk=%d) batched_qsa=%d "
-                   "(bf16=%d/%d grp_N=%d max_G=%d)\n",
+                   "(bf16=%d/%d sc_out=%s q1=%d grp_N=%d max_G=%d)\n",
                    int(e->use_shift_stage), int(e->ion_kv_default_enabled),
                    e->pf_max_len, e->pf_lens.front(), e->pf_gdn_lens.back(),
                    e->use_expert_mlp_moe ? "a16_expert_mlp" : "cap16_mlp",
@@ -11094,6 +11640,8 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
                    e->pf_exp_4x_lens.size(), e->pf_exp_2x_lens.size(), e->tpu_row_gather_mode,
                    e->pf_fa_max_mq, e->pf_fa_max_mk,
                    int(e->has_batched_qsa), int(e->qsa_group_is_bf16), int(e->qsa_score_is_bf16),
+                   e->qsa_score_output_is_bf16 ? "bf16" : "f32",
+                   int(e->qsa_group_q1_stage >= 0),
                    e->qsa_group_batch_len, e->qsa_score_max_gpad);
     }
   } else if (allow_bpf && opt_net("qwen4_pf_L0") != nullptr) {
@@ -11181,6 +11729,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
             if (gpad > e->qsa_score_max_gpad) e->qsa_score_max_gpad = gpad;
           }
           e->qsa_score_is_bf16 = (e->qsa_score_net->input_dtypes[0] == BM_BFLOAT16);
+          e->qsa_score_output_is_bf16 = (e->qsa_score_net->output_dtypes[0] == BM_BFLOAT16);
           e->qsa_group_batch_len = grp_blen;
           e->has_batched_qsa = !e->qsa_score_configs.empty();
         }

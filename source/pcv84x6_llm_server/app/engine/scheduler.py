@@ -84,6 +84,8 @@ class Request:
     session: Session | None = None
     state: str = "pending"  # pending | prefill | decode | done | error
     generated: list[Token] = field(default_factory=list)
+    # Number of post-first-token decode steps executed inside [first_token_at, finished_at].
+    decode_steps: int = 0
     cached_tokens: int = 0
     first_token_at: float | None = None
     started_at: float = field(default_factory=time.monotonic)
@@ -126,14 +128,46 @@ def _is_looping(tokens: list[int]) -> bool:
     phrase early on is not cut off.
     """
     n = len(tokens)
+    if n < _LOOP_MIN_SPAN * _LOOP_REPEATS:
+        return False
+    last = tokens[-1]
     for span in range(_LOOP_MIN_SPAN, 33):
         need = span * _LOOP_REPEATS
         if n < need:
             break
-        tail = tokens[-need:]
-        unit = tail[:span]
-        if all(tail[i * span:(i + 1) * span] == unit for i in range(1, _LOOP_REPEATS)):
+        if tokens[n - 1 - span] != last or tokens[n - 1 - 2 * span] != last:
+            continue
+        start = n - need
+        unit = tokens[start:start + span]
+        if all(tokens[start + i * span:start + (i + 1) * span] == unit
+               for i in range(1, _LOOP_REPEATS)):
             return True
+    return False
+
+
+def _is_looping_with(tokens: list[int], next_tok: int) -> bool:
+    """Pure check for whether ``tokens + [next_tok]`` would trigger ``_is_looping``."""
+    n = len(tokens) + 1
+    if n < _LOOP_MIN_SPAN * _LOOP_REPEATS:
+        return False
+    for span in range(_LOOP_MIN_SPAN, 33):
+        need = span * _LOOP_REPEATS
+        if n < need:
+            break
+        # Last element of tokens + [next_tok] is next_tok at virtual index n - 1.
+        if tokens[n - 1 - span] != next_tok or tokens[n - 1 - 2 * span] != next_tok:
+            continue
+        start = n - need
+        unit = tokens[start:start + span]
+        matched = True
+        for i in range(1, _LOOP_REPEATS - 1):
+            if tokens[start + i * span:start + (i + 1) * span] != unit:
+                matched = False
+                break
+        if matched:
+            tail_start = start + (_LOOP_REPEATS - 1) * span
+            if tokens[tail_start:] == unit[:-1] and next_tok == unit[-1]:
+                return True
     return False
 
 
@@ -319,6 +353,12 @@ class Scheduler:
         self._pending[req_id] = req
         self._queue.append(req)
         self.total_requests += 1
+        # If a lone active session is running a continuous prefetch burst, pause it so
+        # the scheduler can admit this new request at the next token boundary.
+        for act in self._active:
+            pause = getattr(act.session, "pause_prefetch", None)
+            if pause is not None:
+                pause()
         self._wakeup.set()
         return req
 
@@ -327,6 +367,9 @@ class Scheduler:
         if req is None:
             return False
         req.cancelled = True
+        pause = getattr(req.session, "pause_prefetch", None)
+        if pause is not None:
+            pause()
         self._wakeup.set()
         return True
 
@@ -716,8 +759,10 @@ class Scheduler:
         # -> on_token -> count -> stop/length/loop/context path it always did;
         # nothing is batched, so a token's value never depends on the slice
         # length. `decode_quantum == 1` is exactly the old per-token rotation.
-        for _ in range(self._decode_quantum):
-            if not await self._decode_one(req):
+        for idx in range(self._decode_quantum):
+            sole_active = (len(self._active) == 1 and not self._queue)
+            quantum_rem = self._decode_quantum - idx - 1
+            if not await self._decode_one(req, sole_active=sole_active, quantum_rem=quantum_rem):
                 return
             # Hand the event loop back after every single token. This is what
             # lets a disconnect (which calls cancel() from the sink or from the
@@ -726,7 +771,7 @@ class Scheduler:
             # an uninterruptible synchronous loop of N NPU steps.
             await asyncio.sleep(0)
 
-    async def _decode_one(self, req: Request) -> bool:
+    async def _decode_one(self, req: Request, *, sole_active: bool = False, quantum_rem: int = 0) -> bool:
         """Advance ``req`` by one token. False once the request has finished.
 
         One real ``step()`` per call on purpose: ``_decode_times`` must hold one
@@ -739,17 +784,58 @@ class Scheduler:
         # the slice, only for the one step that was already in flight.
         if req.cancelled:
             return False
-        t0 = time.monotonic()
-        token = await req.session.step()
-        dt = time.monotonic() - t0
-        # One sample per real step: this deque is the per-token decode-rate
-        # reading behind avg_decode_tps, and a slice must not look like one
-        # slow-then-fast sample.
-        self._decode_times.append(dt)
+        step_timed = getattr(req.session, "step_timed", None)
+        if step_timed is not None:
+            token, dt, was_cached = await step_timed()
+        else:
+            t0 = time.monotonic()
+            token = await req.session.step()
+            dt = time.monotonic() - t0
+            was_cached = (
+                req.first_token_at is None
+                and bool(getattr(self.backend, "cache_prompt_logits", False))
+            )
+        # Count post-first-token steps inside [first_token_at, finished_at] so
+        # decode_tps aligns strictly with real decode steps across all stop reasons.
+        if req.first_token_at is not None:
+            req.decode_steps += 1
+        # One sample per real step: skip step 1's ~5 us prefill-cached read on
+        # cache_prompt_logits backends so avg_decode_tps is not inflated.
+        if not was_cached:
+            self._decode_times.append(dt)
         if req.first_token_at is None:
             # Time to first token is the first token only, however many tokens
             # this request decodes per visit.
             req.first_token_at = time.monotonic()
+
+        is_stop = req.session.is_stop_token(token)
+        # Pipeline overlap: if this request is definitely continuing on the next
+        # step, start/maintain the max-ahead=1 decode burst before decode_bytes +
+        # on_token IPC/SSE so CPU/socket work overlaps NPU AND consecutive tokens
+        # launch with zero inter-token cross-thread wakeup bubbles.
+        can_prefetch = sole_active or (quantum_rem > 0)
+        if can_prefetch and not is_stop and not req.cancelled:
+            start_burst = getattr(req.session, "start_prefetch_burst", None)
+            prefetch = getattr(req.session, "prefetch_next", None)
+            if start_burst is not None or prefetch is not None:
+                detects_loops = getattr(self.backend, "detects_loops", True)
+                rem_tokens = req.params.max_tokens - (len(req.generated) + 1)
+                will_finish = (
+                    (rem_tokens <= 0)
+                    or (req.session.token_len >= self.backend.context_length - 1)
+                    or (detects_loops and _is_looping_with(req.generated, token))
+                )
+                if not will_finish:
+                    if start_burst is not None:
+                        budget = rem_tokens if sole_active else min(rem_tokens, quantum_rem)
+                        start_burst(
+                            max_steps=budget,
+                            context_limit=self.backend.context_length - 1,
+                            generated_prefix=(req.generated + [token]) if detects_loops else (),
+                            is_looping_fn=_is_looping if detects_loops else None,
+                        )
+                    else:
+                        prefetch()
 
         text = req.utf8.decode(req.session.decode_bytes([token]))
         if text and req.on_token is not None:
@@ -757,7 +843,7 @@ class Scheduler:
         req.text_parts.append(text)
         self.total_completion_tokens += 1
 
-        if req.session.is_stop_token(token):
+        if is_stop:
             await self._finish(req, reason="stop")
             return False
         req.generated.append(token)
@@ -805,6 +891,9 @@ class Scheduler:
         if reason == "cancelled":
             self.cancelled_requests += 1
         if req.session is not None:
+            drain = getattr(req.session, "drain_prefetch", None)
+            if drain is not None:
+                await drain()
             # Cache the KV of the *prompt* so the next request with the same
             # prefix skips it. Only worth it if the prompt was long enough.
             # Only store KV when the backend can prove restore reproduces the

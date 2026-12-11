@@ -548,10 +548,20 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
     # to see (stop string removed). Both are needed by the record: a generation
     # cut by a stop string and one that stopped on its own look identical
     # otherwise, and that difference is a common "why was the answer short?".
+    stops = params["stop"]
+    has_stops = bool(stops)
+    raw_chunks: list[str] = []
+    emitted_chunks: list[str] = []
     raw_emitted = ""
     emitted = ""
     stopped_by: str | None = None
     recorded = False
+
+    def _current_raw() -> str:
+        return raw_emitted if has_stops else "".join(raw_chunks)
+
+    def _current_emitted() -> str:
+        return emitted if has_stops else "".join(emitted_chunks)
 
     def record_ctx(**overrides) -> None:
         """Write the one record for this stream, whatever ended it."""
@@ -561,7 +571,7 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         recorded = True
         ctx.finish(
             prompt_tokens=pt, completion_tokens=ct, cached_tokens=cached,
-            first_token_latency_s=ftl, decode_tps=tps, raw_output=raw_emitted, **overrides)
+            first_token_latency_s=ftl, decode_tps=tps, raw_output=_current_raw(), **overrides)
 
     def chunk(delta: dict, finish=None) -> str:
         payload = {
@@ -587,27 +597,37 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                 cached = evt.get("cached_tokens", 0)
             elif evt["op"] == "delta":
                 text = evt["text"]
-                # Honour stop strings mid-stream: hold back text that might be
-                # the start of a stop string, emit the rest, and stop cleanly.
-                raw_candidate = raw_emitted + text
-                candidate = emitted + text
-                cut = _first_stop(candidate, params["stop"])
-                accepted = candidate if cut is None else candidate[:cut]
-                # Book-keeping first, yields second. A client that hangs up
-                # right after receiving this chunk closes the generator at the
-                # yield below; anything recorded after it would be lost, and the
-                # lost delta is exactly the last thing the user saw.
-                raw_emitted = raw_candidate
-                pieces = splitter.feed(accepted[len(emitted):])
-                emitted = accepted
-                ct += 1
-                if cut is not None:
-                    stopped = True
-                    stopped_by = _stop_at(candidate, cut, params["stop"])
-                for name, piece in pieces:
-                    yield chunk({name: piece})
-                if stopped:
-                    break
+                if not has_stops:
+                    # Fast path when no stop strings are configured: O(1) per token
+                    # instead of O(N^2) string concatenation and stop scanning.
+                    raw_chunks.append(text)
+                    emitted_chunks.append(text)
+                    pieces = splitter.feed(text)
+                    ct += 1
+                    for name, piece in pieces:
+                        yield chunk({name: piece})
+                else:
+                    # Honour stop strings mid-stream: hold back text that might be
+                    # the start of a stop string, emit the rest, and stop cleanly.
+                    raw_candidate = raw_emitted + text
+                    candidate = emitted + text
+                    cut = _first_stop(candidate, stops)
+                    accepted = candidate if cut is None else candidate[:cut]
+                    # Book-keeping first, yields second. A client that hangs up
+                    # right after receiving this chunk closes the generator at the
+                    # yield below; anything recorded after it would be lost, and the
+                    # lost delta is exactly the last thing the user saw.
+                    raw_emitted = raw_candidate
+                    pieces = splitter.feed(accepted[len(emitted):])
+                    emitted = accepted
+                    ct += 1
+                    if cut is not None:
+                        stopped = True
+                        stopped_by = _stop_at(candidate, cut, stops)
+                    for name, piece in pieces:
+                        yield chunk({name: piece})
+                    if stopped:
+                        break
             elif evt["op"] == "done":
                 pt = evt.get("prompt_tokens", pt)
                 ct = evt.get("completion_tokens", ct)
@@ -617,7 +637,8 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                 finish_reason = evt.get("finish_reason", "stop")
         for name, piece in splitter.finish():
             yield chunk({name: piece})
-        parsed = _parse_answer(emitted, info, thinking, tools, finish_reason)
+        emitted_final = _current_emitted()
+        parsed = _parse_answer(emitted_final, info, thinking, tools, finish_reason)
         # A tool call is protocol, not answer text: it is parsed from the whole
         # generation and sent as its own delta once decoding has finished.
         for i, call in enumerate(parsed.tool_calls):
@@ -640,7 +661,7 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': req.model, 'choices': [], 'usage': stop_usage})}\n\n"
         yield "data: [DONE]\n\n"
         store.record_usage(key, pt, ct, cached_tokens=cached, decode_tps=tps)
-        record_ctx(status=STATUS_OK, finish_reason=finish_reason, output_text=emitted,
+        record_ctx(status=STATUS_OK, finish_reason=finish_reason, output_text=emitted_final,
                    response_content=parsed.content,
                    reasoning_content=parsed.reasoning_content,
                    tool_calls=parsed.tool_calls or None, stop_hit=stopped_by)
@@ -650,9 +671,10 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         # The partial answer is the evidence: half a sentence is often enough to
         # see which way a wrong answer was heading, and it is worthless if the
         # only row for the request says "cancelled" with no text.
-        partial = _parse_answer(emitted, info, thinking, tools, "cancelled")
+        emitted_partial = _current_emitted()
+        partial = _parse_answer(emitted_partial, info, thinking, tools, "cancelled")
         etype, emsg = cancellation_error("streaming generation")
-        record_ctx(status=STATUS_CANCELLED, finish_reason=None, output_text=emitted,
+        record_ctx(status=STATUS_CANCELLED, finish_reason=None, output_text=emitted_partial,
                    response_content=partial.content,
                    reasoning_content=partial.reasoning_content,
                    error_type=etype, error_message=emsg, stop_hit=stopped_by)
@@ -661,7 +683,7 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         etype = {"invalid_request": "invalid_request_error",
                  "busy": "rate_limit_error"}.get(exc.kind, "server_error")
         err = {"error": {"message": str(exc), "type": etype}}
-        record_ctx(status=STATUS_ERROR, finish_reason=None, output_text=emitted,
+        record_ctx(status=STATUS_ERROR, finish_reason=None, output_text=_current_emitted(),
                    error=exc, stop_hit=stopped_by)
         yield f"data: {json.dumps(err)}\n\n"
         yield "data: [DONE]\n\n"
@@ -669,7 +691,7 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         # A backend dying mid-stream must still terminate the SSE cleanly, or the
         # client hangs waiting for a [DONE] that never comes.
         err = {"error": {"message": f"连接中断：{type(exc).__name__}", "type": "server_error"}}
-        record_ctx(status=STATUS_ERROR, finish_reason=None, output_text=emitted,
+        record_ctx(status=STATUS_ERROR, finish_reason=None, output_text=_current_emitted(),
                    error=exc, stop_hit=stopped_by)
         yield f"data: {json.dumps(err)}\n\n"
         yield "data: [DONE]\n\n"

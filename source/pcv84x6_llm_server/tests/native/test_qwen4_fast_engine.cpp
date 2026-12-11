@@ -2874,7 +2874,7 @@ struct FakeP1ScaleBacking {
 };
 
 FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 2304,
-                                              int qsa_groups = 16384) {
+                                              int qsa_groups = 16384, bool tier2_qsa = false) {
   fake_bm::coeff_infos.clear();
   // Allocate real backing memory in fake_bm heap for gs/us/ds so init_packed_expert_scales() reads real bytes!
   constexpr unsigned int kScaleBytes = 256u * 16u * 512u * 2u;  // 4 MiB
@@ -3060,7 +3060,10 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
   // 5) O6 BF16 QSA score (mq=1 + prefill) + BF16 qsa_group_{3..39} + qsa_kv_gather + qsa_select (13 nets)
   {
     std::vector<std::vector<std::vector<int>>> si, so;
-    for (int G : {1024, 2048, 4096, 8192, 16384, 32768}) {
+    std::vector<int> mq1_gs = tier2_qsa
+        ? std::vector<int>{1024, 1536, 2048, 3072, 4096, 4608, 6144, 8192, 8704, 10752, 12288, 16384, 16896, 20480, 24576, 32768}
+        : std::vector<int>{1024, 2048, 4096, 8192, 16384, 32768};
+    for (int G : mq1_gs) {
       si.push_back({{1, 4, 128}, {G, 128}});
       so.push_back({{G}});
     }
@@ -3074,19 +3077,32 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
       si.push_back({{256, 4, 128}, {G, 128}});
       so.push_back({{G}});
     }
-    h.add_multi("qwen4_qsa_score", si, {BM_BFLOAT16, BM_BFLOAT16}, so, {BM_FLOAT32});
+    h.add_multi("qwen4_qsa_score", si, {BM_BFLOAT16, BM_BFLOAT16}, so,
+                {tier2_qsa ? BM_BFLOAT16 : BM_FLOAT32});
   }
   for (int s = 0; s < 10; ++s) {
-    h.add_multi("qsa_group_" + std::to_string(s * 4 + 3),
-                {{{4, 2048}, {4, 64}, {4, 64}}, {{256, 2048}, {256, 64}, {256, 64}}},
-                {BM_BFLOAT16, BM_FLOAT32, BM_FLOAT32},
-                {{{4, 4, 128}, {1, 128}}, {{256, 4, 128}, {64, 128}}},
+    std::vector<std::vector<std::vector<int>>> gi = {
+        {{4, 2048}, {4, 64}, {4, 64}},
+        {{256, 2048}, {256, 64}, {256, 64}},
+    };
+    std::vector<std::vector<std::vector<int>>> go = {
+        {{4, 4, 128}, {1, 128}},
+        {{256, 4, 128}, {64, 128}},
+    };
+    if (tier2_qsa) {
+      gi.push_back({{1, 2048}, {1, 64}, {1, 64}});
+      go.push_back({{1, 4, 128}, {1, 128}});
+    }
+    h.add_multi("qsa_group_" + std::to_string(s * 4 + 3), gi,
+                {BM_BFLOAT16, BM_FLOAT32, BM_FLOAT32}, go,
                 {BM_BFLOAT16, BM_BFLOAT16});
   }
   {
     std::vector<std::vector<std::vector<int>>> ki, ko;
+    std::vector<int> ns = tier2_qsa ? std::vector<int>{4, 8, 16, 32, 64, 513, 576}
+                                    : std::vector<int>{513, 576};
     for (int G : {2048, 4096, 8192, 16384, 32768}) {
-      for (int N : {513, 576}) {
+      for (int N : ns) {
         ki.push_back({{G, 2048}, {G, 2048}, {N}});
         ko.push_back({{N, 2048}, {N, 2048}});
       }
@@ -3711,8 +3727,9 @@ void test_engine_p1_blocker1_dirty_ion_kv_zero_init() {
         fake_bm::device_write(outs[3].device_mem.u.device.device_addr, finite_row.data(), 1024);
         fake_bm::device_write(outs[4].device_mem.u.device.device_addr, finite_row.data(), 1024);
       }
-    } else if (s.rfind("qwen4_pf_attn_pre_", 0) == 0 && out_num >= 3) {
-      // Simulate batched prefill writing finite BF16 (0x3F80) to K/V outputs
+    } else if (s.rfind("qwen4_pf_L", 0) == 0 && s.size() > 4 &&
+               s.compare(s.size() - 4, 4, "_pre") == 0 && out_num == 6) {
+      // Simulate batched attention prefill (qwen4_pf_L{3,7,...,39}_pre) writing finite BF16 (0x3F80) to K/V outputs
       const size_t kb = outs[1].device_mem.size;
       std::vector<unsigned char> finite_kv(kb);
       for (size_t i = 0; i + 1 < kb; i += 2) {
@@ -4001,6 +4018,228 @@ void test_engine_p1_blocker3_asym_qsa_score_and_nonfatal_recovery() {
   ::rmdir(dir.c_str());
 }
 
+void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
+  char tmpl[] = "/tmp/q4f_t12_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for Tier1+2 QSA test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/tier2_qsa141.bmodel";
+
+  auto run_with_threads = [&](int topk_threads, bool allow_q1,
+                              std::vector<int32_t>* out_step0_idx,
+                              int* out_q1_launches, int* out_n4_launches,
+                              int* out_gpad_step3) {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_141_p1_shift_nets(nets, 2304, 16384, /*tier2_qsa=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_ION_KV", "1", 1);
+    ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+    std::string nt_str = std::to_string(topk_threads);
+    ::setenv("CV_Q4F_TOPK_THREADS", nt_str.c_str(), 1);
+    ::setenv("CV_Q4F_QSA_GROUP_Q1", allow_q1 ? "1" : "0", 1);
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    CHECK(h != nullptr, "Tier-2 141-net open succeeds");
+    if (!h) return;
+
+    auto f32_to_bf16_bits = [](float f) -> uint16_t {
+      uint32_t u = 0;
+      std::memcpy(&u, &f, 4);
+      uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
+      return static_cast<uint16_t>((u + rounding) >> 16);
+    };
+
+    int captured_step = -1;
+    bool captured_idx = false;
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      if (!net_name) return;
+      const std::string s(net_name);
+      if (s == "qwen4_qsa_score" && out_num >= 1) {
+        const int g_pad = outs[0].shape.dims[0];
+        auto* sp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+        if (sp) {
+          // Include ties (every 8th group equal), negatives, and NaN at groups 0, 17, 511
+          for (int g = 0; g < g_pad; ++g) {
+            if (g == 0 || g == 17 || g == 511) {
+              sp[g] = 0x7FC0u;  // BF16 quiet NaN
+            } else {
+              float sc = float(((g / 8) * 37) % 101) - 10.0f;
+              sp[g] = f32_to_bf16_bits(sc);
+            }
+          }
+        }
+      } else if (s == "qwen4_qsa_kv_gather" && in_num >= 3 && captured_step == 0 && !captured_idx) {
+        const int N = ins[2].shape.dims[0];
+        const auto* idx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+        if (idx && N == 513 && out_step0_idx) {
+          out_step0_idx->assign(idx, idx + 512);
+          captured_idx = true;
+        }
+      }
+    };
+
+    std::vector<int32_t> p4096(4096, 13);
+    int next_tok = -1;
+    CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+          "Tier-2 4096 prefill succeeds");
+
+    int q1_cnt = 0, n4_cnt = 0, gpad_s3 = -1;
+    for (int st = 0; st < 4; ++st) {
+      captured_step = st;
+      fake_bm::launches.clear();
+      fake_bm::syncs = 0;
+      int32_t tk = 60 + st;
+      CHECK(cv_q4f_append(h, &tk, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+            "Tier-2 QSA decode step succeeds");
+      CHECK(fake_bm::syncs == 11, "Tier-2 QSA decode completes in exactly 11 syncs");
+      int step_q1 = 0, step_n4 = 0;
+      for (const auto& l : fake_bm::launches) {
+        if (l.net.rfind("qsa_group_", 0) == 0 && !l.in_dims.empty()) {
+          if (l.in_dims[0][0] == 1) ++step_q1;
+          else if (l.in_dims[0][0] == 4) ++step_n4;
+        } else if (l.net == "qwen4_qsa_score" && st == 3 && l.in_dims.size() >= 2) {
+          gpad_s3 = l.in_dims[1][0];
+        }
+      }
+      if (allow_q1 && st < 3) {
+        CHECK(step_q1 == 10 && step_n4 == 0, "Tier-2 grp_row in {0,1,2} dispatches 10x qsa_group Stage 2 (N=1)");
+      } else {
+        CHECK(step_q1 == 0 && step_n4 == 10, "Tier-2 grp_row==3 (or Q1=0) dispatches 10x qsa_group Stage 0 (N=4)");
+      }
+      q1_cnt += step_q1;
+      n4_cnt += step_n4;
+    }
+    if (out_q1_launches) *out_q1_launches = q1_cnt;
+    if (out_n4_launches) *out_n4_launches = n4_cnt;
+    if (out_gpad_step3) *out_gpad_step3 = gpad_s3;
+
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+          "Tier-2 close cleans all ION buffers");
+  };
+
+  std::vector<int32_t> idx_t1, idx_t2, idx_t4, idx_noq1;
+  int q1_1 = 0, n4_1 = 0, gpad3 = 0;
+  run_with_threads(1, true, &idx_t1, &q1_1, &n4_1, &gpad3);
+  run_with_threads(2, true, &idx_t2, nullptr, nullptr, nullptr);
+  run_with_threads(4, true, &idx_t4, nullptr, nullptr, nullptr);
+  int q1_off = 0, n4_off = 0;
+  run_with_threads(1, false, &idx_noq1, &q1_off, &n4_off, nullptr);
+
+  CHECK(q1_1 == 30 && n4_1 == 10, "Tier-2 4-step cycle runs 30x N=1 + 10x N=4");
+  CHECK(q1_off == 0 && n4_off == 40, "CV_Q4F_QSA_GROUP_Q1=0 disables Stage 2 cleanly");
+  CHECK(gpad3 == 1536, "Tier-2 anti-jump qsa_score picks G_pad=1536 (not 2048) at complete=1025");
+  CHECK(idx_t1.size() == 512 && idx_t1 == idx_t2 && idx_t1 == idx_t4,
+        "BF16 fast_top_k_sorted produces bit-exact Top-512 across 1T/2T/4T with ties and NaNs");
+  bool has_nan_grp = false;
+  for (int32_t g : idx_t1) {
+    if (g == 0 || g == 17 || g == 511) has_nan_grp = true;
+  }
+  CHECK(!has_nan_grp, "BF16 fast_top_k_sorted orders NaN below all finite scores (0 NaN groups selected)");
+
+  // 32 GB Host-RAM fallback (CV_Q4F_ION_KV=0) on Tier-2 BF16 qwen4_qsa_score:
+  // Verify prefill passes BF16 output size (g_pad * 2, not * 4) and selects exact BF16 top-512 groups.
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_141_p1_shift_nets(nets, 2304, 16384, /*tier2_qsa=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_ION_KV", "0", 1);
+    ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    CHECK(h != nullptr, "Tier-2 Host-RAM fallback (CV_Q4F_ION_KV=0) open succeeds");
+    if (h) {
+      auto f32_to_bf16_bits = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
+        return static_cast<uint16_t>((u + rounding) >> 16);
+      };
+      int host_sc_launches = 0;
+      bool host_sc_size_ok = true;
+      bool host_needle_gathered = false;
+      const uint16_t kNeedleMarker = 0x5A3Cu;
+      const int kNeedleGroup = 700;  // Row 2800 (chunk 2 row 752); in history for g_hist >= 768!
+      int pre_l3_calls = 0;
+      fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                               bm_tensor_t* outs, int out_num) {
+        if (!net_name) return;
+        const std::string s(net_name);
+        if (s == "qwen4_pf_L3_pre" && out_num >= 2) {
+          const int L = (outs[1].shape.num_dims >= 2 && outs[1].shape.dims[0] == 1)
+                            ? outs[1].shape.dims[1]
+                            : outs[1].shape.dims[0];
+          auto* kp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+          if (kp) {
+            for (int r = 0; r < L; ++r) kp[size_t(r) * 512u] = 0x1111u;
+            if (pre_l3_calls == 1 && L == 2048) {
+              // Chunk 2 covers global rows [2048..4096); group 700 is at chunk-local row 752..755
+              const int local_r = kNeedleGroup * 4 - 2048;
+              kp[size_t(local_r) * 512u] = kNeedleMarker;
+            }
+          }
+          ++pre_l3_calls;
+        } else if (s == "qwen4_qsa_score" && out_num >= 1) {
+          ++host_sc_launches;
+          const int g_pad = outs[0].shape.dims[0];
+          if (outs[0].device_mem.size != static_cast<unsigned int>(g_pad * 2)) {
+            host_sc_size_ok = false;
+          }
+          auto* sp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+          if (sp) {
+            for (int g = 0; g < g_pad; ++g) {
+              // Give group 700 and [0..510] high BF16 score so group 700 is strictly selected in top-512!
+              float sc = (g == kNeedleGroup) ? 500.0f : ((g < 511) ? 10.0f : 0.1f);
+              sp[g] = f32_to_bf16_bits(sc);
+            }
+          }
+        } else if (s == "qwen4_pf_fa" && in_num >= 2) {
+          const int mk = (ins[1].shape.num_dims >= 2 && ins[1].shape.dims[0] == 1)
+                             ? ins[1].shape.dims[1]
+                             : ins[1].shape.dims[0];
+          const auto* kp = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[1].device_mem.u.device.device_addr));
+          if (kp && mk >= 2048) {
+            for (int r = 0; r < 2048; ++r) {
+              if (kp[size_t(r) * 512u] == kNeedleMarker) host_needle_gathered = true;
+            }
+          }
+        }
+      };
+      std::vector<int32_t> p4096(4096, 17);
+      int next_tok = -1;
+      CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr) &&
+                cv_q4f_length(h) == 4096,
+            "Tier-2 Host-RAM fallback 4096 prefill succeeds");
+      int32_t dt = 88;
+      CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr) &&
+                cv_q4f_length(h) == 4097,
+            "Tier-2 Host-RAM fallback QSA decode succeeds");
+      CHECK(host_sc_launches > 0 && host_sc_size_ok && host_needle_gathered,
+            "Tier-2 Host-RAM fallback uses BF16 qsa_score output size (g_pad*2) and gathers exact BF16 top-512 needle group");
+      fake_bm::on_launch = nullptr;
+      cv_q4f_close(h);
+      fake_bm::coeff_infos.clear();
+      CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+            "Tier-2 Host-RAM fallback close cleans all ION buffers");
+    }
+  }
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unsetenv("CV_Q4F_TOPK_THREADS");
+  ::unsetenv("CV_Q4F_QSA_GROUP_Q1");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -4031,6 +4270,7 @@ int main() {
   test_engine_p1_blocker1_dirty_ion_kv_zero_init();
   test_engine_p1_blocker2_fast_topk_nan_safe();
   test_engine_p1_blocker3_asym_qsa_score_and_nonfatal_recovery();
+  test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk();
   std::printf("test_qwen4_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

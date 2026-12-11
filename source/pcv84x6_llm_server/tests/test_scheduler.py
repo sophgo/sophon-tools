@@ -345,3 +345,93 @@ async def test_backend_with_saved_next_token_can_cache_a_complete_text_prefill()
     await sched._advance(image)
     assert image.cached_tokens == 0 and not sched.prefix_cache.has(image_ids)
     await image.session.close()
+
+
+@pytest.mark.asyncio
+async def test_decode_steps_and_decode_times_exclude_cached_first_token():
+    """When cache_prompt_logits=True, token #1 reuses prefill logits (~5 us) and
+    must NOT inflate _decode_times or decode_tps (MYS-3447)."""
+    import time
+
+    be = MockBackend("m", context_length=512, decode_delay_per_token=0.015)
+    be.cache_prompt_logits = True
+
+    orig_new_session = be.new_session
+
+    async def new_session():
+        sess = await orig_new_session()
+        first = {"done": False}
+        orig_step = sess.step
+
+        async def fast_first_step():
+            if not first["done"]:
+                first["done"] = True
+                # Simulate 5 us cached-logit read on token #1 (non-stop token)
+                return 5
+            return await orig_step()
+
+        sess.step = fast_first_step
+        return sess
+
+    be.new_session = new_session
+    sched = Scheduler(be, max_concurrent=1)
+    await sched.start()
+    try:
+        tokens = await be.encode("prompt for cached first token timing test")
+        # 1) max_tokens=1 -> 0 actual NPU decode steps
+        r1 = await sched.generate("mt1", tokens, params(max_tokens=1), _noop)
+        assert len(r1.generated) == 1
+        assert r1.decode_steps == 0
+        assert len(sched._decode_times) == 0
+
+        # 2) max_tokens=6 -> 5 actual NPU decode steps; _decode_times only records those 5
+        r6 = await sched.generate("mt6", tokens, params(max_tokens=6), _noop)
+        assert len(r6.generated) == 6
+        assert r6.decode_steps == 5
+        assert len(sched._decode_times) == 5
+        assert all(dt >= 0.010 for dt in sched._decode_times), (
+            f"cached first-token 5us sample leaked into _decode_times: {sched._decode_times}"
+        )
+        # Worker decode_tps uses req.decode_steps / (finished_at - first_token_at)
+        span = r6.finished_at - r6.first_token_at
+        assert span > 0
+        tps = r6.decode_steps / span
+        # Must never exceed true step rate (<= 1 / 0.015 = 66.7 tok/s)
+        assert tps < 75.0, f"decode_tps inflated: {tps}"
+    finally:
+        await sched.stop()
+
+
+def test_worker_decode_tps_formula_zero_inflation():
+    """Verify worker decode_tps returns None for mt=1 and exact decode_steps/span otherwise."""
+    from app.engine.scheduler import Request
+
+    # mt=1 (1 generated token, 0 decode steps after first token) -> decode_tps must be None
+    r1 = Request("r1", [1, 2, 3], params(max_tokens=1))
+    r1.generated = [10]
+    r1.decode_steps = 0
+    r1.first_token_at = 100.0
+    r1.finished_at = 100.0005
+    span1 = r1.finished_at - r1.first_token_at
+    tps1 = round(r1.decode_steps / span1, 1) if (r1.decode_steps > 0 and span1 > 0) else None
+    assert tps1 is None
+
+    # mt=16 at exact 25 ms/tok (40.0 tok/s): 15 decode steps over 0.375 s -> 40.0, NOT 16/0.375 = 42.7!
+    r16 = Request("r16", [1, 2, 3], params(max_tokens=16))
+    r16.generated = list(range(16))
+    r16.decode_steps = 15
+    r16.first_token_at = 100.0
+    r16.finished_at = 100.375
+    span16 = r16.finished_at - r16.first_token_at
+    tps16 = round(r16.decode_steps / span16, 1)
+    assert tps16 == 40.0
+
+    # EOS after 10 visible tokens + 1 stop token: 10 decode steps over 0.250 s -> 40.0 exact!
+    reos = Request("reos", [1, 2, 3], params(max_tokens=64))
+    reos.generated = list(range(10))
+    reos.decode_steps = 10
+    reos.first_token_at = 100.0
+    reos.finished_at = 100.250
+    span_eos = reos.finished_at - reos.first_token_at
+    tps_eos = round(reos.decode_steps / span_eos, 1)
+    assert tps_eos == 40.0

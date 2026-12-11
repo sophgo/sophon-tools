@@ -1,10 +1,14 @@
 """Serialized service sessions backed by the compiled Qwen4 volume and BMRuntime."""
 import asyncio
+import collections
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 import json
 import os
 from pathlib import Path
+import threading
+import time
 
 from ..base import EngineBackend, Session
 from ..prefix_cache import default_max_bytes
@@ -15,8 +19,16 @@ from .tokenizer import encode, load_tokenizer
 from .tpu_volume import TpuSequence, TpuVolume
 
 
-async def _run(fn, *args):
+async def _run(fn, *args, executor=None):
     # The synchronous runtime still owns its buffers if the caller disconnects.
+    if executor is not None:
+        loop = asyncio.get_running_loop()
+        job = loop.run_in_executor(executor, fn, *args)
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            await job
+            raise
     job = asyncio.create_task(asyncio.to_thread(fn, *args))
     try:
         return await asyncio.shield(job)
@@ -108,6 +120,10 @@ class Qwen4Backend(EngineBackend):
                 self.device.close()
                 raise
         self.host_cache_cap = default_max_bytes()
+        # Dedicated single-thread NPU executor avoids asyncio.to_thread's per-token
+        # contextvars.copy_context() + Task creation overhead while preserving
+        # strict serial NPU execution and clean cancellation shielding.
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen4-npu")
 
     @property
     def model_id(self):
@@ -187,6 +203,10 @@ class Qwen4Backend(EngineBackend):
         try:
             self.volume.close()
         finally:
+            executor = getattr(self, "_executor", None)
+            if executor is not None:
+                executor.shutdown(wait=True)
+                self._executor = None
             if self.device is not None:
                 self.device.close()
 
@@ -241,8 +261,12 @@ class VolumeChatSession(Session):
         return token in self.owner.stops
 
     def decode_bytes(self, tokens):
-        return b"".join(self.owner.tokenizer.decode_single_token_bytes(i)
-                        for i in tokens if not self.is_stop_token(i))
+        stops = self.owner.stops
+        decode_one = self.owner.tokenizer.decode_single_token_bytes
+        if len(tokens) == 1:
+            t = tokens[0]
+            return b"" if t in stops else decode_one(t)
+        return b"".join(decode_one(i) for i in tokens if i not in stops)
 
     def decode(self, tokens):
         return self.decode_bytes(tokens).decode("utf-8", errors="replace")
@@ -343,6 +367,7 @@ class Fused4ChatSession(VolumeChatSession):
         self.owner = owner
         self._closed = False
         self.volume = owner.volume
+        self._executor = getattr(owner, "_executor", None)
         self._multi_slot = bool(getattr(self.volume, "supports_multi_slot", False))
         if self._multi_slot:
             self._slot_id = self.volume.create_session()
@@ -350,13 +375,26 @@ class Fused4ChatSession(VolumeChatSession):
             self._slot_id = None
             self.volume.reset()
         self.consumed_tokens = []
+        self._token_len = 0
+        self._slot_len = 0
         self.next_id = self.pending = None
+        # Continuous max-ahead=1 NPU decode producer: eliminates ~0.5 ms/tok
+        # cross-thread asyncio<->executor wakeup bubbles between consecutive tokens
+        # while preserving 1-step cancellation, decode_quantum fairness, and exact
+        # consumed_tokens / snapshot boundaries.
+        self._burst_lock = threading.Lock()
+        self._burst_cond = threading.Condition(self._burst_lock)
+        self._burst_ready = collections.deque()
+        self._burst_stop = False
+        self._burst_done = True
+        self._burst_fut = None
+        self._burst_event = None
 
     @property
     def token_len(self):
-        if self._multi_slot:
-            return 0 if self._closed else self.volume.slot_length(self._slot_id)
-        return self.volume.length
+        if self._closed:
+            return 0
+        return self._token_len
 
     def _append(self, ids):
         raw_images = getattr(ids, "images", ())
@@ -372,28 +410,223 @@ class Fused4ChatSession(VolumeChatSession):
         else:
             self.next_id = self.volume.append(ids, images)
         self.consumed_tokens.extend(ids)
+        self._slot_len += len(ids)
+
+    def pause_prefetch(self) -> None:
+        """Ask an active decode burst to stop cleanly after the current NPU step."""
+        with self._burst_cond:
+            self._burst_stop = True
+            self._burst_cond.notify_all()
+
+    async def _drain_inflight(self, suppress_error: bool = False):
+        self.pause_prefetch()
+        fut = self._burst_fut
+        if fut is not None:
+            self._burst_fut = None
+            try:
+                await fut
+            except BaseException:
+                if not suppress_error:
+                    raise
+        with self._burst_cond:
+            self._burst_ready.clear()
+            self._burst_done = True
+            self._burst_event = None
+
+    async def drain_prefetch(self) -> None:
+        await self._drain_inflight(suppress_error=True)
+
+    async def feed_prompt(self, tokens):
+        await self._drain_inflight()
+        await _run(self._append, tokens, executor=self._executor)
+        self._token_len = self._slot_len
+        self.pending = None
+
+    def _burst_worker(self, first_tok, max_steps, stop_ids, context_limit,
+                      gen_copy, is_looping_fn, loop, ev):
+        def _notify():
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
+        cur = first_tok
+        produced = 0
+        try:
+            while produced < max_steps:
+                with self._burst_cond:
+                    if self._burst_stop or self._closed:
+                        break
+                t0 = time.monotonic()
+                self._append([cur])
+                dt = time.monotonic() - t0
+                nxt = self.next_id
+                if nxt is None:
+                    raise RuntimeError("Qwen4 decode requires a nonempty prompt")
+                produced += 1
+                will_end = (
+                    (nxt in stop_ids)
+                    or (produced >= max_steps)
+                    or (self._slot_len >= context_limit)
+                )
+                if not will_end and is_looping_fn is not None:
+                    gen_copy.append(nxt)
+                    if is_looping_fn(gen_copy):
+                        will_end = True
+                with self._burst_cond:
+                    self._burst_ready.append((nxt, dt))
+                    stop_now = will_end or self._burst_stop or self._closed
+                _notify()
+                if stop_now:
+                    break
+                cur = nxt
+                with self._burst_cond:
+                    while len(self._burst_ready) >= 2 and not self._burst_stop and not self._closed:
+                        self._burst_cond.wait()
+                    if self._burst_stop or self._closed:
+                        break
+        except BaseException as exc:
+            with self._burst_cond:
+                self._burst_ready.append((None, exc))
+            _notify()
+        finally:
+            with self._burst_cond:
+                self._burst_done = True
+            _notify()
+
+    def start_prefetch_burst(
+        self,
+        *,
+        max_steps: int,
+        stop_ids=None,
+        context_limit: int = 0,
+        generated_prefix=(),
+        is_looping_fn=None,
+    ) -> bool:
+        """Start (or keep running) a continuous max-ahead=1 decode burst on the NPU thread."""
+        if self._closed or self.pending is None or max_steps <= 0:
+            return False
+        if self._burst_fut is not None:
+            if not self._burst_fut.done():
+                return True
+            self._burst_fut = None
+        with self._burst_cond:
+            if self._burst_ready:
+                return True
+            self._burst_stop = False
+            self._burst_done = False
+        first_tok = self.pending
+        stops = self.owner.stops if stop_ids is None else stop_ids
+        ctx_lim = (self.volume.capacity - 1) if context_limit <= 0 else context_limit
+        gen_copy = list(generated_prefix) if is_looping_fn is not None else []
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        self._burst_event = ev
+        if self._executor is not None:
+            self._burst_fut = loop.run_in_executor(
+                self._executor,
+                self._burst_worker,
+                first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
+            )
+        else:
+            self._burst_fut = asyncio.create_task(
+                asyncio.to_thread(
+                    self._burst_worker,
+                    first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
+                )
+            )
+        return True
+
+    def prefetch_next(self) -> bool:
+        """Start computing the next single token on the NPU thread while the current token streams."""
+        return self.start_prefetch_burst(max_steps=1)
+
+    async def step_timed(self):
+        """Return ``(token, step_dt_s, was_cached_first)`` measuring full NPU step time."""
+        while self._burst_fut is not None or self._burst_ready:
+            with self._burst_cond:
+                if self._burst_ready:
+                    tok, payload = self._burst_ready.popleft()
+                    self._burst_cond.notify_all()
+                    has_item = True
+                    done_now = False
+                elif self._burst_done:
+                    has_item = False
+                    done_now = True
+                else:
+                    has_item = False
+                    done_now = False
+                    ev = self._burst_event
+                    if ev is not None:
+                        ev.clear()
+            if has_item:
+                if tok is None:
+                    await self._drain_inflight(suppress_error=True)
+                    raise payload
+                self._token_len += 1
+                self.pending = tok
+                return tok, payload, False
+            if done_now:
+                fut = self._burst_fut
+                self._burst_fut = None
+                if fut is not None:
+                    try:
+                        await fut
+                    except BaseException:
+                        pass
+                break
+            try:
+                await ev.wait()
+            except asyncio.CancelledError:
+                await self._drain_inflight(suppress_error=True)
+                raise
+        if self.pending is not None:
+            t0 = time.monotonic()
+            await _run(self._append, [self.pending], executor=self._executor)
+            dt = time.monotonic() - t0
+            if self.next_id is None:
+                raise RuntimeError("Qwen4 decode requires a nonempty prompt")
+            self._token_len = self._slot_len
+            self.pending = self.next_id
+            return self.next_id, dt, False
+        if self.next_id is None:
+            raise RuntimeError("Qwen4 decode requires a nonempty prompt")
+        self.pending = self.next_id
+        return self.next_id, 0.0, True
+
+    async def step(self):
+        tok, _, _ = await self.step_timed()
+        return tok
 
     async def snapshot(self, token_len):
-        if self.next_id is None or token_len != self.token_len:
+        await self._drain_inflight()
+        self._token_len = self._slot_len
+        if self.next_id is None or token_len != self._slot_len:
             raise ValueError("Qwen4 snapshots require the exact consumed prefix")
         if self._multi_slot:
-            blob, size = await _run(self.volume.snapshot_slot, self._slot_id, self.owner.host_cache_cap)
+            blob, size = await _run(self.volume.snapshot_slot, self._slot_id,
+                                    self.owner.host_cache_cap, executor=self._executor)
         else:
             blob, size = self.volume.snapshot(self.owner.host_cache_cap)
         return TpuSnapshot(tuple(self.consumed_tokens), self.next_id, blob, size)
 
     async def restore(self, snap):
+        await self._drain_inflight()
         if self._multi_slot:
-            await _run(self.volume.restore_slot, self._slot_id, snap.state)
+            await _run(self.volume.restore_slot, self._slot_id, snap.state, executor=self._executor)
         else:
             self.volume.restore(snap.state)
         self.consumed_tokens = list(snap.tokens)
+        self._slot_len = len(snap.tokens)
+        self._token_len = len(snap.tokens)
         self.next_id, self.pending = snap.next_id, None
 
     async def close(self):
         if self._closed:
             return
+        await self._drain_inflight(suppress_error=True)
         self._closed = True
+        self._token_len = 0
         if self._multi_slot:
             self.volume.destroy_session(self._slot_id)
         else:

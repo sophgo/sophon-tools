@@ -823,3 +823,262 @@ async def test_qwen4_snapshot_points_reuses_long_system_prompt_across_queries():
         assert r4.cached_tokens == len(prompt_a) + len(r1.generated) - 1
     finally:
         await sched.stop()
+
+
+@pytest.mark.asyncio
+async def test_fused4_pipeline_prefetch_lockfree_len_and_drain():
+    """Verify Fused4ChatSession single-step NPU prefetch overlap, lock-free token_len,
+    and clean drain on close/reset (MYS-3447)."""
+    import asyncio
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.engine.base import GenerateParams
+    from app.engine.qwen4.backend import Fused4ChatSession, Qwen4Backend
+
+    class SlowAppendVolume:
+        capacity = 4096
+        kv_bytes_per_token = 0
+        linear_state_bytes = 0
+        session_state_bytes = 0
+        supports_multi_slot = True
+
+        def __init__(self):
+            self.slots = {}
+            self._next = 1
+            self.append_calls = []
+            self.slot_len_calls = 0
+            self.lock = threading.Lock()
+
+        def create_session(self):
+            sid = self._next
+            self._next += 1
+            self.slots[sid] = []
+            return sid
+
+        def destroy_session(self, sid):
+            self.slots.pop(sid, None)
+
+        def slot_length(self, sid):
+            self.slot_len_calls += 1
+            return len(self.slots[sid])
+
+        def append_slot(self, sid, ids, images=()):
+            time.sleep(0.015)
+            with self.lock:
+                self.slots[sid].extend(int(x) for x in ids)
+                self.append_calls.append((sid, list(ids)))
+                return 100 + len(self.slots[sid])
+
+        def reset_slot(self, sid):
+            self.slots[sid] = []
+
+    class StubPipeQwen4(Qwen4Backend):
+        def __init__(self):
+            self._model_id = "qwen4-pipe"
+            self.volume = SlowAppendVolume()
+            self.fused4 = True
+            self.all_tpu = False
+            self.active = False
+            self.serial_only = False
+            self.cache_prompt_logits = True
+            self.host_cache_cap = 0
+            self.stops = {248044}
+            self.tokenizer = None
+            self._executor = ThreadPoolExecutor(max_workers=1)
+            self.kv_bytes_per_token = 0
+            self.linear_state_bytes = 0
+            self.session_state_bytes = 0
+
+    be = StubPipeQwen4()
+    try:
+        sess = Fused4ChatSession(be)
+        assert isinstance(sess, Fused4ChatSession)
+        # Prefill 4 tokens -> cached next token 104, lock-free token_len == 4
+        await sess.feed_prompt([1, 2, 3, 4])
+        assert sess.token_len == 4
+        assert be.volume.slot_len_calls == 0
+
+        # Step 1 reads cached token 104 without calling append_slot
+        t1, dt1, cached1 = await sess.step_timed()
+        assert t1 == 104 and cached1 is True and dt1 == 0.0
+        assert len(be.volume.append_calls) == 1
+
+        # Prefetch step 2 while simulating async SSE/event-loop work (~12ms)
+        assert sess.prefetch_next() is True
+        await asyncio.sleep(0.012)
+        t0 = time.perf_counter()
+        t2, dt2, cached2 = await sess.step_timed()
+        wait_wall = time.perf_counter() - t0
+        assert t2 == 105 and cached2 is False
+        assert sess.token_len == 5
+        # Most of the 15ms append overlapped with the 12ms sleep, while dt2 reports full NPU step time
+        assert wait_wall < 0.010, f"prefetch did not overlap: wait_wall={wait_wall:.4f}s"
+        assert dt2 >= 0.012, f"step_timed lost true NPU duration: dt2={dt2:.4f}s"
+        assert be.volume.slot_len_calls == 0
+
+        # Close with an in-flight prefetch must drain cleanly before destroying slot
+        assert sess.prefetch_next() is True
+        await sess.close()
+        assert sess._closed is True
+        assert len(be.volume.slots) == 0
+    finally:
+        be._executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_fused4_continuous_burst_context_limit_stop_and_concurrency():
+    """Verify continuous max-ahead=1 decode burst preserves exact consumed_tokens,
+    context_limit boundary, mid-burst EOS, and 4-way concurrent isolation (MYS-3447)."""
+    import asyncio
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.engine.base import GenerateParams
+    from app.engine.qwen4.backend import Qwen4Backend
+    from app.engine.scheduler import Scheduler
+
+    class BurstVolume:
+        kv_bytes_per_token = 0
+        linear_state_bytes = 0
+        session_state_bytes = 0
+        supports_multi_slot = True
+
+        def __init__(self, capacity=2048, stop_after=None):
+            self.capacity = capacity
+            self.stop_after = stop_after
+            self.slots = {}
+            self.seq_base = {}
+            self._next = 1
+            self.lock = threading.Lock()
+
+        def create_session(self):
+            with self.lock:
+                sid = self._next
+                self._next += 1
+                self.slots[sid] = []
+                return sid
+
+        def destroy_session(self, sid):
+            with self.lock:
+                self.slots.pop(sid, None)
+
+        def slot_length(self, sid):
+            return len(self.slots[sid])
+
+        def append_slot(self, sid, ids, images=()):
+            time.sleep(0.005)
+            with self.lock:
+                s = self.slots[sid]
+                if not s:
+                    self.seq_base[sid] = int(ids[0]) * 100
+                s.extend(int(x) for x in ids)
+                n = len(s)
+                if self.stop_after is not None and n >= self.stop_after:
+                    return 248044
+                return self.seq_base[sid] + n
+
+        def snapshot_slot(self, sid, limit):
+            blob = json.dumps(self.slots[sid]).encode()
+            return blob, len(blob)
+
+        def restore_slot(self, sid, blob):
+            self.slots[sid] = json.loads(blob.decode())
+
+    class FakeTok:
+        def encode_single_token(self, s):
+            return {"<|im_start|>": 248045, "<|im_end|>": 248046}[s]
+
+        def encode_ordinary(self, s):
+            return [1]
+
+        def decode_bytes(self, ids):
+            return (" ".join(str(x) for x in ids)).encode()
+
+        def decode_single_token_bytes(self, i):
+            return f" {i}".encode()
+
+    class StubBurstQwen4(Qwen4Backend):
+        def __init__(self, capacity=2048, stop_after=None):
+            self._model_id = "qwen4-burst"
+            self.volume = BurstVolume(capacity=capacity, stop_after=stop_after)
+            self.fused4 = True
+            self.all_tpu = False
+            self.active = False
+            self.serial_only = False
+            self.cache_prompt_logits = True
+            self.host_cache_cap = 16 << 20
+            self.stops = {248044}
+            self.tokenizer = FakeTok()
+            self._executor = ThreadPoolExecutor(max_workers=1)
+            self.kv_bytes_per_token = 0
+            self.linear_state_bytes = 0
+            self.session_state_bytes = 0
+
+    async def _noop(_t):
+        return None
+
+    # 1) Sole request: exact max_tokens=10, decode_steps=9, exact prefix cache snapshot
+    be1 = StubBurstQwen4(capacity=2048)
+    sched1 = Scheduler(be1, max_concurrent=4, decode_quantum=4)
+    await sched1.start()
+    try:
+        prompt = [7, 1, 2, 3, 4, 5, 6, 8, 9, 10]
+        r = await sched1.generate("sole", prompt, GenerateParams(max_tokens=10), _noop)
+        assert r.finish_reason == "length"
+        assert len(r.generated) == 10
+        assert r.decode_steps == 9
+        assert r.generated == [710 + i for i in range(10)]
+        assert sched1.prefix_cache.has(prompt + r.generated[:-1])
+    finally:
+        await sched1.stop()
+        be1._executor.shutdown(wait=True)
+
+    # 2) Context limit boundary: capacity=20, prompt=16 -> stops at token_len==19 (4 tokens generated, not prematurely 2!)
+    be2 = StubBurstQwen4(capacity=20)
+    sched2 = Scheduler(be2, max_concurrent=2, decode_quantum=4)
+    await sched2.start()
+    try:
+        prompt = [3] + list(range(15))
+        r = await sched2.generate("ctx", prompt, GenerateParams(max_tokens=20), _noop)
+        assert r.finish_reason == "length"
+        assert len(r.generated) == 4, f"premature context cutoff: {r.generated}"
+        assert r.decode_steps == 3
+    finally:
+        await sched2.stop()
+        be2._executor.shutdown(wait=True)
+
+    # 3) Mid-burst EOS stop token: stop_after=13 with prompt=10 -> 3 visible tokens + EOS on 4th
+    be3 = StubBurstQwen4(capacity=2048, stop_after=13)
+    sched3 = Scheduler(be3, max_concurrent=2, decode_quantum=4)
+    await sched3.start()
+    try:
+        prompt = [5] + list(range(9))
+        r = await sched3.generate("eos", prompt, GenerateParams(max_tokens=20), _noop)
+        assert r.finish_reason == "stop"
+        assert r.generated == [510, 511, 512]
+        assert r.decode_steps == 3
+    finally:
+        await sched3.stop()
+        be3._executor.shutdown(wait=True)
+
+    # 4) 4-way concurrent burst with decode_quantum=4: zero bleed across all 4 slots
+    be4 = StubBurstQwen4(capacity=2048)
+    sched4 = Scheduler(be4, max_concurrent=4, decode_quantum=4)
+    await sched4.start()
+    try:
+        prompts = [[k + 1] + list(range(10, 20)) for k in range(4)]
+        reqs = await asyncio.gather(*(
+            sched4.generate(f"c{k}", prompts[k], GenerateParams(max_tokens=12), _noop)
+            for k in range(4)
+        ))
+        for k, r in enumerate(reqs):
+            base = (k + 1) * 100 + 11
+            assert r.finish_reason == "length"
+            assert r.generated == [base + i for i in range(12)], f"slot {k} bleed: {r.generated}"
+            assert r.decode_steps == 11
+    finally:
+        await sched4.stop()
+        be4._executor.shutdown(wait=True)
