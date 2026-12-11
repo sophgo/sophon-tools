@@ -2,6 +2,7 @@
 import ctypes as C
 import logging
 from pathlib import Path
+import threading
 
 import numpy as np
 
@@ -18,6 +19,7 @@ class Fused4Volume:
         self.grid = tuple(manifest["grid"])
         eos = self.text["eos_token_id"]
         self.eos_id = int(eos[0] if isinstance(eos, list) else eos)
+        self._lock = threading.Lock()
 
         self.lib = C.CDLL(str(library))
         ptr, i32, u8p, f32p, sz = C.c_void_p, C.c_int, C.POINTER(C.c_uint8), C.POINTER(C.c_float), C.c_size_t
@@ -45,6 +47,25 @@ class Fused4Volume:
         self.lib.cv_q4f_snapshot_restore.argtypes = [ptr, u8p, sz]
         self.lib.cv_q4f_snapshot_restore.restype = C.c_bool
 
+        # Optional O10 multi-slot zero-copy ION SessionSlot symbols
+        self.supports_multi_slot = False
+        if all(
+            hasattr(self.lib, sym)
+            for sym in ("cv_q4f_session_create", "cv_q4f_session_destroy", "cv_q4f_session_select")
+        ):
+            self.lib.cv_q4f_session_create.argtypes = [ptr]
+            self.lib.cv_q4f_session_create.restype = i32
+            self.lib.cv_q4f_session_destroy.argtypes = [ptr, i32]
+            self.lib.cv_q4f_session_destroy.restype = C.c_bool
+            self.lib.cv_q4f_session_select.argtypes = [ptr, i32]
+            self.lib.cv_q4f_session_select.restype = C.c_bool
+            self.supports_multi_slot = True
+        for sym in ("cv_q4f_session_state_bytes", "cv_q4f_kv_bytes_per_token", "cv_q4f_linear_state_bytes"):
+            if hasattr(self.lib, sym):
+                fn = getattr(self.lib, sym)
+                fn.argtypes = [ptr]
+                fn.restype = sz
+
         model_path = Path(path)
         missing_ext = [p.name for p in external_weight_files(manifest, model_path.parent) if not p.is_file()]
         if missing_ext:
@@ -69,37 +90,92 @@ class Fused4Volume:
                 self.lib.cv_q4f_net_name(self.handle, i).decode()
                 for i in range(self.lib.cv_q4f_net_count(self.handle))
             }
+            self.session_state_bytes = (
+                int(self.lib.cv_q4f_session_state_bytes(self.handle))
+                if hasattr(self.lib, "cv_q4f_session_state_bytes")
+                else 0
+            )
+            self.kv_bytes_per_token = (
+                int(self.lib.cv_q4f_kv_bytes_per_token(self.handle))
+                if hasattr(self.lib, "cv_q4f_kv_bytes_per_token")
+                else 0
+            )
+            self.linear_state_bytes = (
+                int(self.lib.cv_q4f_linear_state_bytes(self.handle))
+                if hasattr(self.lib, "cv_q4f_linear_state_bytes")
+                else 0
+            )
         except BaseException:
             self.close()
             raise
 
     def close(self):
-        if self.handle:
-            self.lib.cv_q4f_close(self.handle)
-            self.handle = None
+        with self._lock:
+            if self.handle:
+                self.lib.cv_q4f_close(self.handle)
+                self.handle = None
+
+    def _select_locked(self, slot_id):
+        if slot_id is None or not self.supports_multi_slot:
+            return
+        if not self.handle or not self.lib.cv_q4f_session_select(self.handle, int(slot_id)):
+            raise RuntimeError(f"Could not select fused4 Qwen4 session slot {slot_id}")
+
+    def create_session(self):
+        if not self.supports_multi_slot:
+            raise RuntimeError("Fused4 native library does not support multi-slot sessions")
+        with self._lock:
+            if not self.handle:
+                raise RuntimeError("Fused4 volume is closed")
+            sid = int(self.lib.cv_q4f_session_create(self.handle))
+            if sid < 0:
+                raise RuntimeError("Could not allocate fused4 Qwen4 ION session slot")
+            return sid
+
+    def destroy_session(self, slot_id):
+        if not self.supports_multi_slot:
+            return
+        with self._lock:
+            if self.handle and slot_id is not None and int(slot_id) > 0:
+                self.lib.cv_q4f_session_destroy(self.handle, int(slot_id))
+
+    def reset_slot(self, slot_id=None):
+        with self._lock:
+            if not self.handle:
+                raise RuntimeError("Could not reset fused4 Qwen4 session state")
+            self._select_locked(slot_id)
+            if not self.lib.cv_q4f_reset(self.handle):
+                raise RuntimeError("Could not reset fused4 Qwen4 session state")
 
     def reset(self):
-        if not self.handle or not self.lib.cv_q4f_reset(self.handle):
-            raise RuntimeError("Could not reset fused4 Qwen4 session state")
+        self.reset_slot(0 if self.supports_multi_slot else None)
+
+    def slot_length(self, slot_id=None):
+        with self._lock:
+            if not self.handle:
+                return 0
+            self._select_locked(slot_id)
+            return int(self.lib.cv_q4f_length(self.handle))
 
     @property
     def length(self):
-        return int(self.lib.cv_q4f_length(self.handle)) if self.handle else 0
+        return self.slot_length(0 if self.supports_multi_slot else None)
 
     def image(self, pixels):
         arr = np.ascontiguousarray(pixels, dtype=np.float32)
         if arr.shape != (256, 1536):
             raise ValueError(f"Expected (256, 1536) vision pixels, got {arr.shape}")
         out = np.empty((64, 2048), dtype=np.float32)
-        if not self.lib.cv_q4f_image(
-            self.handle,
-            arr.ctypes.data_as(C.POINTER(C.c_float)),
-            out.ctypes.data_as(C.POINTER(C.c_float)),
-        ):
-            raise RuntimeError("BMRuntime vision forward failed in fused4 Qwen4 engine")
+        with self._lock:
+            if not self.handle or not self.lib.cv_q4f_image(
+                self.handle,
+                arr.ctypes.data_as(C.POINTER(C.c_float)),
+                out.ctypes.data_as(C.POINTER(C.c_float)),
+            ):
+                raise RuntimeError("BMRuntime vision forward failed in fused4 Qwen4 engine")
         return out
 
-    def append(self, ids, images=()):
+    def _append_locked(self, ids, images=()):
         if not images and len(ids) == 1:
             tok = int(ids[0])
             if tok < 0 or tok >= self.vocab_size:
@@ -116,14 +192,16 @@ class Fused4Volume:
                 None,
             )
             if not ok:
-                if self.length + 1 > self.capacity:
+                cur_len = int(self.lib.cv_q4f_length(self.handle)) if self.handle else 0
+                if cur_len + 1 > self.capacity:
                     raise ValueError("Invalid Qwen4 tokens or context length")
                 raise RuntimeError("BMRuntime fused4 Qwen4 append failed")
             return int(self._next1.value)
 
         ids_list = list(ids)
         vocab = self.vocab_size
-        if not ids_list or len(ids_list) + self.length > self.capacity or any(
+        cur_len = int(self.lib.cv_q4f_length(self.handle)) if self.handle else 0
+        if not ids_list or len(ids_list) + cur_len > self.capacity or any(
             t < 0 or t >= vocab for t in ids_list
         ):
             raise ValueError("Invalid Qwen4 tokens or context length")
@@ -171,29 +249,53 @@ class Fused4Volume:
             raise RuntimeError("BMRuntime fused4 Qwen4 append failed")
         return int(next_tok.value)
 
-    def snapshot(self, limit):
-        size = int(self.lib.cv_q4f_snapshot_size(self.handle))
-        if size <= 0 or size > limit:
-            raise ValueError("Qwen4 snapshot exceeds the host cache budget")
-        buf = np.empty(size, dtype=np.uint8)
-        written = C.c_size_t(0)
-        if not self.lib.cv_q4f_snapshot_save(
-            self.handle,
-            buf.ctypes.data_as(C.POINTER(C.c_uint8)),
-            size,
-            C.byref(written),
-        ):
-            raise RuntimeError("Could not capture fused4 Qwen4 snapshot")
+    def append_slot(self, slot_id, ids, images=()):
+        with self._lock:
+            if not self.handle:
+                raise RuntimeError("Fused4 volume is closed")
+            self._select_locked(slot_id)
+            return self._append_locked(ids, images)
+
+    def append(self, ids, images=()):
+        return self.append_slot(0 if self.supports_multi_slot else None, ids, images)
+
+    def snapshot_slot(self, slot_id, limit):
+        with self._lock:
+            if not self.handle:
+                raise RuntimeError("Fused4 volume is closed")
+            self._select_locked(slot_id)
+            size = int(self.lib.cv_q4f_snapshot_size(self.handle))
+            if size <= 0 or size > limit:
+                raise ValueError("Qwen4 snapshot exceeds the host cache budget")
+            buf = np.empty(size, dtype=np.uint8)
+            written = C.c_size_t(0)
+            if not self.lib.cv_q4f_snapshot_save(
+                self.handle,
+                buf.ctypes.data_as(C.POINTER(C.c_uint8)),
+                size,
+                C.byref(written),
+            ):
+                raise RuntimeError("Could not capture fused4 Qwen4 snapshot")
         n = int(written.value)
         view = buf if n == size else buf[:n].copy()
         view.setflags(write=False)
         return memoryview(view), n
 
-    def restore(self, blob):
+    def snapshot(self, limit):
+        return self.snapshot_slot(0 if self.supports_multi_slot else None, limit)
+
+    def restore_slot(self, slot_id, blob):
         arr = np.frombuffer(blob, dtype=np.uint8)
-        if not self.lib.cv_q4f_snapshot_restore(
-            self.handle,
-            arr.ctypes.data_as(C.POINTER(C.c_uint8)),
-            len(arr),
-        ):
-            raise RuntimeError("Could not restore fused4 Qwen4 snapshot")
+        with self._lock:
+            if not self.handle:
+                raise RuntimeError("Fused4 volume is closed")
+            self._select_locked(slot_id)
+            if not self.lib.cv_q4f_snapshot_restore(
+                self.handle,
+                arr.ctypes.data_as(C.POINTER(C.c_uint8)),
+                len(arr),
+            ):
+                raise RuntimeError("Could not restore fused4 Qwen4 snapshot")
+
+    def restore(self, blob):
+        self.restore_slot(0 if self.supports_multi_slot else None, blob)

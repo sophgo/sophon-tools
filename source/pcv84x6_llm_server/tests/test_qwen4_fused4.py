@@ -466,3 +466,161 @@ def test_persisted_bundle_integrity_stamps_skip_restart_md5_and_catch_tampering(
     ple_path.unlink()
     dm7 = dl.DownloadManager(models_root)
     assert dm7.check_catalog_bundle(entry, model_dir) == (["ple_w4.bin"], [])
+
+
+def test_fused4_networks_p0_137_and_p1_141_contracts():
+    cfg = _sample_config()
+    names137 = fused4_networks(
+        cfg, ple_layout="cpu_w4", embed_layout="cpu_w8", rope_layout="cpu",
+        batched_prefill=True, shift_stage=False,
+        qsa_kv_gather=False, pf_row_gather=False,
+        expert_mlp_4x=False, expert_mlp_2x=True,
+    )
+    assert len(names137) == 137
+    assert "qwen4_stage_0" in names137 and "qwen4_stage_9" in names137
+    assert "qwen4_shift_head" not in names137
+    assert "qwen4_pf_gdn" in names137 and "qwen4_pf_expert_mlp" in names137
+    assert "qwen4_pf_expert_mlp_2x" in names137 and "qwen4_pf_expert_mlp_4x" not in names137
+
+    names141 = fused4_networks(
+        cfg, ple_layout="cpu_w4", embed_layout="cpu_w8", rope_layout="cpu",
+        batched_prefill=True, shift_stage=True,
+        qsa_kv_gather=True, pf_row_gather=True,
+        expert_mlp_4x=True, expert_mlp_2x=True,
+    )
+    assert len(names141) == 141
+    assert "qwen4_shift_head" in names141 and "qwen4_shift_tail" in names141
+    for s in range(9):
+        assert f"qwen4_shift_stage_{s}" in names141
+    assert "qwen4_stage_0" not in names141
+    assert "qwen4_qsa_kv_gather" in names141
+    assert "qwen4_pf_row_gather" in names141
+    assert "qwen4_pf_expert_mlp_4x" in names141
+
+
+@pytest.mark.asyncio
+async def test_fused4_multislot_scheduler_concurrent_streaming_and_zero_bleed():
+    import asyncio
+    from app.engine.base import GenerateParams
+    from app.engine.qwen4.backend import Fused4ChatSession, Qwen4Backend
+    from app.engine.scheduler import Scheduler
+
+    class FakeMultiSlotVolume:
+        def __init__(self):
+            self.supports_multi_slot = True
+            self.grid = (16, 16)
+            self.capacity = 131072
+            self.session_state_bytes = 88 << 20
+            self.kv_bytes_per_token = 20480
+            self.linear_state_bytes = 32 << 20
+            self._next_slot = 1
+            self.live_slots = {}  # slot_id -> list[int]
+            self.destroyed = []
+
+        def create_session(self):
+            sid = self._next_slot
+            self._next_slot += 1
+            self.live_slots[sid] = []
+            return sid
+
+        def destroy_session(self, slot_id):
+            self.live_slots.pop(slot_id, None)
+            self.destroyed.append(slot_id)
+
+        def slot_length(self, slot_id):
+            return len(self.live_slots[slot_id])
+
+        def append_slot(self, slot_id, ids, images=()):
+            buf = self.live_slots[slot_id]
+            buf.extend(int(x) for x in ids)
+            # Encode owning prompt's base tag (buf[0]) + current length so cross-slot bleed is caught immediately!
+            return buf[0] * 1000 + len(buf)
+
+        def snapshot_slot(self, slot_id, limit):
+            blob = json.dumps(self.live_slots[slot_id]).encode()
+            return blob, len(blob)
+
+        def restore_slot(self, slot_id, blob):
+            self.live_slots[slot_id] = json.loads(blob.decode())
+
+    vol = FakeMultiSlotVolume()
+
+    class StubMultiSlotQwen4Backend(Qwen4Backend):
+        def __init__(self, volume):
+            self._model_id = "qwen4-p1-test"
+            self.volume = volume
+            self.fused4 = True
+            self.all_tpu = False
+            self.active = False
+            self.host_cache_cap = 256 << 20
+            self.stops = {248044}
+            self.serial_only = not volume.supports_multi_slot
+            self.session_state_bytes = volume.session_state_bytes
+            self.kv_bytes_per_token = volume.kv_bytes_per_token
+            self.linear_state_bytes = volume.linear_state_bytes
+            self.supports_chunked_prefill = False
+            self.supports_prefix_cache = True
+            self.tokenizer = SimpleNamespace(
+                decode=lambda ids: "".join(f"<{x}>" for x in ids),
+                decode_bytes=lambda ids: "".join(f"<{x}>" for x in ids).encode("utf-8"),
+                decode_single_token_bytes=lambda i: f"<{i}>".encode("utf-8"),
+            )
+
+        @property
+        def context_length(self):
+            return self.volume.capacity
+
+        async def encode(self, text):
+            return [int(text)]
+
+    be = StubMultiSlotQwen4Backend(vol)
+    assert be.serial_only is False
+    sched = Scheduler(be, max_concurrent=8, decode_quantum=8)
+    await sched.start()
+    try:
+        order = []
+        outputs = {}
+
+        async def run_stream(idx, n_toks):
+            got = []
+            async def sink(txt):
+                order.append(idx)
+                got.append(txt)
+            req = await sched.generate(
+                f"s-{idx}", [idx + 1],
+                GenerateParams(max_tokens=n_toks, temperature=0.0, top_p=1.0, top_k=1),
+                sink,
+            )
+            outputs[idx] = (req, got)
+
+        # Launch 8 concurrent streaming sessions (1 long + 7 medium) -> zero HoL blocking, zero bleed
+        await asyncio.gather(*(run_stream(i, 24 if i > 0 else 40) for i in range(8)))
+
+        assert set(order) == set(range(8))
+        # Within the first 8 * decode_quantum tokens, multiple distinct sessions must have streamed!
+        assert len(set(order[:64])) >= 4, f"expected interleaved streaming, got {order[:64]}"
+        for i in range(8):
+            req, got = outputs[i]
+            assert req.state == "done"
+            want_n = 24 if i > 0 else 40
+            assert len(req.generated) == want_n
+            # Verify EVERY generated token belongs strictly to session i (base tag i+1, monotonic step)
+            expected = [(i + 1) * 1000 + (k + 1) for k in range(want_n)]
+            assert req.generated == expected, f"cross-session bleed in session {i}: {req.generated[:5]}"
+
+        # Verify cancellation cleanly destroys the slot with 0 leak
+        victim = sched.submit(
+            "cancel-me", [99],
+            GenerateParams(max_tokens=500, temperature=0.0, top_p=1.0, top_k=1),
+        )
+        await asyncio.sleep(0.02)
+        assert sched.cancel("cancel-me") is True
+        for _ in range(100):
+            if victim.state in ("done", "error"):
+                break
+            await asyncio.sleep(0.01)
+        assert victim.finish_reason == "cancelled"
+        assert vol.live_slots == {}, f"leaked multi-slot sessions: {vol.live_slots}"
+        assert len(vol.destroyed) == 9
+    finally:
+        await sched.stop()

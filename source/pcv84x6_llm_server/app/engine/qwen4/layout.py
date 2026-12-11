@@ -171,11 +171,44 @@ def tpu_networks(config, slab, fused_layers=(), prefill_layers=(), prefill_rows=
     return names
 
 
-def fused4_networks(config, ple_layout=None, *, embed_layout=None, rope_layout=None):
+def fused4_networks(
+    config,
+    ple_layout=None,
+    *,
+    embed_layout=None,
+    rope_layout=None,
+    batched_prefill=False,
+    shift_stage=False,
+    qsa_kv_gather=False,
+    pf_row_gather=False,
+    expert_mlp_4x=False,
+    expert_mlp_2x=None,
+):
     text = config["text_config"]
-    stages = len(text["layer_types"]) // 4
+    num_layers = len(text["layer_types"])
+    stages = num_layers // 4
     names = {"qwen4_lm_head", "qsa_select", "qwen4_vision_stem", "qwen4_vision_merger"}
-    names.update(f"qwen4_stage_{s}" for s in range(stages))
+    if shift_stage:
+        batched_prefill = True
+        names.add("qwen4_shift_head")
+        names.update(f"qwen4_shift_stage_{s}" for s in range(stages - 1))
+        names.add("qwen4_shift_tail")
+    else:
+        names.update(f"qwen4_stage_{s}" for s in range(stages))
+
+    if batched_prefill:
+        names.update({"qwen4_pf_gdn", "qwen4_pf_hc_add", "qwen4_pf_fa", "qwen4_qsa_score", "qwen4_pf_expert_mlp"})
+        if expert_mlp_2x is None or expert_mlp_2x:
+            names.add("qwen4_pf_expert_mlp_2x")
+        for lid in range(num_layers):
+            names.add(f"qwen4_pf_L{lid}_pre")
+            names.add(f"qwen4_pf_L{lid}_mid")
+    if shift_stage or qsa_kv_gather:
+        names.add("qwen4_qsa_kv_gather")
+    if shift_stage or expert_mlp_4x:
+        names.add("qwen4_pf_expert_mlp_4x")
+    if shift_stage or pf_row_gather:
+        names.add("qwen4_pf_row_gather")
 
     if rope_layout in (None, "tpu"):
         names.update({"qwen4_decode_prep", "text_positions", "vision_normalize", "vision_positions"})

@@ -143,7 +143,7 @@ inline unsigned int memset_bytes_of(unsigned long long addr) {
 // One flat host allocation standing in for device memory, so the engine's
 // memcpys are real (a self-copy is a no-op we can still count) and the fake
 // graphs can write plausible values the engine then reads back.
-inline constexpr size_t kHeapBytes = 768u << 20;
+inline constexpr size_t kHeapBytes = size_t(3072) << 20;
 inline unsigned char* heap_base = nullptr;
 
 // ION mmap tracking for Tier 3 unit tests (alignment, unmap-before-free, flush/invalidate counts)

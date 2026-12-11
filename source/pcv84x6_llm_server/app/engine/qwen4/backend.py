@@ -69,12 +69,23 @@ class Qwen4Backend(EngineBackend):
                     ple_layout=manifest.get("ple_layout"),
                     embed_layout=manifest.get("embed_layout"),
                     rope_layout=manifest.get("rope_layout"),
+                    batched_prefill=bool(manifest.get("batched_prefill", False)),
+                    shift_stage=bool(manifest.get("shift_stage", False)),
+                    qsa_kv_gather=bool(manifest.get("qsa_kv_gather", False)),
+                    pf_row_gather=bool(manifest.get("pf_row_gather_lens")),
+                    expert_mlp_4x=bool(manifest.get("expert_mlp_4x_lens")),
+                    expert_mlp_2x=("expert_mlp_2x_lens" in manifest) if manifest.get("batched_prefill") else None,
                 )
                 if names != self.volume.networks or len(names) != manifest["network_count"]:
                     raise ValueError("Qwen4 fused4 network inventory differs from the compiled layout")
             except BaseException:
                 self.volume.close()
                 raise
+            if getattr(self.volume, "supports_multi_slot", False):
+                self.serial_only = False
+                self.session_state_bytes = int(getattr(self.volume, "session_state_bytes", 0) or 0)
+                self.kv_bytes_per_token = int(getattr(self.volume, "kv_bytes_per_token", 0) or 0)
+                self.linear_state_bytes = int(getattr(self.volume, "linear_state_bytes", 0) or 0)
         else:
             self.device = DeviceModel(model, lib, dev_id)
             try:
@@ -113,6 +124,12 @@ class Qwen4Backend(EngineBackend):
                       (h // merge) * (w // merge))
 
     async def new_session(self):
+        multi_slot = bool(
+            getattr(self, "fused4", False)
+            and getattr(getattr(self, "volume", None), "supports_multi_slot", False)
+        )
+        if multi_slot:
+            return Fused4ChatSession(self)
         if self.active:
             raise RuntimeError("Qwen4 volume is in use")
         self.active = True
@@ -284,9 +301,20 @@ class Fused4ChatSession(VolumeChatSession):
         self.owner = owner
         self._closed = False
         self.volume = owner.volume
-        self.volume.reset()
+        self._multi_slot = bool(getattr(self.volume, "supports_multi_slot", False))
+        if self._multi_slot:
+            self._slot_id = self.volume.create_session()
+        else:
+            self._slot_id = None
+            self.volume.reset()
         self.consumed_tokens = []
         self.next_id = self.pending = None
+
+    @property
+    def token_len(self):
+        if self._multi_slot:
+            return 0 if self._closed else self.volume.slot_length(self._slot_id)
+        return self.volume.length
 
     def _append(self, ids):
         raw_images = getattr(ids, "images", ())
@@ -297,17 +325,26 @@ class Fused4ChatSession(VolumeChatSession):
                       for blob in raw_images]
         else:
             images = ()
-        self.next_id = self.volume.append(ids, images)
+        if self._multi_slot:
+            self.next_id = self.volume.append_slot(self._slot_id, ids, images)
+        else:
+            self.next_id = self.volume.append(ids, images)
         self.consumed_tokens.extend(ids)
 
     async def snapshot(self, token_len):
         if self.next_id is None or token_len != self.token_len:
             raise ValueError("Qwen4 snapshots require the exact consumed prefix")
-        blob, size = self.volume.snapshot(self.owner.host_cache_cap)
+        if self._multi_slot:
+            blob, size = await _run(self.volume.snapshot_slot, self._slot_id, self.owner.host_cache_cap)
+        else:
+            blob, size = self.volume.snapshot(self.owner.host_cache_cap)
         return TpuSnapshot(tuple(self.consumed_tokens), self.next_id, blob, size)
 
     async def restore(self, snap):
-        self.volume.restore(snap.state)
+        if self._multi_slot:
+            await _run(self.volume.restore_slot, self._slot_id, snap.state)
+        else:
+            self.volume.restore(snap.state)
         self.consumed_tokens = list(snap.tokens)
         self.next_id, self.pending = snap.next_id, None
 
@@ -315,4 +352,7 @@ class Fused4ChatSession(VolumeChatSession):
         if self._closed:
             return
         self._closed = True
-        await super().close()
+        if self._multi_slot:
+            self.volume.destroy_session(self._slot_id)
+        else:
+            await super().close()
