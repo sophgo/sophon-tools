@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## Qwen4 二期 P0 优化（O1-O5，零重编 BModel）同步（d58e0712，未发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`d58e0712e42956f40fa2769389a6db130b36b5bb` 的完整 `native/` 目录，
+子树为 `9b99f54669ce61f23ac7154866754d23321ae2eb`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `b794caa97f18f9592e18dfe95fd0c6a27ff71a9a7b02759762a2bbff12501c81`（1521072 字节）。
+
+保留全部 110 个 C 导出入口（含 Valen 与 Qwen4 全部接口），零符号删除；宿主机 5 套原生 C++ 单测 1,737/1,737（`test_qwen4_fast_engine` 355/355）、`test_sophon_tools_build.py`、`test_qwen4_fused4.py` 与 `test_prefix_cache.py` 全通过。
+
 ## Qwen4 Pad Single-Chunk 防碎片优化与 <=40K 分算子 Profiling 同步（e2535c3d，未发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

@@ -801,6 +801,7 @@ struct FastEngine {
   // Optimization toggles & config (env-controllable for clean ablations)
   bool prefill_async_enabled = true;
   bool prefill_lba_sort = true;
+  bool l0_ple_overlap_enabled = true;
   bool spec_prefetch_enabled = false;
   double spec_budget_ms = 16.0;
   int spec_topk = 6;
@@ -897,6 +898,7 @@ struct FastEngine {
   bm_device_mem_t conv_stage_buf[2][kNumStages]{};
   bm_device_mem_t conv_buf[2][kNumLinear]{};
   bm_device_mem_t rec_buf[kNumLinear]{};
+  void* rec_vaddr[kNumLinear]{};                  // Cached mmap (swapped in lockstep with pf_rec_tmp_vaddr!)
   bm_device_mem_t rec_backup[kLinearPerStage]{};  // for 2-pass exact QSA at pos >= 2051
   bm_device_mem_t ple_hist_buf[2]{};
   bm_device_mem_t hk_buf[kNumStages]{};
@@ -939,6 +941,7 @@ struct FastEngine {
   // Batched static Prefill device buffers (allocated only when use_batched_prefill)
   bm_device_mem_t pf_res_buf2{};
   bm_device_mem_t pf_rec_tmp{};
+  void* pf_rec_tmp_vaddr = nullptr;               // Cached mmap (swapped in lockstep with rec_vaddr[lin_idx]!)
   bm_device_mem_t pf_cos_packed_buf{};
   bm_device_mem_t pf_sin_packed_buf{};
   void* pf_cos_packed_vaddr = nullptr;
@@ -964,6 +967,15 @@ struct FastEngine {
   bm_device_mem_t pf_fa_out_buf{};
   bm_device_mem_t pf_fa_mask_buf{};
   void* pf_fa_mask_vaddr = nullptr;
+  size_t pf_fa_mask_stride = 0;
+  int pf_fa_mask_slots = 1;
+  int fa_mask_cache_mode = 0;  // 0=none, 1=causal, 2=qsa
+  int fa_mask_c_pos = -1;
+  int fa_mask_c_vL = -1;
+  int fa_mask_c_L = -1;
+  int fa_mask_q_mq = -1;
+  int fa_mask_q_valid = -1;
+  int fa_mask_q_mk = -1;
   // Decoupled static GDN + Cap-16 MoE scratch buffers (allocated only when use_decoupled_pf)
   bm_device_mem_t pf_res_shared_buf{};
   bm_device_mem_t pf_gdn_q_buf{};
@@ -990,7 +1002,12 @@ struct FastEngine {
   bm_device_mem_t pf_moe_out_bin[2]{};
   void* pf_moe_out_bin_vaddr[2]{nullptr, nullptr};
   // Zero-copy A16MatMul expert MLP ping-pong wave buffers (allocated only when use_expert_mlp_moe)
-  static constexpr int kExpBankRows = 4096;  // 2 x (16MB WC X + 16MB Cached Y) = 64MB total ION
+  static constexpr int kDefaultExpBankRows = 6144;  // 2 x (24MB Cached X + 24MB Cached Y) = 96MB total ION
+  int exp_bank_rows = kDefaultExpBankRows;
+  bool exp_x_cached = true;
+  bool moe_acc_cached = true;
+  bool moe_async_launch = true;
+  int moe_pool_threads = 0;  // 0 = auto (leave 1 core for async launcher when >= 8 cores)
   bm_device_mem_t pf_exp_x_buf[2]{};
   void* pf_exp_x_vaddr[2]{nullptr, nullptr};
   bm_device_mem_t pf_exp_y_buf[2]{};
@@ -1001,6 +1018,14 @@ struct FastEngine {
   std::vector<float> pf_moe_w_host;
   std::vector<int> pf_moe_hit_tok;
   std::vector<float> pf_moe_hit_w;
+  std::vector<uint8_t> pf_moe_tok_total;
+  std::vector<uint8_t> pf_moe_tok_seen;
+  std::vector<int> pf_moe_wv_cnt;
+  std::vector<int> pf_moe_wv_off;
+  std::vector<int> pf_moe_wv_cursor;
+  std::vector<int> pf_moe_wv_active_toks;
+  std::vector<int> pf_moe_wv_slots;
+  std::vector<float> pf_moe_wv_weights;
   // Persistent worker thread pool (up to 8 threads on 8-core Cortex-A55 CV84X6, zero pthread_create overhead)
   struct FastPool {
     static constexpr int kMaxThreads = 8;
@@ -1011,6 +1036,7 @@ struct FastEngine {
     std::condition_variable cv_done;
     std::function<void(int, int)> fn;
     uint64_t epoch = 0;
+    int job_nt = 1;
     int active = 0;
     bool stop = false;
     bool started = false;
@@ -1025,14 +1051,16 @@ struct FastEngine {
           uint64_t seen = 0;
           for (;;) {
             std::function<void(int, int)> task;
+            int jnt = 1;
             {
               std::unique_lock<std::mutex> lk(mu);
               cv_start.wait(lk, [&]() { return stop || epoch != seen; });
               if (stop) return;
               seen = epoch;
+              jnt = job_nt;
               task = fn;
             }
-            task(tid, num_threads);
+            if (tid < jnt) task(tid, jnt);
             {
               std::lock_guard<std::mutex> lk(mu);
               if (--active == 0) cv_done.notify_one();
@@ -1043,23 +1071,30 @@ struct FastEngine {
     }
 
     template <typename F>
-    void run(F&& f) {
-      if (!started || num_threads <= 1) {
+    void run_n(int req_threads, F&& f) {
+      const int use_nt = started ? std::max(1, std::min(num_threads, req_threads)) : 1;
+      if (!started || use_nt <= 1) {
         f(0, 1);
         return;
       }
       {
         std::lock_guard<std::mutex> lk(mu);
         fn = std::ref(f);
+        job_nt = use_nt;
         active = num_threads - 1;
         ++epoch;
       }
       cv_start.notify_all();
-      f(0, num_threads);
+      f(0, use_nt);
       {
         std::unique_lock<std::mutex> lk(mu);
         cv_done.wait(lk, [&]() { return active == 0; });
       }
+    }
+
+    template <typename F>
+    void run(F&& f) {
+      run_n(num_threads, std::forward<F>(f));
     }
 
     void shutdown() {
@@ -1078,6 +1113,78 @@ struct FastEngine {
     ~FastPool() { shutdown(); }
   };
   FastPool pool4{};
+
+  // Dedicated TPU wave launch+sync thread for MoE Prefill (decouples bmrt_launch_tensor_ex
+  // host overhead from 7-8 core FastPool gather/reduce; calls bm_thread_sync on the SAME
+  // thread that launched the wave so bmlib per-thread sync semantics are strictly honored).
+  struct MoeLaunchWorker {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv_req;
+    std::condition_variable cv_done;
+    std::function<bool()> job_fn;
+    bool started = false;
+    bool stop = false;
+    bool busy = false;
+    bool last_ok = true;
+
+    void init() {
+      if (started) return;
+      started = true;
+      stop = false;
+      busy = false;
+      last_ok = true;
+      th = std::thread([this]() {
+        for (;;) {
+          std::function<bool()> task;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_req.wait(lk, [&]() { return stop || busy; });
+            if (stop && !busy) return;
+            task = std::move(job_fn);
+          }
+          bool ok = task ? task() : true;
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            last_ok = ok;
+            busy = false;
+          }
+          cv_done.notify_one();
+        }
+      });
+    }
+
+    void submit(std::function<bool()> fn) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        job_fn = std::move(fn);
+        busy = true;
+        last_ok = true;
+      }
+      cv_req.notify_one();
+    }
+
+    bool wait() {
+      std::unique_lock<std::mutex> lk(mu);
+      cv_done.wait(lk, [&]() { return !busy; });
+      return last_ok;
+    }
+
+    void shutdown() {
+      if (!started) return;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
+      }
+      cv_req.notify_one();
+      if (th.joinable()) th.join();
+      started = false;
+      busy = false;
+    }
+
+    ~MoeLaunchWorker() { shutdown(); }
+  };
+  MoeLaunchWorker moe_launcher{};
   // Profile accumulators for batched prefill breakdown (printed when CV84X6_Q4F_PROFILE=1)
   double prof_moe_sync_mid_us = 0.0;
   double prof_moe_inv_mid_us = 0.0;
@@ -1118,15 +1225,15 @@ struct FastEngine {
   void* pf_k_tmp_vaddr = nullptr;
   bm_device_mem_t pf_v_tmp_buf{};
   void* pf_v_tmp_vaddr = nullptr;
-  bm_device_mem_t pf_qsa_h_buf{};
-  void* pf_qsa_h_vaddr = nullptr;
-  bm_device_mem_t pf_qsa_cos_buf{};
-  void* pf_qsa_cos_vaddr = nullptr;
-  bm_device_mem_t pf_qsa_sin_buf{};
-  void* pf_qsa_sin_vaddr = nullptr;
+  bm_device_mem_t pf_qsa_h_buf[2]{};
+  void* pf_qsa_h_vaddr[2]{nullptr, nullptr};
+  bm_device_mem_t pf_qsa_cos_buf[2]{};
+  void* pf_qsa_cos_vaddr[2]{nullptr, nullptr};
+  bm_device_mem_t pf_qsa_sin_buf[2]{};
+  void* pf_qsa_sin_vaddr[2]{nullptr, nullptr};
   bm_device_mem_t pf_qsa_q_buf{};
-  bm_device_mem_t pf_qsa_k_buf{};
-  void* pf_qsa_k_vaddr = nullptr;
+  bm_device_mem_t pf_qsa_k_buf[2]{};
+  void* pf_qsa_k_vaddr[2]{nullptr, nullptr};
   bm_device_mem_t pf_qsa_scores_buf{};
   void* pf_qsa_scores_vaddr = nullptr;
 
@@ -1183,16 +1290,158 @@ struct FastEngine {
   int ple_prev[2]{0, 0};  // [older, prev]
 
   // Host-side history for lazy TPU QSA & 128K Host-RAM KV archive (allocated on demand at pos >= 2051)
+  static constexpr int kQsaTopGroups = kQsaBudget / kQsaGroup;  // 512
+
+  // Paged Host-RAM KV archive (1024 rows = 1 MiB/page, divisible by kQsaGroup=4):
+  // - Eliminates 16K/32K std::vector doubling realloc+copy+page-fault spikes (155-336 ms -> <0.3 ms)
+  // - Guarantees every 4-row QSA block [4g..4g+4) is 100% contiguous within one page
+  struct ChunkedKvArchive {
+    static constexpr size_t kPageRows = 1024;
+    static constexpr size_t kPageElems = kPageRows * kKvRowElems;
+
+    std::vector<std::unique_ptr<uint16_t[]>> pages;
+    size_t num_rows = 0;
+
+    void ensure_capacity_rows(size_t target_rows) {
+      const size_t need_pages = (target_rows + kPageRows - 1) / kPageRows;
+      while (pages.size() < need_pages) {
+        pages.push_back(std::unique_ptr<uint16_t[]>(new uint16_t[kPageElems]));
+      }
+    }
+
+    void resize_rows(size_t target_rows) {
+      ensure_capacity_rows(target_rows);
+      num_rows = target_rows;
+    }
+
+    void clear(size_t keep_pages = 3) {
+      num_rows = 0;
+      if (pages.size() > keep_pages) {
+        pages.resize(keep_pages);
+        pages.shrink_to_fit();
+      }
+    }
+
+    inline uint16_t* row_ptr(size_t row) {
+      return pages[row / kPageRows].get() + (row % kPageRows) * kKvRowElems;
+    }
+    inline const uint16_t* row_ptr(size_t row) const {
+      return pages[row / kPageRows].get() + (row % kPageRows) * kKvRowElems;
+    }
+    inline const uint16_t* block4_ptr(size_t g) const {
+      const size_t row = g * size_t(kQsaGroup);
+      return pages[row / kPageRows].get() + (row % kPageRows) * kKvRowElems;
+    }
+
+    void append_row(const uint16_t* src) {
+      const size_t r = num_rows;
+      ensure_capacity_rows(r + 1);
+      std::memcpy(row_ptr(r), src, kKvRowBytes);
+      num_rows = r + 1;
+    }
+
+    void write_rows(size_t dst_row, const void* src_bytes, size_t count_rows) {
+      if (count_rows == 0) return;
+      ensure_capacity_rows(dst_row + count_rows);
+      const uint8_t* sp = static_cast<const uint8_t*>(src_bytes);
+      size_t rem = count_rows;
+      size_t r = dst_row;
+      while (rem > 0) {
+        const size_t p_idx = r / kPageRows;
+        const size_t p_off = r % kPageRows;
+        const size_t take = std::min(rem, kPageRows - p_off);
+        std::memcpy(pages[p_idx].get() + p_off * kKvRowElems, sp, take * kKvRowBytes);
+        sp += take * kKvRowBytes;
+        r += take;
+        rem -= take;
+      }
+      if (dst_row + count_rows > num_rows) num_rows = dst_row + count_rows;
+    }
+
+    void copy_rows_to(size_t src_row, void* dst_bytes, size_t count_rows) const {
+      if (count_rows == 0) return;
+      uint8_t* dp = static_cast<uint8_t*>(dst_bytes);
+      size_t rem = count_rows;
+      size_t r = src_row;
+      while (rem > 0) {
+        const size_t p_idx = r / kPageRows;
+        const size_t p_off = r % kPageRows;
+        const size_t take = std::min(rem, kPageRows - p_off);
+        std::memcpy(dp, pages[p_idx].get() + p_off * kKvRowElems, take * kKvRowBytes);
+        dp += take * kKvRowBytes;
+        r += take;
+        rem -= take;
+      }
+    }
+  };
+
   int host_kv_len = 0;
   int hist_base = 0;
   int host_hist_synced = 0;
-  std::vector<uint16_t> host_hk[kNumStages];     // host_kv_len * 512 bf16
-  std::vector<uint16_t> host_hv[kNumStages];     // host_kv_len * 512 bf16
+  ChunkedKvArchive host_hk[kNumStages];          // host_kv_len * 512 bf16 (paged 1 MiB)
+  ChunkedKvArchive host_hv[kNumStages];          // host_kv_len * 512 bf16 (paged 1 MiB)
   std::vector<uint16_t> mixed_hist[kNumStages];  // (host_hist_synced - hist_base) * 2048 bf16
   std::vector<float> cos_hist;                   // (use_cpu_rope ? length : host_hist_synced) - hist_base rows * 64
   std::vector<float> sin_hist;                   // same
   std::vector<float> qsa_compressed[kNumStages]; // qsa_groups_done * 128 f32
+  std::vector<uint16_t> qsa_compressed_bf16[kNumStages]; // BF16 mirror for 2x bandwidth + TPU qsa_select parity
   int qsa_groups_done = 0;
+
+  // O2/O3/O4 optimizations (CPU NEON qsa_select, incremental gather, QSA prefill overlap, 2K snapshot pre-compress)
+  bool use_tpu_qsa_select = false;
+  bool use_incr_qsa_gather = true;
+  bool use_qsa_pf_overlap = true;
+  bool snap_precompress_enabled = true;
+  bool qsa_slot_any_valid = false;
+  bool qsa_slot_valid[kNumStages]{};
+  int qsa_slot_group[kNumStages][kQsaTopGroups]{};
+  std::vector<int16_t> qsa_group_to_slot[kNumStages];
+  std::vector<float> qsa_cpu_scores;
+  std::vector<int> qsa_cpu_order;
+
+  void invalidate_qsa_slot_cache() {
+    qsa_slot_any_valid = false;
+    for (int s = 0; s < kNumStages; ++s) {
+      qsa_slot_valid[s] = false;
+      std::fill(std::begin(qsa_slot_group[s]), std::end(qsa_slot_group[s]), -1);
+      if (!qsa_group_to_slot[s].empty()) {
+        std::fill(qsa_group_to_slot[s].begin(), qsa_group_to_slot[s].end(), int16_t(-1));
+      }
+    }
+  }
+
+  void ensure_qsa_compressed_rows(int s, size_t need_groups) {
+    const size_t need_elems = need_groups * 128u;
+    if (qsa_compressed[s].size() < need_elems) {
+      if (qsa_compressed[s].capacity() < need_elems) {
+        const size_t max_g = (qsa_max_groups > 0) ? size_t(qsa_max_groups) : need_groups;
+        const size_t res_g = std::min(max_g, need_groups + 1024u);
+        qsa_compressed[s].reserve(res_g * 128u);
+        qsa_compressed_bf16[s].reserve(res_g * 128u);
+      }
+      qsa_compressed[s].resize(need_elems, 0.0f);
+      qsa_compressed_bf16[s].resize(need_elems, 0);
+    } else if (qsa_compressed_bf16[s].size() < need_elems) {
+      qsa_compressed_bf16[s].resize(need_elems, 0);
+    }
+  }
+
+  void sync_qsa_compressed_bf16(int s, size_t g_start, size_t n_groups) {
+    if (n_groups == 0) return;
+    ensure_qsa_compressed_rows(s, g_start + n_groups);
+    const float* src = qsa_compressed[s].data() + g_start * 128u;
+    uint16_t* dst = qsa_compressed_bf16[s].data() + g_start * 128u;
+    const size_t n = n_groups * 128u;
+#if defined(__aarch64__)
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+      vst1_u16(dst + i, cv84x6::q4cpu::f32x4_to_bf16x4_tpu(vld1q_f32(src + i)));
+    }
+    for (; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+#else
+    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+#endif
+  }
 
   // Host scratch
   std::vector<uint16_t> h_logits_bf16;
@@ -1296,6 +1545,10 @@ struct FastEngine {
       spec_thread.join();
     }
     spec_busy.store(false, std::memory_order_relaxed);
+
+    // 3) Stop MoE launch worker and FastPool before unmapping ION / destroying BMRuntime
+    moe_launcher.shutdown();
+    pool4.shutdown();
   }
 
   bool wait_warmup(int timeout_ms) {
@@ -1595,6 +1848,8 @@ struct FastEngine {
 
       const char* pfa_env = std::getenv("CV_Q4F_PLE_PREFILL_ASYNC");
       prefill_async_enabled = !(pfa_env && std::strcmp(pfa_env, "0") == 0);
+      const char* l0ov_env = std::getenv("CV_Q4F_NO_L0_PLE_OVERLAP");
+      l0_ple_overlap_enabled = !(l0ov_env && std::strcmp(l0ov_env, "1") == 0);
       const char* lba_env = std::getenv("CV_Q4F_PLE_LBA_SORT");
       prefill_lba_sort = !(lba_env && std::strcmp(lba_env, "0") == 0);
 
@@ -1612,14 +1867,24 @@ struct FastEngine {
         ple_row_cache.init(cache_mb * 1024ull * 1024ull, ple_hdr.row_stride, bi_boundary, bigram_pct);
       }
 
-      // Hot cache snapshot path (1B)
+      // Hot cache snapshot path (1B / O5): prefer explicit env, else .ple_hot_cache_v1.bin,
+      // falling back to offline prior ple_hot_init_v1.bin (supports 96 MB..1 GB priors seamlessly).
       const char* hc_env = std::getenv("CV_Q4F_PLE_HOT_CACHE");
       if (hc_env && hc_env[0]) {
         if (std::strcmp(hc_env, "0") != 0 && std::strcmp(hc_env, "off") != 0 && std::strcmp(hc_env, "none") != 0) {
           hot_cache_path = (hc_env[0] == '/') ? std::string(hc_env) : (base_dir + "/" + std::string(hc_env));
         }
       } else {
-        hot_cache_path = base_dir + "/.ple_hot_cache_v1.bin";
+        const std::string runtime_hot = base_dir + "/.ple_hot_cache_v1.bin";
+        const std::string init_hot = base_dir + "/ple_hot_init_v1.bin";
+        struct stat st_hot{};
+        if (::stat(runtime_hot.c_str(), &st_hot) == 0 && S_ISREG(st_hot.st_mode)) {
+          hot_cache_path = runtime_hot;
+        } else if (::stat(init_hot.c_str(), &st_hot) == 0 && S_ISREG(st_hot.st_mode)) {
+          hot_cache_path = init_hot;
+        } else {
+          hot_cache_path = runtime_hot;
+        }
       }
       const char* hs_env = std::getenv("CV_Q4F_PLE_HOT_SAVE");
       hot_cache_auto_save = (hs_env && std::strcmp(hs_env, "1") == 0);
@@ -2044,17 +2309,16 @@ struct FastEngine {
     sin_hist.clear();
     for (int s = 0; s < kNumStages; ++s) {
       mixed_hist[s].clear();
-      host_hk[s].clear();
-      host_hv[s].clear();
-      if (host_hk[s].capacity() > size_t(max_stage_win) * kKvRowElems) {
-        std::vector<uint16_t>().swap(host_hk[s]);
-        std::vector<uint16_t>().swap(host_hv[s]);
-      }
+      host_hk[s].clear(3);
+      host_hv[s].clear(3);
       qsa_compressed[s].clear();
-      if (qsa_compressed[s].capacity() > size_t(max_stage_win / kQsaGroup + 1) * 128) {
+      qsa_compressed_bf16[s].clear();
+      if (qsa_compressed[s].capacity() > size_t(max_stage_win / kQsaGroup + 1025) * 128) {
         std::vector<float>().swap(qsa_compressed[s]);
+        std::vector<uint16_t>().swap(qsa_compressed_bf16[s]);
       }
     }
+    invalidate_qsa_slot_cache();
     // Zero device states (working KV is Cached mmap, QSA keys are WC mmap)
     const size_t kv_dev_bytes = size_t(kv_dev_cap) * kKvRowBytes;
     std::vector<uint8_t> z(kRecElems * 2, 0);
@@ -2063,7 +2327,8 @@ struct FastEngine {
       if (bm_memcpy_s2d_partial(dev, conv_stage_buf[0][s], z.data(), static_cast<unsigned int>(sb)) != BM_SUCCESS) return false;
     }
     for (int i = 0; i < kNumLinear; ++i) {
-      if (bm_memcpy_s2d_partial(dev, rec_buf[i], z.data(), kRecElems * 2) != BM_SUCCESS) return false;
+      std::memset(rec_vaddr[i], 0, kRecElems * 2);
+      if (!flush_cached(rec_buf[i], kRecElems * 2)) return false;
     }
     if (bm_memcpy_s2d_partial(dev, ple_hist_buf[0], z.data(), kResDim * kPleHistCols * 2) != BM_SUCCESS) return false;
     for (int s = 0; s < kNumStages; ++s) {
@@ -2077,18 +2342,26 @@ struct FastEngine {
     return true;
   }
 
-  // One-time flush of device KV [0 .. length) into Host-RAM 128K archive when entering QSA (pos >= 2051).
+  // Flush device KV [host_kv_len .. length) into Host-RAM 128K archive when entering QSA (pos >= 2048).
   bool ensure_host_kv_archived() {
     if (host_kv_len >= length) return true;
-    if (host_kv_len != 0 || length > max_stage_win) return false;
-    const size_t elems = size_t(length) * kKvRowElems;
-    const size_t bytes = size_t(length) * kKvRowBytes;
+    if (host_kv_len < 0 || length > max_stage_win) return false;
+    const size_t start_row = static_cast<size_t>(host_kv_len);
+    const size_t add_rows = static_cast<size_t>(length - host_kv_len);
+    const size_t off_bytes = start_row * kKvRowBytes;
+    const size_t add_bytes = add_rows * kKvRowBytes;
     for (int s = 0; s < kNumStages; ++s) {
-      host_hk[s].resize(elems);
-      host_hv[s].resize(elems);
-      if (bytes > 0) {
-        if (!read_cached(hk_buf[s], hk_vaddr[s], host_hk[s].data(), bytes)) return false;
-        if (!read_cached(hv_buf[s], hv_vaddr[s], host_hv[s].data(), bytes)) return false;
+      host_hk[s].resize_rows(size_t(length));
+      host_hv[s].resize_rows(size_t(length));
+      if (add_bytes > 0) {
+        if (bm_mem_invalidate_partial_device_mem(dev, &hk_buf[s], static_cast<unsigned int>(off_bytes),
+                                                 static_cast<unsigned int>(add_bytes)) != BM_SUCCESS ||
+            bm_mem_invalidate_partial_device_mem(dev, &hv_buf[s], static_cast<unsigned int>(off_bytes),
+                                                 static_cast<unsigned int>(add_bytes)) != BM_SUCCESS) {
+          return false;
+        }
+        host_hk[s].write_rows(start_row, static_cast<const uint8_t*>(hk_vaddr[s]) + off_bytes, add_rows);
+        host_hv[s].write_rows(start_row, static_cast<const uint8_t*>(hv_vaddr[s]) + off_bytes, add_rows);
       }
     }
     host_kv_len = length;
@@ -2401,6 +2674,99 @@ struct FastEngine {
     return true;
   }
 
+  // 8-core ARM NEON (and portable x86 fallback) QSA block scoring matching TPU qsa_select (bf16_matmul=True):
+  // score[g] = sum_{h=0..3} max(0, dot(bf16(query_4x128[h]), bf16(keys[g]))) * (1/sqrt(128))
+  // Reads BF16 mirrored keys (half DRAM traffic vs FP32) with exact TPU BF16 input quantization parity.
+  void cpu_qsa_compute_scores(const float* query_4x128, const uint16_t* keys_bf16_gx128, int complete, float* out_scores) {
+    static constexpr float kInvSqrt128 = 0.08838834764831845f;
+    alignas(64) float q_bf[4 * 128];
+    for (int i = 0; i < 4 * 128; ++i) q_bf[i] = bf16_to_f32(f32_to_bf16(query_4x128[i]));
+    const float* q0 = q_bf + 0 * 128;
+    const float* q1 = q_bf + 1 * 128;
+    const float* q2 = q_bf + 2 * 128;
+    const float* q3 = q_bf + 3 * 128;
+
+    auto score_range = [&](int g_lo, int g_hi) {
+      for (int g = g_lo; g < g_hi; ++g) {
+        const uint16_t* k = keys_bf16_gx128 + size_t(g) * 128;
+#if defined(__aarch64__)
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (int d = 0; d < 128; d += 8) {
+          uint16x8_t kb = vld1q_u16(k + d);
+          float32x4_t kv0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(kb), 16));
+          float32x4_t kv1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(kb), 16));
+          a0 = vfmaq_f32(a0, vld1q_f32(q0 + d), kv0);
+          a1 = vfmaq_f32(a1, vld1q_f32(q1 + d), kv0);
+          a2 = vfmaq_f32(a2, vld1q_f32(q2 + d), kv0);
+          a3 = vfmaq_f32(a3, vld1q_f32(q3 + d), kv0);
+          a0 = vfmaq_f32(a0, vld1q_f32(q0 + d + 4), kv1);
+          a1 = vfmaq_f32(a1, vld1q_f32(q1 + d + 4), kv1);
+          a2 = vfmaq_f32(a2, vld1q_f32(q2 + d + 4), kv1);
+          a3 = vfmaq_f32(a3, vld1q_f32(q3 + d + 4), kv1);
+        }
+        const float d0 = vaddvq_f32(a0);
+        const float d1 = vaddvq_f32(a1);
+        const float d2 = vaddvq_f32(a2);
+        const float d3 = vaddvq_f32(a3);
+#else
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (int d = 0; d < 128; ++d) {
+          const float kv = bf16_to_f32(k[d]);
+          d0 += q0[d] * kv;
+          d1 += q1[d] * kv;
+          d2 += q2[d] * kv;
+          d3 += q3[d] * kv;
+        }
+#endif
+        const float sum_relu = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f) +
+                               (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
+        out_scores[g] = sum_relu * kInvSqrt128;
+      }
+    };
+
+    if (complete >= 512 && pool4.started && pool4.num_threads > 1) {
+      pool4.run([&](int tid, int nt) {
+        score_range((complete * tid) / nt, (complete * (tid + 1)) / nt);
+      });
+    } else {
+      score_range(0, complete);
+    }
+  }
+
+  bool run_qsa_select_cpu_groups(int s, const float* query_4x128, int count,
+                                 int* out_groups, int* out_n_grp, int max_groups_out) {
+    const int complete = count / kQsaGroup;
+    if (complete < 0 || complete > qsa_max_groups ||
+        size_t(complete) * 128 > qsa_compressed[s].size()) {
+      return false;
+    }
+    const int n_top = std::min(max_groups_out, complete);
+    *out_n_grp = n_top;
+    if (n_top <= 0) return true;
+    if (complete <= n_top) {
+      for (int g = 0; g < n_top; ++g) out_groups[g] = g;
+      return true;
+    }
+    if (qsa_compressed_bf16[s].size() < size_t(complete) * 128) {
+      sync_qsa_compressed_bf16(s, 0, size_t(complete));
+    }
+    if (qsa_cpu_scores.size() < size_t(complete)) qsa_cpu_scores.resize(size_t(complete));
+    if (qsa_cpu_order.size() < size_t(complete)) qsa_cpu_order.resize(size_t(complete));
+    float* scores = qsa_cpu_scores.data();
+    cpu_qsa_compute_scores(query_4x128, qsa_compressed_bf16[s].data(), complete, scores);
+    int* order = qsa_cpu_order.data();
+    for (int g = 0; g < complete; ++g) order[g] = g;
+    std::nth_element(order, order + n_top, order + complete, [scores](int a, int b) {
+      if (scores[a] != scores[b]) return scores[a] > scores[b];
+      return a < b;
+    });
+    std::memcpy(out_groups, order, size_t(n_top) * sizeof(int));
+    return true;
+  }
+
   bool run_qsa_select(int s, const float* query_4x128, int count, int32_t* out_indices) {
     const int complete = count / kQsaGroup;
     if (complete < 0 || complete > qsa_max_groups ||
@@ -2426,32 +2792,66 @@ struct FastEngine {
     return read_cached(qsa_sel_idx_dev, qsa_sel_idx_vaddr, out_indices, kQsaSelectOut * 4);
   }
 
+  // Prepare ping-pong bank `bk` for batched qsa_group_{s} (Stage 1, N=256) using multi-core NEON BF16->FP32.
+  void prep_qsa_group_bank(int bk, const uint16_t* mixed_bf16, const float* cos_f32, const float* sin_f32,
+                           int max_threads = 0) {
+    const int N = qsa_group_batch_len;
+    float* hp = static_cast<float*>(pf_qsa_h_vaddr[bk]);
+    const size_t n_elems = size_t(N) * kHidden;
+    auto cvt_range = [&](size_t lo, size_t hi) {
+#if defined(__aarch64__)
+      size_t i = lo;
+      for (; i + 8 <= hi; i += 8) {
+        uint16x8_t b8 = vld1q_u16(mixed_bf16 + i);
+        vst1q_f32(hp + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b8), 16)));
+        vst1q_f32(hp + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b8), 16)));
+      }
+      for (; i < hi; ++i) hp[i] = bf16_to_f32(mixed_bf16[i]);
+#else
+      for (size_t i = lo; i < hi; ++i) hp[i] = bf16_to_f32(mixed_bf16[i]);
+#endif
+    };
+    if (n_elems >= 65536 && pool4.started && pool4.num_threads > 1) {
+      const int nt_use = (max_threads > 0) ? std::min(max_threads, pool4.num_threads) : pool4.num_threads;
+      pool4.run_n(nt_use, [&](int tid, int nt) {
+        const size_t lo = ((n_elems * size_t(tid)) / size_t(nt)) & ~size_t(7);
+        const size_t hi = (tid + 1 == nt)
+                              ? n_elems
+                              : (((n_elems * size_t(tid + 1)) / size_t(nt)) & ~size_t(7));
+        cvt_range(lo, hi);
+      });
+    } else {
+      cvt_range(0, n_elems);
+    }
+    std::memcpy(pf_qsa_cos_vaddr[bk], cos_f32, size_t(N) * kRopeDim * 4);
+    std::memcpy(pf_qsa_sin_vaddr[bk], sin_f32, size_t(N) * kRopeDim * 4);
+    cpu_dsb_sy();
+  }
+
+  bool launch_qsa_group_bank(int s, int bk) {
+    const auto* net = qsa_group_net[s];
+    const auto& st = net->stages[1];
+    bm_tensor_t ins[3] = {
+        make_t(pf_qsa_h_buf[bk], net->input_dtypes[0], st.input_shapes[0]),
+        make_t(pf_qsa_cos_buf[bk], net->input_dtypes[1], st.input_shapes[1]),
+        make_t(pf_qsa_sin_buf[bk], net->input_dtypes[2], st.input_shapes[2]),
+    };
+    bm_tensor_t outs[2] = {
+        make_t(pf_qsa_q_buf, net->output_dtypes[0], st.output_shapes[0]),
+        make_t(pf_qsa_k_buf[bk], net->output_dtypes[1], st.output_shapes[1]),
+    };
+    return launch(net, ins, outs);
+  }
+
   // Run 2-stage batched qsa_group_{s} (Stage 1: N=256 tokens -> 256x4x128 queries on device + 64x128 keys)
   bool run_qsa_group_batch(int s, const uint16_t* mixed_bf16, const float* cos_f32, const float* sin_f32,
                            float* out_comp_keys) {
     if (!has_batched_qsa || qsa_group_batch_len <= 0) return false;
-    const int N = qsa_group_batch_len;
-    const int G = N / kQsaGroup;
-    float* hp = static_cast<float*>(pf_qsa_h_vaddr);
-    const size_t n_elems = size_t(N) * kHidden;
-    for (size_t i = 0; i < n_elems; ++i) hp[i] = bf16_to_f32(mixed_bf16[i]);
-    std::memcpy(pf_qsa_cos_vaddr, cos_f32, size_t(N) * kRopeDim * 4);
-    std::memcpy(pf_qsa_sin_vaddr, sin_f32, size_t(N) * kRopeDim * 4);
-    cpu_dsb_sy();
-    const auto* net = qsa_group_net[s];
-    const auto& st = net->stages[1];
-    bm_tensor_t ins[3] = {
-        make_t(pf_qsa_h_buf, net->input_dtypes[0], st.input_shapes[0]),
-        make_t(pf_qsa_cos_buf, net->input_dtypes[1], st.input_shapes[1]),
-        make_t(pf_qsa_sin_buf, net->input_dtypes[2], st.input_shapes[2]),
-    };
-    bm_tensor_t outs[2] = {
-        make_t(pf_qsa_q_buf, net->output_dtypes[0], st.output_shapes[0]),
-        make_t(pf_qsa_k_buf, net->output_dtypes[1], st.output_shapes[1]),
-    };
-    if (!launch(net, ins, outs) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+    const int G = qsa_group_batch_len / kQsaGroup;
+    prep_qsa_group_bank(0, mixed_bf16, cos_f32, sin_f32);
+    if (!launch_qsa_group_bank(s, 0) || bm_thread_sync(dev) != BM_SUCCESS) return false;
     if (out_comp_keys) {
-      if (!read_cached(pf_qsa_k_buf, pf_qsa_k_vaddr, out_comp_keys, size_t(G) * 128 * 4)) return false;
+      if (!read_cached(pf_qsa_k_buf[0], pf_qsa_k_vaddr[0], out_comp_keys, size_t(G) * 128 * 4)) return false;
     }
     return true;
   }
@@ -2461,9 +2861,7 @@ struct FastEngine {
     if (qsa_groups_done >= target_groups) return true;
     if (target_groups > qsa_max_groups) return false;
     for (int s = 0; s < kNumStages; ++s) {
-      if (qsa_compressed[s].size() < size_t(target_groups) * 128) {
-        qsa_compressed[s].resize(size_t(target_groups) * 128, 0.0f);
-      }
+      ensure_qsa_compressed_rows(s, size_t(target_groups));
     }
     int g = qsa_groups_done;
     const int batch_g = has_batched_qsa ? (qsa_group_batch_len / kQsaGroup) : 0;
@@ -2498,6 +2896,9 @@ struct FastEngine {
         }
       }
     }
+    for (int s = 0; s < kNumStages; ++s) {
+      sync_qsa_compressed_bf16(s, size_t(qsa_groups_done), size_t(target_groups - qsa_groups_done));
+    }
     const int drop_rows = target_groups * kQsaGroup - hist_base;
     if (drop_rows > 0) {
       cos_hist.erase(cos_hist.begin(), cos_hist.begin() + ptrdiff_t(size_t(drop_rows) * kRopeDim));
@@ -2516,6 +2917,7 @@ struct FastEngine {
   // - Legacy 61-net quad4: 2-Burst 18 launches
   // - Legacy 73-net head16: full fallback
   bool decode_one_fast(int32_t tok, int* out_next, float* out_logits) {
+    if (qsa_slot_any_valid) invalidate_qsa_slot_cache();
     const int pos = length;
     const int st_idx = pick_stage_idx(0, pos);
     const int win = stage_wins[0][st_idx];
@@ -3340,8 +3742,7 @@ struct FastEngine {
     const bool idx_is_i32 = (pf_mid_net[lid]->output_dtypes[3] == BM_INT32);
     const bool idx_is_f32 = (pf_mid_net[lid]->output_dtypes[3] == BM_FLOAT32);
     const size_t idx_bytes = size_t(vL) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
-    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS ||
-        bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
+    if (bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_w_buf, 0, static_cast<unsigned int>(tk_bytes)) != BM_SUCCESS) {
       return false;
     }
@@ -3351,55 +3752,8 @@ struct FastEngine {
     constexpr int kNumExp = 256;
     constexpr int kTopK = 8;
     const size_t total_hits = size_t(vL) * kTopK;
-    if (pf_moe_idx_host.size() < total_hits) pf_moe_idx_host.resize(total_hits);
-    if (pf_moe_w_host.size() < total_hits) pf_moe_w_host.resize(total_hits);
-    int32_t* idx_host = pf_moe_idx_host.data();
-    float* w_host = pf_moe_w_host.data();
-    if (idx_is_i32) {
-      std::memcpy(idx_host, pf_tk_idx_vaddr, idx_bytes);
-    } else if (idx_is_f32) {
-      const float* p = static_cast<const float*>(pf_tk_idx_vaddr);
-      for (size_t i = 0; i < total_hits; ++i) idx_host[i] = static_cast<int32_t>(std::lround(p[i]));
-    } else {
-      const uint16_t* p = static_cast<const uint16_t*>(pf_tk_idx_vaddr);
-      for (size_t i = 0; i < total_hits; ++i) idx_host[i] = static_cast<int32_t>(std::lround(bf16_to_f32(p[i])));
-    }
-    if (w_is_f32) {
-      std::memcpy(w_host, pf_tk_w_vaddr, total_hits * 4);
-    } else {
-      const uint16_t* wp = static_cast<const uint16_t*>(pf_tk_w_vaddr);
-      for (size_t i = 0; i < total_hits; ++i) w_host[i] = bf16_to_f32(wp[i]);
-    }
     const uint16_t* mm_host = static_cast<const uint16_t*>(pf_mm_vaddr);
 
-    // 1) Group routed (tok, weight) hits by expert e in [0..255] strictly for tok in [0..vL)
-    int exp_cnt[kNumExp]{};
-    for (size_t i = 0; i < total_hits; ++i) {
-      const int e = idx_host[i];
-      if (e >= 0 && e < kNumExp) ++exp_cnt[e];
-    }
-    int exp_off[kNumExp + 1]{};
-    for (int e = 0; e < kNumExp; ++e) exp_off[e + 1] = exp_off[e] + exp_cnt[e];
-    const size_t n_valid_hits = static_cast<size_t>(exp_off[kNumExp]);
-    if (pf_moe_hit_tok.size() < n_valid_hits) pf_moe_hit_tok.resize(n_valid_hits);
-    if (pf_moe_hit_w.size() < n_valid_hits) pf_moe_hit_w.resize(n_valid_hits);
-    int* hit_tok = pf_moe_hit_tok.data();
-    float* hit_w = pf_moe_hit_w.data();
-    int cursor[kNumExp];
-    std::memcpy(cursor, exp_off, sizeof(cursor));
-    for (int t = 0; t < vL; ++t) {
-      for (int k = 0; k < kTopK; ++k) {
-        const size_t i = size_t(t) * kTopK + size_t(k);
-        const int e = idx_host[i];
-        if (e >= 0 && e < kNumExp) {
-          const int p = cursor[e]++;
-          hit_tok[size_t(p)] = t;
-          hit_w[size_t(p)] = w_host[i];
-        }
-      }
-    }
-
-    // 2) Bucket active expert slices by stage M and pair into 2x jobs where available
     struct ExpSlice {
       int exp = 0;
       int hit_off = 0;
@@ -3413,45 +3767,6 @@ struct FastEngine {
       ExpSlice a{};
       ExpSlice b{};
     };
-    const int n_stages = static_cast<int>(pf_exp_lens.size());
-    std::vector<std::vector<ExpSlice>> buckets(static_cast<size_t>(n_stages));
-    for (int e = 0; e < kNumExp; ++e) {
-      const int c = exp_cnt[e];
-      if (c <= 0) continue;
-      int pos = 0;
-      while (pos < c) {
-        const int chunk = std::min(c - pos, pf_exp_max_len);
-        const int st = pick_pf_exp_stage(chunk);
-        if (st < 0) return false;
-        buckets[size_t(st)].push_back(ExpSlice{e, exp_off[e] + pos, chunk, 0});
-        pos += chunk;
-      }
-    }
-
-    static const bool disable_2x = []() {
-      const char* v = std::getenv("CV_Q4F_NO_EXP_2X");
-      return v && std::strcmp(v, "1") == 0;
-    }();
-    std::vector<ExpJob> jobs;
-    jobs.reserve(kNumExp);
-    for (int st = 0; st < n_stages; ++st) {
-      const auto& bvec = buckets[size_t(st)];
-      if (bvec.empty()) continue;
-      const int M = pf_exp_lens[size_t(st)];
-      const int st2 = (!disable_2x && pf_expert_mlp_2x_net) ? pick_pf_exp_2x_stage(M) : -1;
-      size_t i = 0;
-      if (st2 >= 0) {
-        for (; i + 1 < bvec.size(); i += 2) {
-          jobs.push_back(ExpJob{true, st2, M, bvec[i], bvec[i + 1]});
-        }
-      }
-      for (; i < bvec.size(); ++i) {
-        jobs.push_back(ExpJob{false, st, M, bvec[i], ExpSlice{}});
-      }
-    }
-
-    // 3) Pack jobs into ping-pong waves. Keep Wave 0 small (<= 1536 rows) so TPU starts immediately
-    // while CPU zeroes pf_moe_acc_f32 and gathers Wave 1 in parallel!
     struct Wave {
       std::vector<ExpJob> jobs;
       std::vector<ExpSlice> slices;
@@ -3459,28 +3774,218 @@ struct FastEngine {
       int valid_rows = 0;
     };
     std::vector<Wave> waves;
-    if (!jobs.empty()) {
-      Wave cur;
-      for (auto job : jobs) {
-        const int need = job.is_2x ? (2 * job.M) : job.M;
-        const int cap_rows = waves.empty() ? std::min(kExpBankRows, 1536) : kExpBankRows;
-        if (cur.used_rows + need > cap_rows && !cur.jobs.empty()) {
-          waves.push_back(std::move(cur));
-          cur = Wave{};
+    std::vector<ExpJob> jobs;
+    int* hit_tok = nullptr;
+    float* hit_w = nullptr;
+
+    auto run_plan = [&]() -> bool {
+      const int32_t* idx_host = nullptr;
+      if (idx_is_i32) {
+        idx_host = static_cast<const int32_t*>(pf_tk_idx_vaddr);
+      } else {
+        if (pf_moe_idx_host.size() < total_hits) pf_moe_idx_host.resize(total_hits);
+        int32_t* dst_i = pf_moe_idx_host.data();
+        if (idx_is_f32) {
+          const float* p = static_cast<const float*>(pf_tk_idx_vaddr);
+          for (size_t i = 0; i < total_hits; ++i) dst_i[i] = static_cast<int32_t>(std::lround(p[i]));
+        } else {
+          const uint16_t* p = static_cast<const uint16_t*>(pf_tk_idx_vaddr);
+          for (size_t i = 0; i < total_hits; ++i) dst_i[i] = static_cast<int32_t>(std::lround(bf16_to_f32(p[i])));
         }
-        job.a.slot_off = cur.used_rows;
-        cur.used_rows += job.M;
-        cur.valid_rows += job.a.valid_rows;
-        cur.slices.push_back(job.a);
-        if (job.is_2x) {
-          job.b.slot_off = cur.used_rows;
-          cur.used_rows += job.M;
-          cur.valid_rows += job.b.valid_rows;
-          cur.slices.push_back(job.b);
-        }
-        cur.jobs.push_back(job);
+        idx_host = dst_i;
       }
-      if (!cur.jobs.empty()) waves.push_back(std::move(cur));
+      const float* w_host = nullptr;
+      if (w_is_f32) {
+        w_host = static_cast<const float*>(pf_tk_w_vaddr);
+      } else {
+        if (pf_moe_w_host.size() < total_hits) pf_moe_w_host.resize(total_hits);
+        float* dst_w = pf_moe_w_host.data();
+        const uint16_t* wp = static_cast<const uint16_t*>(pf_tk_w_vaddr);
+        for (size_t i = 0; i < total_hits; ++i) dst_w[i] = bf16_to_f32(wp[i]);
+        w_host = dst_w;
+      }
+
+      if (pf_moe_tok_total.size() < size_t(vL)) pf_moe_tok_total.resize(size_t(vL), 0);
+      if (pf_moe_tok_seen.size() < size_t(vL)) pf_moe_tok_seen.resize(size_t(vL), 0);
+      std::memset(pf_moe_tok_total.data(), 0, size_t(vL));
+      std::memset(pf_moe_tok_seen.data(), 0, size_t(vL));
+
+      int exp_cnt[kNumExp]{};
+      for (int t = 0; t < vL; ++t) {
+        uint8_t tc = 0;
+        const size_t base = size_t(t) * kTopK;
+        for (int k = 0; k < kTopK; ++k) {
+          const int e = idx_host[base + size_t(k)];
+          if (e >= 0 && e < kNumExp) {
+            ++exp_cnt[e];
+            ++tc;
+          }
+        }
+        pf_moe_tok_total[size_t(t)] = tc;
+      }
+      int exp_off[kNumExp + 1]{};
+      for (int e = 0; e < kNumExp; ++e) exp_off[e + 1] = exp_off[e] + exp_cnt[e];
+      const size_t n_valid_hits = static_cast<size_t>(exp_off[kNumExp]);
+      if (pf_moe_hit_tok.size() < n_valid_hits) pf_moe_hit_tok.resize(n_valid_hits);
+      if (pf_moe_hit_w.size() < n_valid_hits) pf_moe_hit_w.resize(n_valid_hits);
+      hit_tok = pf_moe_hit_tok.data();
+      hit_w = pf_moe_hit_w.data();
+      int cursor[kNumExp];
+      std::memcpy(cursor, exp_off, sizeof(cursor));
+      for (int t = 0; t < vL; ++t) {
+        for (int k = 0; k < kTopK; ++k) {
+          const size_t i = size_t(t) * kTopK + size_t(k);
+          const int e = idx_host[i];
+          if (e >= 0 && e < kNumExp) {
+            const int p = cursor[e]++;
+            hit_tok[size_t(p)] = t;
+            hit_w[size_t(p)] = w_host[i];
+          }
+        }
+      }
+
+      const int n_stages = static_cast<int>(pf_exp_lens.size());
+      std::vector<std::vector<ExpSlice>> buckets(static_cast<size_t>(n_stages));
+      for (int e = 0; e < kNumExp; ++e) {
+        const int c = exp_cnt[e];
+        if (c <= 0) continue;
+        int pos = 0;
+        while (pos < c) {
+          const int chunk = std::min(c - pos, pf_exp_max_len);
+          const int st = pick_pf_exp_stage(chunk);
+          if (st < 0) return false;
+          buckets[size_t(st)].push_back(ExpSlice{e, exp_off[e] + pos, chunk, 0});
+          pos += chunk;
+        }
+      }
+
+      static const bool disable_2x = []() {
+        const char* v = std::getenv("CV_Q4F_NO_EXP_2X");
+        return v && std::strcmp(v, "1") == 0;
+      }();
+      jobs.reserve(kNumExp);
+      for (int st = n_stages - 1; st >= 0; --st) {
+        const auto& bvec = buckets[size_t(st)];
+        if (bvec.empty()) continue;
+        const int M = pf_exp_lens[size_t(st)];
+        const int st2 = (!disable_2x && pf_expert_mlp_2x_net) ? pick_pf_exp_2x_stage(M) : -1;
+        size_t i = 0;
+        if (st2 >= 0) {
+          for (; i + 1 < bvec.size(); i += 2) {
+            jobs.push_back(ExpJob{true, st2, M, bvec[i], bvec[i + 1]});
+          }
+        }
+        for (; i < bvec.size(); ++i) {
+          jobs.push_back(ExpJob{false, st, M, bvec[i], ExpSlice{}});
+        }
+      }
+
+      constexpr int kMaxWaveJobs = 96;
+      if (!jobs.empty()) {
+        Wave cur;
+        for (auto job : jobs) {
+          const int need = job.is_2x ? (2 * job.M) : job.M;
+          const int cap_rows = waves.empty() ? std::min(exp_bank_rows, 512) : exp_bank_rows;
+          if ((!cur.jobs.empty()) &&
+              (cur.used_rows + need > cap_rows || static_cast<int>(cur.jobs.size()) >= kMaxWaveJobs)) {
+            waves.push_back(std::move(cur));
+            cur = Wave{};
+          }
+          job.a.slot_off = cur.used_rows;
+          cur.used_rows += job.M;
+          cur.valid_rows += job.a.valid_rows;
+          cur.slices.push_back(job.a);
+          if (job.is_2x) {
+            job.b.slot_off = cur.used_rows;
+            cur.used_rows += job.M;
+            cur.valid_rows += job.b.valid_rows;
+            cur.slices.push_back(job.b);
+          }
+          cur.jobs.push_back(job);
+        }
+        if (!cur.jobs.empty()) waves.push_back(std::move(cur));
+
+        // Peel a compact weight-bound tail wave (<= 384 rows of smallest M=16/32 experts) off the last wave
+        // so TPU hides the penultimate wave's large reduce_wave and post-TPU scat_last reduces <= 384 rows!
+        if (waves.size() >= 2 && waves.back().used_rows > 512 && waves.back().jobs.size() > 2) {
+          Wave& last = waves.back();
+          int peel_rows = 0;
+          size_t peel_jobs = 0;
+          for (size_t ri = last.jobs.size(); ri > 1; --ri) {
+            const auto& j = last.jobs[ri - 1];
+            const int jrows = j.is_2x ? (2 * j.M) : j.M;
+            if (peel_rows + jrows > 384 && peel_jobs > 0) break;
+            if (peel_rows + jrows > 512) break;
+            peel_rows += jrows;
+            ++peel_jobs;
+          }
+          if (peel_jobs > 0 && peel_jobs < last.jobs.size()) {
+            const size_t keep_n = last.jobs.size() - peel_jobs;
+            Wave tail_w;
+            for (size_t ji = keep_n; ji < last.jobs.size(); ++ji) {
+              auto jb = last.jobs[ji];
+              jb.a.slot_off = tail_w.used_rows;
+              tail_w.used_rows += jb.M;
+              tail_w.valid_rows += jb.a.valid_rows;
+              tail_w.slices.push_back(jb.a);
+              if (jb.is_2x) {
+                jb.b.slot_off = tail_w.used_rows;
+                tail_w.used_rows += jb.M;
+                tail_w.valid_rows += jb.b.valid_rows;
+                tail_w.slices.push_back(jb.b);
+              }
+              tail_w.jobs.push_back(jb);
+            }
+            last.jobs.resize(keep_n);
+            last.slices.clear();
+            last.used_rows = 0;
+            last.valid_rows = 0;
+            for (auto& jb : last.jobs) {
+              jb.a.slot_off = last.used_rows;
+              last.used_rows += jb.M;
+              last.valid_rows += jb.a.valid_rows;
+              last.slices.push_back(jb.a);
+              if (jb.is_2x) {
+                jb.b.slot_off = last.used_rows;
+                last.used_rows += jb.M;
+                last.valid_rows += jb.b.valid_rows;
+                last.slices.push_back(jb.b);
+              }
+            }
+            waves.push_back(std::move(tail_w));
+          }
+        }
+      }
+      return true;
+    };
+
+    // Overlap 3-thread D-cache invalidation of pf_mm_buf (8 MiB) concurrently with routing/wave planning on tid 0!
+    if (mm_valid_bytes >= (1u << 20) && pool4.started && pool4.num_threads >= 4) {
+      std::atomic<bool> ok_all{true};
+      pool4.run_n(4, [&](int tid, int /*nt*/) {
+        if (tid == 0) {
+          if (!run_plan()) ok_all.store(false, std::memory_order_relaxed);
+        } else {
+          const size_t part = size_t(tid - 1);
+          const size_t off = ((mm_valid_bytes * part) / 3u) & ~size_t(4095);
+          const size_t end = (part == 2u)
+                                 ? mm_valid_bytes
+                                 : (((mm_valid_bytes * (part + 1u)) / 3u) & ~size_t(4095));
+          if (end > off) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, static_cast<unsigned int>(off),
+                                                     static_cast<unsigned int>(end - off)) != BM_SUCCESS) {
+              ok_all.store(false, std::memory_order_relaxed);
+            }
+          }
+        }
+      });
+      if (!ok_all.load(std::memory_order_relaxed)) return false;
+    } else {
+      if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0,
+                                               static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS) {
+        return false;
+      }
+      if (!run_plan()) return false;
     }
     const double t_p3 = profile ? now_us() : 0.0;
     if (profile) {
@@ -3497,34 +4002,17 @@ struct FastEngine {
     if (pf_moe_acc_f32.size() < tot_e) pf_moe_acc_f32.resize(tot_e, 0.0f);
     float* acc_ptr = pf_moe_acc_f32.data();
     uint16_t* dst_acc = static_cast<uint16_t*>(pf_moe_acc_vaddr);
-    auto zero_acc = [&]() {
-      if (vL >= 256) {
-        pool4.run([&](int tid, int nt) {
-          const size_t lo = (tot_e * size_t(tid)) / size_t(nt);
-          const size_t hi = (tot_e * size_t(tid + 1)) / size_t(nt);
-          std::memset(acc_ptr + lo, 0, (hi - lo) * sizeof(float));
-        });
-      } else {
-        std::memset(acc_ptr, 0, tot_e * sizeof(float));
-      }
-    };
-
-    auto cvt_range = [&](size_t lo, size_t hi) {
-      const float* sp = acc_ptr;
-#if defined(__aarch64__)
-      size_t i = lo;
-      for (; i + 4 <= hi; i += 4) {
-        vst1_u16(dst_acc + i, cv84x6::q4cpu::f32x4_to_bf16x4_tpu(vld1q_f32(sp + i)));
-      }
-      for (; i < hi; ++i) dst_acc[i] = f32_to_bf16(sp[i]);
-#else
-      for (size_t i = lo; i < hi; ++i) dst_acc[i] = f32_to_bf16(sp[i]);
-#endif
-    };
+    const int cpu_nt = (moe_pool_threads > 0)
+                           ? std::min(pool4.num_threads, moe_pool_threads)
+                           : ((moe_async_launch && pool4.num_threads >= 8) ? (pool4.num_threads - 2) : pool4.num_threads);
 
     if (waves.empty()) {
       std::memset(dst_acc, 0, mm_valid_bytes);
-      cpu_dsb_sy();
+      if (moe_acc_cached) {
+        if (!flush_cached(pf_moe_acc_buf, mm_valid_bytes)) return false;
+      } else {
+        cpu_dsb_sy();
+      }
     } else {
       constexpr size_t kGwStride = 512u * 1024u;
       constexpr size_t kGsStride = 16u * 32u * 16u * 2u;
@@ -3536,27 +4024,53 @@ struct FastEngine {
       const uint64_t x_base[2] = {bm_mem_get_device_addr(pf_exp_x_buf[0]), bm_mem_get_device_addr(pf_exp_x_buf[1])};
       const uint64_t y_base[2] = {bm_mem_get_device_addr(pf_exp_y_buf[0]), bm_mem_get_device_addr(pf_exp_y_buf[1])};
 
-      auto gather_wave = [&](const Wave& wv, int bank) {
+      // Row-balanced parallel gather into Cached (or WC) pf_exp_x_buf[bank]
+      auto gather_wave = [&](const Wave& wv, int bank) -> bool {
         uint16_t* dst_base = static_cast<uint16_t*>(pf_exp_x_vaddr[bank]);
         const size_t ns = wv.slices.size();
-        auto do_slices = [&](size_t s_lo, size_t s_hi) {
-          for (size_t si = s_lo; si < s_hi; ++si) {
-            const auto& sl = wv.slices[si];
-            uint16_t* dst = dst_base + size_t(sl.slot_off) * kHidden;
-            for (int r = 0; r < sl.valid_rows; ++r) {
-              const int tok = hit_tok[size_t(sl.hit_off + r)];
-              std::memcpy(dst + size_t(r) * kHidden, mm_host + size_t(tok) * kHidden, kHidden * 2);
+        const int total_r = wv.valid_rows;
+        if (total_r > 0 && ns > 0) {
+          if (total_r >= 128 && cpu_nt > 1) {
+            std::vector<int> sl_off(ns + 1, 0);
+            for (size_t si = 0; si < ns; ++si) sl_off[si + 1] = sl_off[si] + wv.slices[si].valid_rows;
+            pool4.run_n(cpu_nt, [&](int tid, int nt) {
+              const int r_lo = (total_r * tid) / nt;
+              const int r_hi = (total_r * (tid + 1)) / nt;
+              if (r_lo >= r_hi) return;
+              size_t si = static_cast<size_t>(
+                  std::upper_bound(sl_off.begin() + 1, sl_off.end(), r_lo) - sl_off.begin() - 1);
+              int r_cur = r_lo;
+              while (r_cur < r_hi && si < ns) {
+                const auto& sl = wv.slices[si];
+                const int local_start = r_cur - sl_off[si];
+                const int local_end = std::min(sl.valid_rows, r_hi - sl_off[si]);
+                uint16_t* dst = dst_base + size_t(sl.slot_off + local_start) * kHidden;
+                for (int r = local_start; r < local_end; ++r) {
+                  const int tok = hit_tok[size_t(sl.hit_off + r)];
+                  std::memcpy(dst, mm_host + size_t(tok) * kHidden, kHidden * 2);
+                  dst += kHidden;
+                }
+                r_cur += (local_end - local_start);
+                ++si;
+              }
+            });
+          } else {
+            for (size_t si = 0; si < ns; ++si) {
+              const auto& sl = wv.slices[si];
+              uint16_t* dst = dst_base + size_t(sl.slot_off) * kHidden;
+              for (int r = 0; r < sl.valid_rows; ++r) {
+                const int tok = hit_tok[size_t(sl.hit_off + r)];
+                std::memcpy(dst + size_t(r) * kHidden, mm_host + size_t(tok) * kHidden, kHidden * 2);
+              }
             }
           }
-        };
-        if (wv.valid_rows >= 128 && ns >= 4) {
-          pool4.run([&](int tid, int nt) {
-            do_slices((ns * size_t(tid)) / size_t(nt), (ns * size_t(tid + 1)) / size_t(nt));
-          });
-        } else {
-          do_slices(0, ns);
+        }
+        if (exp_x_cached) {
+          const size_t fl_bytes = size_t(wv.used_rows) * kHidden * 2;
+          return flush_cached(pf_exp_x_buf[bank], fl_bytes);
         }
         cpu_dsb_sy();
+        return true;
       };
 
       auto fill_7 = [&](bm_tensor_t* ins, const bm_net_info_t* net, const bm_stage_info_t& st,
@@ -3573,7 +4087,7 @@ struct FastEngine {
         ins[base_idx + 6] = make_t(bm_mem_from_device(coeff.ds + e * kDsStride, kDsStride), net->input_dtypes[base_idx + 6], st.input_shapes[base_idx + 6]);
       };
 
-      auto launch_wave = [&](const Wave& wv, int bank) -> bool {
+      auto launch_wave_only = [&](const Wave& wv, int bank) -> bool {
         for (const auto& job : wv.jobs) {
           const size_t xyb = size_t(job.M) * kHidden * 2;
           if (job.is_2x) {
@@ -3600,87 +4114,266 @@ struct FastEngine {
         return true;
       };
 
-      auto scatter_wave = [&](const Wave& wv, int bank, bool also_cvt) -> bool {
+      // Register-tiled zero-bounce Token-Major reduction per wave:
+      // - Parallel 4-thread page-aligned D-cache invalidation of pf_exp_y_buf[bank]
+      // - Eliminates zero_acc completely (first hit initializes NEON accumulators directly)
+      // - h-outer / k-inner 16-element NEON register tiling eliminates 8 KiB row_acc stack bounce
+      // - Fuses BF16 conversion directly from registers to WC pf_moe_acc_buf on each token's final wave!
+      auto reduce_wave = [&](const Wave& wv, int bank) -> bool {
         const size_t inv_bytes = size_t(wv.used_rows) * kHidden * 2;
-        if (bm_mem_invalidate_partial_device_mem(dev, &pf_exp_y_buf[bank], 0,
-                                                 static_cast<unsigned int>(inv_bytes)) != BM_SUCCESS) {
+        if (inv_bytes >= (1u << 20) && cpu_nt >= 4 && pool4.started) {
+          const int inv_nt = std::min(4, cpu_nt);
+          std::atomic<bool> inv_ok{true};
+          pool4.run_n(inv_nt, [&](int tid, int nt) {
+            const size_t off = ((inv_bytes * size_t(tid)) / size_t(nt)) & ~size_t(4095);
+            const size_t end = (tid + 1 == nt)
+                                   ? inv_bytes
+                                   : (((inv_bytes * size_t(tid + 1)) / size_t(nt)) & ~size_t(4095));
+            if (end > off) {
+              if (bm_mem_invalidate_partial_device_mem(dev, &pf_exp_y_buf[bank],
+                                                       static_cast<unsigned int>(off),
+                                                       static_cast<unsigned int>(end - off)) != BM_SUCCESS) {
+                inv_ok.store(false, std::memory_order_relaxed);
+              }
+            }
+          });
+          if (!inv_ok.load(std::memory_order_relaxed)) return false;
+        } else if (bm_mem_invalidate_partial_device_mem(dev, &pf_exp_y_buf[bank], 0,
+                                                        static_cast<unsigned int>(inv_bytes)) != BM_SUCCESS) {
           return false;
         }
+        const int total_r = wv.valid_rows;
+        if (total_r <= 0) return true;
+
+        if (pf_moe_wv_cnt.size() < size_t(vL)) pf_moe_wv_cnt.resize(size_t(vL), 0);
+        if (pf_moe_wv_off.size() < size_t(vL + 1)) pf_moe_wv_off.resize(size_t(vL + 1), 0);
+        if (pf_moe_wv_cursor.size() < size_t(vL)) pf_moe_wv_cursor.resize(size_t(vL), 0);
+        if (pf_moe_wv_slots.size() < size_t(total_r)) pf_moe_wv_slots.resize(size_t(total_r));
+        if (pf_moe_wv_weights.size() < size_t(total_r)) pf_moe_wv_weights.resize(size_t(total_r));
+        std::memset(pf_moe_wv_cnt.data(), 0, size_t(vL) * sizeof(int));
+
+        for (const auto& sl : wv.slices) {
+          for (int r = 0; r < sl.valid_rows; ++r) {
+            const int tok = hit_tok[size_t(sl.hit_off + r)];
+            ++pf_moe_wv_cnt[size_t(tok)];
+          }
+        }
+        pf_moe_wv_active_toks.clear();
+        pf_moe_wv_active_toks.reserve(size_t(std::min(vL, total_r)));
+        int run_off = 0;
+        for (int t = 0; t < vL; ++t) {
+          pf_moe_wv_off[size_t(t)] = run_off;
+          pf_moe_wv_cursor[size_t(t)] = run_off;
+          const int c = pf_moe_wv_cnt[size_t(t)];
+          if (c > 0) {
+            pf_moe_wv_active_toks.push_back(t);
+            run_off += c;
+          }
+        }
+        pf_moe_wv_off[size_t(vL)] = run_off;
+
+        for (const auto& sl : wv.slices) {
+          for (int r = 0; r < sl.valid_rows; ++r) {
+            const int tok = hit_tok[size_t(sl.hit_off + r)];
+            const int pos_i = pf_moe_wv_cursor[size_t(tok)]++;
+            pf_moe_wv_slots[size_t(pos_i)] = sl.slot_off + r;
+            pf_moe_wv_weights[size_t(pos_i)] = hit_w[size_t(sl.hit_off + r)];
+          }
+        }
+
         const uint16_t* src_base = static_cast<const uint16_t*>(pf_exp_y_vaddr[bank]);
-        auto scatter_tok = [&](int t_lo, int t_hi) {
-          for (const auto& sl : wv.slices) {
-            const uint16_t* sl_src = src_base + size_t(sl.slot_off) * kHidden;
-            for (int r = 0; r < sl.valid_rows; ++r) {
-              const int tok = hit_tok[size_t(sl.hit_off + r)];
-              if (tok < t_lo || tok >= t_hi) continue;
-              const float w = hit_w[size_t(sl.hit_off + r)];
-              float* dst = acc_ptr + size_t(tok) * kHidden;
-              const uint16_t* row = sl_src + size_t(r) * kHidden;
+        const int n_act = static_cast<int>(pf_moe_wv_active_toks.size());
+        const int* act_toks = pf_moe_wv_active_toks.data();
+        const int* wv_off = pf_moe_wv_off.data();
+        const int* wv_slots = pf_moe_wv_slots.data();
+        const float* wv_w = pf_moe_wv_weights.data();
+        const uint8_t* tok_tot = pf_moe_tok_total.data();
+        uint8_t* tok_seen = pf_moe_tok_seen.data();
+
+        auto reduce_slice = [&](int a_lo, int a_hi) {
+          const uint16_t* r_ptrs[8];
+          float w_vals[8];
+          for (int ai = a_lo; ai < a_hi; ++ai) {
+            const int tok = act_toks[ai];
+            const int o0 = wv_off[tok];
+            const int o1 = wv_off[tok + 1];
+            const int cnt = o1 - o0;
+            const uint8_t prev_seen = tok_seen[tok];
+            const uint8_t next_seen = static_cast<uint8_t>(prev_seen + cnt);
+            tok_seen[tok] = next_seen;
+            const bool is_first = (prev_seen == 0);
+            const bool is_last = (next_seen >= tok_tot[tok]);
+            float* acc_row = acc_ptr + size_t(tok) * kHidden;
+            uint16_t* out_row = dst_acc + size_t(tok) * kHidden;
+
+            if (cnt <= 8) {
+              for (int k = 0; k < cnt; ++k) {
+                r_ptrs[k] = src_base + size_t(wv_slots[o0 + k]) * kHidden;
+                w_vals[k] = wv_w[o0 + k];
+              }
 #if defined(__aarch64__)
-              const float32x4_t w4 = vdupq_n_f32(w);
-              for (int h = 0; h < kHidden; h += 8) {
-                uint16x8_t b8 = vld1q_u16(row + h);
-                float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b8), 16));
-                float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b8), 16));
-                vst1q_f32(dst + h, vmlaq_f32(vld1q_f32(dst + h), f0, w4));
-                vst1q_f32(dst + h + 4, vmlaq_f32(vld1q_f32(dst + h + 4), f1, w4));
+              for (int h = 0; h < kHidden; h += 16) {
+                float32x4_t a0, a1, a2, a3;
+                int k = 0;
+                if (is_first) {
+                  const uint16_t* r0 = r_ptrs[0] + h;
+                  const float32x4_t vw0 = vdupq_n_f32(w_vals[0]);
+                  uint16x8_t b0 = vld1q_u16(r0);
+                  uint16x8_t b1 = vld1q_u16(r0 + 8);
+                  a0 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b0), 16)), vw0);
+                  a1 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b0), 16)), vw0);
+                  a2 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b1), 16)), vw0);
+                  a3 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b1), 16)), vw0);
+                  k = 1;
+                } else {
+                  const float* ap = acc_row + h;
+                  a0 = vld1q_f32(ap);
+                  a1 = vld1q_f32(ap + 4);
+                  a2 = vld1q_f32(ap + 8);
+                  a3 = vld1q_f32(ap + 12);
+                }
+                for (; k < cnt; ++k) {
+                  const uint16_t* rk = r_ptrs[k] + h;
+                  const float32x4_t vwk = vdupq_n_f32(w_vals[k]);
+                  uint16x8_t b0 = vld1q_u16(rk);
+                  uint16x8_t b1 = vld1q_u16(rk + 8);
+                  a0 = vmlaq_f32(a0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b0), 16)), vwk);
+                  a1 = vmlaq_f32(a1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b0), 16)), vwk);
+                  a2 = vmlaq_f32(a2, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b1), 16)), vwk);
+                  a3 = vmlaq_f32(a3, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b1), 16)), vwk);
+                }
+                if (is_last) {
+                  uint16_t* op = out_row + h;
+                  vst1q_u16(op, vcombine_u16(cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a0),
+                                             cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a1)));
+                  vst1q_u16(op + 8, vcombine_u16(cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a2),
+                                                 cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a3)));
+                } else {
+                  float* ap = acc_row + h;
+                  vst1q_f32(ap, a0);
+                  vst1q_f32(ap + 4, a1);
+                  vst1q_f32(ap + 8, a2);
+                  vst1q_f32(ap + 12, a3);
+                }
               }
 #else
-              for (int h = 0; h < kHidden; ++h) dst[h] += bf16_to_f32(row[h]) * w;
+              for (int h = 0; h < kHidden; ++h) {
+                float acc = is_first ? (bf16_to_f32(r_ptrs[0][h]) * w_vals[0]) : acc_row[h];
+                for (int k = is_first ? 1 : 0; k < cnt; ++k) {
+                  acc += bf16_to_f32(r_ptrs[k][h]) * w_vals[k];
+                }
+                if (is_last) out_row[h] = f32_to_bf16(acc);
+                else acc_row[h] = acc;
+              }
 #endif
+            } else {
+              for (int h = 0; h < kHidden; ++h) {
+                float acc = is_first ? 0.0f : acc_row[h];
+                for (int k_idx = o0; k_idx < o1; ++k_idx) {
+                  acc += bf16_to_f32(src_base[size_t(wv_slots[k_idx]) * kHidden + h]) * wv_w[k_idx];
+                }
+                if (is_last) out_row[h] = f32_to_bf16(acc);
+                else acc_row[h] = acc;
+              }
             }
           }
-          if (also_cvt) {
-            cvt_range(size_t(t_lo) * kHidden, size_t(t_hi) * kHidden);
-          }
         };
-        if ((wv.valid_rows >= 64 || also_cvt) && vL >= 64) {
-          pool4.run([&](int tid, int nt) {
-            scatter_tok((vL * tid) / nt, (vL * (tid + 1)) / nt);
+
+        if (n_act >= 32 && cpu_nt > 1) {
+          pool4.run_n(cpu_nt, [&](int tid, int nt) {
+            reduce_slice((n_act * tid) / nt, (n_act * (tid + 1)) / nt);
           });
         } else {
-          scatter_tok(0, vL);
+          reduce_slice(0, n_act);
         }
-        if (also_cvt) cpu_dsb_sy();
         return true;
       };
 
-      // Double-buffered wave pipeline:
-      // 1) Gather small Wave 0 and launch immediately; while TPU executes Wave 0, zero acc_f32
-      //    and gather Wave 1 in parallel across all 8 cores!
+      // Asynchronous double-buffered wave pipeline with dedicated TPU launch+sync worker:
+      // While LaunchWorker fires & syncs Wave wi on bank (wi & 1), Main + FastPool reduces
+      // Wave wi-1 and gathers Wave wi+1 into bank ((wi + 1) & 1) completely in parallel!
+      bool in_flight = false;
+      struct LaunchWaitGuard {
+        MoeLaunchWorker* w;
+        bool* flag;
+        ~LaunchWaitGuard() {
+          if (w && flag && *flag) {
+            w->wait();
+            *flag = false;
+          }
+        }
+      } wait_guard{&moe_launcher, &in_flight};
+
+      auto submit_wave = [&](size_t wi, int bank) -> bool {
+        if (moe_async_launch && moe_launcher.started) {
+          const Wave* wp = &waves[wi];
+          moe_launcher.submit([&, wp, bank]() -> bool {
+            if (!launch_wave_only(*wp, bank)) return false;
+            return sync_each || (bm_thread_sync(dev) == BM_SUCCESS);
+          });
+          in_flight = true;
+          return true;
+        }
+        return launch_wave_only(waves[wi], bank);
+      };
+      auto wait_wave = [&]() -> bool {
+        if (moe_async_launch && moe_launcher.started) {
+          if (!in_flight) return true;
+          bool ok = moe_launcher.wait();
+          in_flight = false;
+          return ok;
+        }
+        return bm_thread_sync(dev) == BM_SUCCESS;
+      };
+
       const double tg0 = profile ? now_us() : 0.0;
-      gather_wave(waves[0], 0);
-      if (!launch_wave(waves[0], 0)) return false;
+      if (!gather_wave(waves[0], 0)) return false;
+      if (!submit_wave(0, 0)) return false;
       const double tg1 = profile ? now_us() : 0.0;
       if (profile) prof_moe_gather0_us += (tg1 - tg0);
 
-      zero_acc();
+      if (waves.size() > 1) {
+        const double tc0 = profile ? now_us() : 0.0;
+        if (!gather_wave(waves[1], 1)) return false;
+        if (profile) prof_moe_pipe_cpu_us += (now_us() - tc0);
+      }
 
       for (size_t wi = 1; wi < waves.size(); ++wi) {
         const int cur_bank = int(wi & 1u);
         const int prev_bank = 1 - cur_bank;
-        const double tc0 = profile ? now_us() : 0.0;
-        gather_wave(waves[wi], cur_bank);
-        const double tc1 = profile ? now_us() : 0.0;
-        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
-        const double tc2 = profile ? now_us() : 0.0;
-        if (!launch_wave(waves[wi], cur_bank)) return false;
-        const double tc3 = profile ? now_us() : 0.0;
-        if (!scatter_wave(waves[wi - 1], prev_bank, /*also_cvt=*/false)) return false;
-        const double tc4 = profile ? now_us() : 0.0;
+        const double ts0 = profile ? now_us() : 0.0;
+        if (!wait_wave()) return false;
+        if (!submit_wave(wi, cur_bank)) return false;
+        const double ts1 = profile ? now_us() : 0.0;
+        if (!reduce_wave(waves[wi - 1], prev_bank)) return false;
+        if (wi + 1 < waves.size()) {
+          if (!gather_wave(waves[wi + 1], prev_bank)) return false;
+        }
+        const double ts2 = profile ? now_us() : 0.0;
         if (profile) {
-          prof_moe_pipe_cpu_us += (tc1 - tc0) + (tc4 - tc3);
-          prof_moe_pipe_sync_us += (tc2 - tc1) + (tc3 - tc2);
+          prof_moe_pipe_sync_us += (ts1 - ts0);
+          prof_moe_pipe_cpu_us += (ts2 - ts1);
         }
       }
-      const double ts0 = profile ? now_us() : 0.0;
-      if (bm_thread_sync(dev) != BM_SUCCESS) return false;
-      const double ts1 = profile ? now_us() : 0.0;
-      if (!scatter_wave(waves.back(), int((waves.size() - 1) & 1u), /*also_cvt=*/true)) return false;
-      const double ts2 = profile ? now_us() : 0.0;
+
+      const double tlast0 = profile ? now_us() : 0.0;
+      if (!wait_wave()) return false;
+      const double tlast1 = profile ? now_us() : 0.0;
+      if (!reduce_wave(waves.back(), int((waves.size() - 1) & 1u))) return false;
+      for (int t = 0; t < vL; ++t) {
+        if (pf_moe_tok_total[size_t(t)] == 0) {
+          std::memset(dst_acc + size_t(t) * kHidden, 0, kHidden * 2);
+        }
+      }
+      if (moe_acc_cached) {
+        if (!flush_cached(pf_moe_acc_buf, mm_valid_bytes)) return false;
+      } else {
+        cpu_dsb_sy();
+      }
+      const double tlast2 = profile ? now_us() : 0.0;
       if (profile) {
-        prof_moe_pipe_sync_us += (ts1 - ts0);
-        prof_moe_scatter_last_us += (ts2 - ts1);
+        prof_moe_pipe_sync_us += (tlast1 - tlast0);
+        prof_moe_scatter_last_us += (tlast2 - tlast1);
       }
     }
 
@@ -3717,8 +4410,26 @@ struct FastEngine {
     const bool idx_is_i32 = (pf_mid_net[lid]->output_dtypes[3] == BM_INT32);
     const bool idx_is_f32 = (pf_mid_net[lid]->output_dtypes[3] == BM_FLOAT32);
     const size_t idx_bytes = size_t(vL) * 8 * ((idx_is_i32 || idx_is_f32) ? 4u : 2u);
-    if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0, static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS ||
-        bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
+    if (mm_valid_bytes >= (1u << 20) && pool4.started && pool4.num_threads >= 4) {
+      std::atomic<bool> inv_ok{true};
+      pool4.run_n(4, [&](int tid, int nt) {
+        const size_t off = ((mm_valid_bytes * size_t(tid)) / size_t(nt)) & ~size_t(4095);
+        const size_t end = (tid + 1 == nt)
+                               ? mm_valid_bytes
+                               : (((mm_valid_bytes * size_t(tid + 1)) / size_t(nt)) & ~size_t(4095));
+        if (end > off) {
+          if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, static_cast<unsigned int>(off),
+                                                   static_cast<unsigned int>(end - off)) != BM_SUCCESS) {
+            inv_ok.store(false, std::memory_order_relaxed);
+          }
+        }
+      });
+      if (!inv_ok.load(std::memory_order_relaxed)) return false;
+    } else if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0,
+                                                    static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS) {
+      return false;
+    }
+    if (bm_mem_invalidate_partial_device_mem(dev, &pf_tk_idx_buf, 0, static_cast<unsigned int>(idx_bytes)) != BM_SUCCESS ||
         bm_mem_invalidate_partial_device_mem(dev, &pf_tk_w_buf, 0, static_cast<unsigned int>(tk_bytes)) != BM_SUCCESS) {
       return false;
     }
@@ -3930,6 +4641,7 @@ struct FastEngine {
           };
           if (!launch(gnet, gins, gouts)) return false;
           std::swap(rec_buf[lin_idx], pf_rec_tmp);
+          std::swap(rec_vaddr[lin_idx], pf_rec_tmp_vaddr);
           off += gL;
           ++gdn_queued;
           // Keep in-flight launches strictly below the 16-slot CV84X6 hardware queue even for e.g. vL=2044.
@@ -4029,6 +4741,7 @@ struct FastEngine {
     }
     if (!launch(net, ins, outs)) return false;
     std::swap(rec_buf[lin_idx], pf_rec_tmp);
+    std::swap(rec_vaddr[lin_idx], pf_rec_tmp_vaddr);
     return true;
   }
 
@@ -4106,11 +4819,24 @@ struct FastEngine {
 
     // 2) Guardrail B: Tiled FAttention over contiguous hk_buf[s][0..mk) / hv_buf[s][0..mk)
     //    Covers strictly [0..vL); every column >= pos + vL is strictly masked to -inf.
+    //    When all slices fit in pf_fa_mask_slots (4 slots -> covers 2K = 4x512), cache the masks
+    //    across all 10 stages and launch every slice back-to-back into TPU FIFO with ZERO sync bubbles!
     const auto* fa_net = pf_fa_net;
     const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
+    const size_t mask_elem = mask_is_f32 ? 4u : 2u;
     const uint16_t bf_zero = f32_to_bf16(0.0f);
     const uint16_t bf_neg = f32_to_bf16(-10000.0f);
     const double t_fa0 = profile_ops ? now_us() : 0.0;
+
+    struct CausalFaSlice {
+      int off;
+      int fa_st;
+      int mq;
+      int mk;
+      int slice_valid;
+    };
+    std::vector<CausalFaSlice> fa_slices;
+    fa_slices.reserve(8);
     for (int off = 0; off < vL; ) {
       const int rem = vL - off;
       const int fa_st = pick_pf_fa_slice(rem, L - off, total_kv);
@@ -4118,36 +4844,94 @@ struct FastEngine {
       const int mq = pf_fa_configs[size_t(fa_st)].first;
       const int mk = pf_fa_configs[size_t(fa_st)].second;
       const int slice_valid = std::min(mq, rem);
-      const auto& fa_s = fa_net->stages[fa_st];
+      fa_slices.push_back(CausalFaSlice{off, fa_st, mq, mk, slice_valid});
+      off += slice_valid;
+    }
 
-      if (off > 0 && bm_thread_sync(dev) != BM_SUCCESS) return false;
+    auto fill_causal_mask = [&](void* dst_vaddr, int off, int mq, int mk, int slice_valid) {
       if (mask_is_f32) {
-        float* mp = static_cast<float*>(pf_fa_mask_vaddr);
+        std::vector<float> neg_row(size_t(mk), -1.0e9f);
+        float* mp = static_cast<float*>(dst_vaddr);
         for (int r = 0; r < mq; ++r) {
           const int lim = (r < slice_valid) ? (pos + off + r) : 0;
+          const int n_zero = std::min(mk, std::max(0, lim + 1));
           float* row = mp + size_t(r) * mk;
-          for (int c = 0; c < mk; ++c) row[c] = (c <= lim) ? 0.0f : -1.0e9f;
+          if (n_zero > 0) std::memset(row, 0, size_t(n_zero) * 4u);
+          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 4u);
         }
       } else {
-        uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
+        std::vector<uint16_t> neg_row(size_t(mk), bf_neg);
+        uint16_t* mp = static_cast<uint16_t*>(dst_vaddr);
         for (int r = 0; r < mq; ++r) {
           const int lim = (r < slice_valid) ? (pos + off + r) : 0;
+          const int n_zero = std::min(mk, std::max(0, lim + 1));
           uint16_t* row = mp + size_t(r) * mk;
-          for (int c = 0; c < mk; ++c) row[c] = (c <= lim) ? bf_zero : bf_neg;
+          if (n_zero > 0) {
+            if (bf_zero == 0) std::memset(row, 0, size_t(n_zero) * 2u);
+            else std::fill(row, row + n_zero, bf_zero);
+          }
+          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 2u);
         }
       }
-      cpu_dsb_sy();
-      const size_t mask_bytes = size_t(mq) * mk * (mask_is_f32 ? 4u : 2u);
-      bm_tensor_t fa_ins[4] = {
-          make_t(view_mem(pf_q_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2), fa_net->input_dtypes[0], fa_s.input_shapes[0]),
-          make_t(view_mem(hk_buf[s], 0, size_t(mk) * kKvRowBytes), fa_net->input_dtypes[1], fa_s.input_shapes[1]),
-          make_t(view_mem(hv_buf[s], 0, size_t(mk) * kKvRowBytes), fa_net->input_dtypes[2], fa_s.input_shapes[2]),
-          make_t(view_mem(pf_fa_mask_buf, 0, mask_bytes), fa_net->input_dtypes[3], fa_s.input_shapes[3]),
-      };
-      bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
-                                  fa_net->output_dtypes[0], fa_s.output_shapes[0]);
-      if (!launch(fa_net, fa_ins, &fa_out)) return false;
-      off += slice_valid;
+    };
+
+    const bool use_multi_slot = (fa_slices.size() <= size_t(pf_fa_mask_slots) && pf_fa_mask_stride > 0);
+    if (use_multi_slot) {
+      const bool cache_hit = (fa_mask_cache_mode == 1 &&
+                              fa_mask_c_pos == pos && fa_mask_c_vL == vL && fa_mask_c_L == L);
+      if (!cache_hit) {
+        uint8_t* base_v = static_cast<uint8_t*>(pf_fa_mask_vaddr);
+        for (size_t si = 0; si < fa_slices.size(); ++si) {
+          const auto& sl = fa_slices[si];
+          fill_causal_mask(base_v + si * pf_fa_mask_stride, sl.off, sl.mq, sl.mk, sl.slice_valid);
+        }
+        cpu_dsb_sy();
+        fa_mask_cache_mode = 1;
+        fa_mask_c_pos = pos;
+        fa_mask_c_vL = vL;
+        fa_mask_c_L = L;
+      }
+      for (size_t si = 0; si < fa_slices.size(); ++si) {
+        const auto& sl = fa_slices[si];
+        const auto& fa_s = fa_net->stages[sl.fa_st];
+        const size_t mask_bytes = size_t(sl.mq) * sl.mk * mask_elem;
+        bm_tensor_t fa_ins[4] = {
+            make_t(view_mem(pf_q_buf, size_t(sl.off) * 4096 * 2, size_t(sl.mq) * 4096 * 2),
+                   fa_net->input_dtypes[0], fa_s.input_shapes[0]),
+            make_t(view_mem(hk_buf[s], 0, size_t(sl.mk) * kKvRowBytes),
+                   fa_net->input_dtypes[1], fa_s.input_shapes[1]),
+            make_t(view_mem(hv_buf[s], 0, size_t(sl.mk) * kKvRowBytes),
+                   fa_net->input_dtypes[2], fa_s.input_shapes[2]),
+            make_t(view_mem(pf_fa_mask_buf, si * pf_fa_mask_stride, mask_bytes),
+                   fa_net->input_dtypes[3], fa_s.input_shapes[3]),
+        };
+        bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(sl.off) * 4096 * 2, size_t(sl.mq) * 4096 * 2),
+                                    fa_net->output_dtypes[0], fa_s.output_shapes[0]);
+        if (!launch(fa_net, fa_ins, &fa_out)) return false;
+      }
+    } else {
+      fa_mask_cache_mode = 0;
+      for (size_t si = 0; si < fa_slices.size(); ++si) {
+        const auto& sl = fa_slices[si];
+        const auto& fa_s = fa_net->stages[sl.fa_st];
+        if (si > 0 && bm_thread_sync(dev) != BM_SUCCESS) return false;
+        fill_causal_mask(pf_fa_mask_vaddr, sl.off, sl.mq, sl.mk, sl.slice_valid);
+        cpu_dsb_sy();
+        const size_t mask_bytes = size_t(sl.mq) * sl.mk * mask_elem;
+        bm_tensor_t fa_ins[4] = {
+            make_t(view_mem(pf_q_buf, size_t(sl.off) * 4096 * 2, size_t(sl.mq) * 4096 * 2),
+                   fa_net->input_dtypes[0], fa_s.input_shapes[0]),
+            make_t(view_mem(hk_buf[s], 0, size_t(sl.mk) * kKvRowBytes),
+                   fa_net->input_dtypes[1], fa_s.input_shapes[1]),
+            make_t(view_mem(hv_buf[s], 0, size_t(sl.mk) * kKvRowBytes),
+                   fa_net->input_dtypes[2], fa_s.input_shapes[2]),
+            make_t(view_mem(pf_fa_mask_buf, 0, mask_bytes),
+                   fa_net->input_dtypes[3], fa_s.input_shapes[3]),
+        };
+        bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(sl.off) * 4096 * 2, size_t(sl.mq) * 4096 * 2),
+                                    fa_net->output_dtypes[0], fa_s.output_shapes[0]);
+        if (!launch(fa_net, fa_ins, &fa_out)) return false;
+      }
     }
     if (profile_ops) {
       if (bm_thread_sync(dev) != BM_SUCCESS) return false;
@@ -4198,17 +4982,34 @@ struct FastEngine {
     return true;
   }
 
+  // O5-2: Cross-boundary causal -> QSA async PLE double-buffering state (fixes cold 4K stall).
+  // Owned on stack in append(), launched on the last causal chunk into alternate pf_ple_buf bank,
+  // and consumed with 0 ms wait by Chunk 0 of prefill_chunk_batched_qsa.
+  struct CrossPrefetchState {
+    std::vector<int32_t> wins;
+    int target_vL = 0;
+    int bank_idx = 1;
+    bool active = false;
+    bool ok = true;
+    BatchPleDelta delta{};
+    std::thread th;
+    ~CrossPrefetchState() {
+      if (th.joinable()) th.join();
+    }
+  };
+
   // Batched 4-core static Prefill for causal region (pos + L <= 2051), using 1D DP planner over
   // supported pf_lens (4, 16, 64, 256, 512, 1024, 2048) with Pad Single-Chunk + MoE Skip-Padding.
-  // Supports both host (full DDR) and emmc_direct (async double-buffered LBA-sorted PLE) frontends.
+  // Supports both host (full DDR) and emmc_direct (async double-buffered LBA-sorted PLE + Layer-0 overlap).
   bool prefill_chunk_batched_causal(const int32_t* token_ids, int count,
                                     const int32_t* patches, const float* image_embeds, int num_image_embeds,
                                     int* img_cursor, bool compute_logits, int* out_next, float* out_logits,
-                                    int* out_done) {
+                                    int* out_done, CrossPrefetchState* cross_out = nullptr) {
     *out_done = 0;
     if (!use_batched_prefill || pf_lens.empty() || count < pf_lens.front()) return true;
     FgBusyGuard fg_guard(this);
     wait_spec_idle();
+    if (qsa_slot_any_valid) invalidate_qsa_slot_cache();
 
     const bool direct_mode = (ple_mem_mode == PleMemMode::EmmcDirect);
     int chunk_limit = pf_max_len;
@@ -4310,15 +5111,25 @@ struct FastEngine {
       }
 
       // 2) CPU PLE W4 + Embed W8 unpack strictly for vL tokens into WC mmap pf_ple_buf & pf_res_buf
+      // O5-1: Layer 0 (lid==0) does NOT consume ple_emb (only lid==1 does!). When Chunk 0 runs in
+      // emmc_direct mode, unpack embed_w8 immediately, launch Layer 0 on TPU, and overlap Chunk 0 PLE
+      // eMMC reads with Layer 0 (~105 ms hidden!), joining strictly before Layer 1 (lid==1).
       uint16_t* pf_res_p = static_cast<uint16_t*>(pf_res_vaddr);
       uint16_t* pf_ple_p = static_cast<uint16_t*>(pf_ple_vaddr[ple_bank_idx]);
+      BatchPleDelta l0_ple_delta{};
+      bool l0_ple_ok = true;
+      bool l0_ple_active = false;
+      std::thread l0_ple_th;
+      BgJoinGuard l0_guard{&l0_ple_th};
+
       if (direct_mode) {
+        const bool do_l0_overlap = (!bg_pf_active && prefill_async_enabled && l0_ple_overlap_enabled);
         if (bg_pf_active) {
           if (bg_pf_th.joinable()) bg_pf_th.join();
           bg_pf_active = false;
           if (!bg_pf_ok) return false;
           merge_batch_ple_delta(bg_pf_delta, bg_pf_n);
-        } else {
+        } else if (!do_l0_overlap) {
           BatchPleDelta d{};
           if (!fill_ple_batch_direct(ple_wins.data(), vL, pf_ple_p, fg_ple_io, &d)) return false;
           merge_batch_ple_delta(d, vL);
@@ -4333,6 +5144,15 @@ struct FastEngine {
             embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
           }
           tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
+        }
+        if (do_l0_overlap) {
+          l0_ple_active = true;
+          l0_ple_ok = true;
+          l0_ple_delta = BatchPleDelta{};
+          const int32_t* pw_ptr = ple_wins.data();
+          l0_ple_th = std::thread([this, pw_ptr, vL, pf_ple_p, &l0_ple_ok, &l0_ple_delta]() {
+            l0_ple_ok = fill_ple_batch_direct(pw_ptr, vL, pf_ple_p, fg_ple_io, &l0_ple_delta);
+          });
         }
       } else {
         const double t_pf_ple0 = now_us();
@@ -4385,7 +5205,9 @@ struct FastEngine {
       if (vL < L) {
         const size_t pad_rows = size_t(L - vL);
         std::memset(pf_res_p + size_t(vL) * kResDim, 0, pad_rows * kResDim * 2);
-        std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        if (!l0_ple_active) {
+          std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        }
         std::memset(cos_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
         std::memset(sin_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
       }
@@ -4393,20 +5215,39 @@ struct FastEngine {
 
       const double t1 = profile ? now_us() : 0.0;
 
-      // Kick off Chunk ci+1 LBA-sorted PLE prefetch strictly for next_valid_L tokens while Chunk ci runs on TPU!
-      if (async_double_buf && !is_last_chunk) {
-        const int next_done = done + vL;
-        const int next_vL = chunk_plan[ci + 1].valid_L;
-        const int next_bank = 1 - ple_bank_idx;
-        const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
-        uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
-        bg_pf_ok = true;
-        bg_pf_delta = BatchPleDelta{};
-        bg_pf_n = next_vL;
-        bg_pf_active = true;
-        bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
-          bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
-        });
+      auto kick_next_chunk_ple = [&]() {
+        if (async_double_buf && !is_last_chunk) {
+          const int next_done = done + vL;
+          const int next_vL = chunk_plan[ci + 1].valid_L;
+          const int next_bank = 1 - ple_bank_idx;
+          const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
+          uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
+          bg_pf_ok = true;
+          bg_pf_delta = BatchPleDelta{};
+          bg_pf_n = next_vL;
+          bg_pf_active = true;
+          bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
+            bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
+          });
+        } else if (direct_mode && prefill_async_enabled && is_last_chunk && rem == 0 &&
+                   cross_out && cross_out->target_vL > 0 && !cross_out->active) {
+          // O5-2: Launch cross-boundary prefetch for Chunk 0 of prefill_chunk_batched_qsa!
+          cross_out->bank_idx = 1 - ple_bank_idx;
+          cross_out->ok = true;
+          cross_out->delta = BatchPleDelta{};
+          cross_out->active = true;
+          const int32_t* cw = cross_out->wins.data();
+          const int cn = cross_out->target_vL;
+          uint16_t* cdst = static_cast<uint16_t*>(pf_ple_vaddr[cross_out->bank_idx]);
+          cross_out->th = std::thread([this, cw, cn, cdst, cross_out]() {
+            cross_out->ok = fill_ple_batch_direct(cw, cn, cdst, bg_ple_io, &cross_out->delta);
+          });
+        }
+      };
+
+      // If Chunk ci PLE is already ready (not overlapping with Layer 0), launch next-chunk prefetch now.
+      if (!l0_ple_active) {
+        kick_next_chunk_ple();
       }
 
       // 3) Run 40 batched layers (10 stages x (3 linear + 1 full-attn))
@@ -4421,6 +5262,19 @@ struct FastEngine {
       for (int s = 0; s < kNumStages; ++s) {
         for (int j = 0; j < kLinearPerStage; ++j) {
           const int lid = s * 4 + j;
+          if (lid == 1 && l0_ple_active) {
+            // Join Chunk 0 PLE read strictly before Layer 1 consumes ple_m, then start next-chunk prefetch
+            // so cmdq_en=0 eMMC never sees concurrent foreground/background reads.
+            if (l0_ple_th.joinable()) l0_ple_th.join();
+            l0_ple_active = false;
+            if (!l0_ple_ok) return false;
+            merge_batch_ple_delta(l0_ple_delta, vL);
+            if (vL < L) {
+              std::memset(pf_ple_p + size_t(vL) * kHidden, 0, size_t(L - vL) * kHidden * 2);
+            }
+            cpu_dsb_sy();
+            kick_next_chunk_ple();
+          }
           if (!launch_pf_lin_layer(lid, pf_st, vL, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
             return false;
           }
@@ -4503,6 +5357,9 @@ struct FastEngine {
     if (g_init < kQsaBudget / kQsaGroup || g_init + g_add > qsa_max_groups) return false;
 
     // 1) Pre-FA at full batch pad_L -> pf_q_buf, pf_k_tmp_buf, pf_v_tmp_buf, pf_gate_buf, pf_ainj_buf, pf_mixed_tmp_buf
+    //    Overlap uploading stage `s` existing compressed keys into qsa_sel_k_vaddr (up to 5 MiB at 40K!)
+    //    behind the ~12 ms asynchronous pf_attn_pre_net[s] TPU execution (0 ms added!).
+    ensure_qsa_compressed_rows(s, size_t(g_init + g_add));
     {
       const double t0 = profile ? now_us() : 0.0;
       const auto* net = pf_attn_pre_net[s];
@@ -4520,27 +5377,75 @@ struct FastEngine {
           make_t(view_mem(pf_ainj_buf, 0, size_t(L) * 4 * 2), net->output_dtypes[4], st.output_shapes[4]),
           make_t(view_mem(pf_mixed_tmp_buf, 0, size_t(L) * kHidden * 2), net->output_dtypes[5], st.output_shapes[5]),
       };
-      if (!launch(net, ins, outs) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+      if (!launch(net, ins, outs)) return false;
+      std::memcpy(qsa_sel_k_vaddr, qsa_compressed[s].data(), size_t(g_init) * 128 * 4);
+      cpu_dsb_sy();
+      if (bm_thread_sync(dev) != BM_SUCCESS) return false;
       if (profile) prof_pf_attn_pre_us += (now_us() - t0);
     }
 
-    // 2) Guardrail B: Invalidate and archive STRICTLY valid_L rows into 128K host KV archive
+    // 2) Guardrail B: Defer bulk k/v/mixed[256..vL) invalidate + host KV archive behind qsa_group(0)+score(0)!
     const size_t kv_chunk_bytes = size_t(vL) * kKvRowBytes;
     const size_t mx_chunk_bytes = size_t(vL) * kHidden * 2;
-    if (bm_mem_invalidate_partial_device_mem(dev, &pf_k_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
-        bm_mem_invalidate_partial_device_mem(dev, &pf_v_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
-        bm_mem_invalidate_partial_device_mem(dev, &pf_mixed_tmp_buf, 0, static_cast<unsigned int>(mx_chunk_bytes)) != BM_SUCCESS) {
-      return false;
+    host_hk[s].ensure_capacity_rows(size_t(pos + vL));
+    host_hv[s].ensure_capacity_rows(size_t(pos + vL));
+    const size_t mx_head_bytes = (qsa_group_batch_len == 256 && vL >= 256) ? (size_t(256) * kHidden * 2) : mx_chunk_bytes;
+    bool archive_deferred = (mx_head_bytes < mx_chunk_bytes);
+    if (archive_deferred) {
+      if (bm_mem_invalidate_partial_device_mem(dev, &pf_mixed_tmp_buf, 0,
+                                               static_cast<unsigned int>(mx_head_bytes)) != BM_SUCCESS) {
+        return false;
+      }
     }
-    host_hk[s].resize(size_t(pos + vL) * kKvRowElems);
-    host_hv[s].resize(size_t(pos + vL) * kKvRowElems);
-    std::memcpy(host_hk[s].data() + size_t(pos) * kKvRowElems, pf_k_tmp_vaddr, kv_chunk_bytes);
-    std::memcpy(host_hv[s].data() + size_t(pos) * kKvRowElems, pf_v_tmp_vaddr, kv_chunk_bytes);
-
-    // 3) Upload existing compressed keys for stage `s` into qsa_sel_k_vaddr ONCE
-    qsa_compressed[s].resize(size_t(g_init + g_add) * 128, 0.0f);
-    std::memcpy(qsa_sel_k_vaddr, qsa_compressed[s].data(), size_t(g_init) * 128 * 4);
-    cpu_dsb_sy();
+    auto finish_deferred_archive = [&]() -> bool {
+      const size_t mx_rem_off = archive_deferred ? mx_head_bytes : 0u;
+      const size_t mx_rem_bytes = mx_chunk_bytes - mx_rem_off;
+      if (mx_rem_bytes >= (1u << 20) && pool4.started && pool4.num_threads >= 4) {
+        std::atomic<bool> ok_inv{true};
+        pool4.run_n(4, [&](int tid, int /*nt*/) {
+          if (tid == 0) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &pf_k_tmp_buf, 0,
+                                                     static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS) {
+              ok_inv.store(false, std::memory_order_relaxed);
+              return;
+            }
+            host_hk[s].write_rows(size_t(pos), pf_k_tmp_vaddr, size_t(vL));
+          } else if (tid == 1) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &pf_v_tmp_buf, 0,
+                                                     static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS) {
+              ok_inv.store(false, std::memory_order_relaxed);
+              return;
+            }
+            host_hv[s].write_rows(size_t(pos), pf_v_tmp_vaddr, size_t(vL));
+          } else {
+            const size_t half = (mx_rem_bytes / 2u) & ~size_t(4095);
+            const size_t off = mx_rem_off + ((tid == 2) ? 0u : half);
+            const size_t len = (tid == 2) ? half : (mx_rem_bytes - half);
+            if (len > 0 && bm_mem_invalidate_partial_device_mem(dev, &pf_mixed_tmp_buf,
+                                                                static_cast<unsigned int>(off),
+                                                                static_cast<unsigned int>(len)) != BM_SUCCESS) {
+              ok_inv.store(false, std::memory_order_relaxed);
+            }
+          }
+        });
+        if (!ok_inv.load(std::memory_order_relaxed)) return false;
+      } else {
+        if (bm_mem_invalidate_partial_device_mem(dev, &pf_k_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
+            bm_mem_invalidate_partial_device_mem(dev, &pf_v_tmp_buf, 0, static_cast<unsigned int>(kv_chunk_bytes)) != BM_SUCCESS ||
+            (mx_rem_bytes > 0 &&
+             bm_mem_invalidate_partial_device_mem(dev, &pf_mixed_tmp_buf, static_cast<unsigned int>(mx_rem_off),
+                                                  static_cast<unsigned int>(mx_rem_bytes)) != BM_SUCCESS)) {
+          return false;
+        }
+        host_hk[s].write_rows(size_t(pos), pf_k_tmp_vaddr, size_t(vL));
+        host_hv[s].write_rows(size_t(pos), pf_v_tmp_vaddr, size_t(vL));
+      }
+      archive_deferred = false;
+      return true;
+    };
+    if (!archive_deferred) {
+      if (!finish_deferred_archive()) return false;
+    }
 
     int max_mq_cap = (qsa_group_batch_len == 256) ? 256 : 64;
     const char* mq_env = std::getenv("CV_Q4F_QSA_FA_MQ");
@@ -4593,19 +5498,138 @@ struct FastEngine {
     const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
     const uint16_t bf_zero = f32_to_bf16(0.0f);
     const uint16_t bf_neg = f32_to_bf16(-10000.0f);
-    int last_mask_mq = -1;
-    int last_mask_valid = -1;
-    int last_mask_mk = -1;
 
     const uint16_t* mixed_p = static_cast<const uint16_t*>(pf_mixed_tmp_vaddr);
     const uint16_t* k_new_p = static_cast<const uint16_t*>(pf_k_tmp_vaddr);
     const uint16_t* v_new_p = static_cast<const uint16_t*>(pf_v_tmp_vaddr);
     const int top_blocks = kQsaBudget / kQsaGroup;  // 512
     std::vector<int> group_order;
-    std::vector<int> sel_groups(static_cast<size_t>(top_blocks));
     int qsa_grp_cached_base = -1;
 
-    // 5) Slice loop over strictly [0 .. vL): qsa_group -> qwen4_qsa_score -> CPU top-512 + KV gather -> qwen4_pf_fa
+    // Helper: rewrite QSA+local causal mask ONLY when (mq, slice_valid, mk) changes across stages/chunks!
+    // Guardrail B: cols >= kQsaBudget + slice_valid are strictly masked to -inf for ALL rows [0..mq).
+    auto update_fa_mask_if_needed = [&](int mq, int slice_valid, int mk) {
+      if (fa_mask_cache_mode == 2 && fa_mask_q_mq == mq &&
+          fa_mask_q_valid == slice_valid && fa_mask_q_mk == mk) {
+        return;
+      }
+      if (mask_is_f32) {
+        std::vector<float> neg_row(size_t(mk), -1.0e9f);
+        float* mp = static_cast<float*>(pf_fa_mask_vaddr);
+        for (int r = 0; r < mq; ++r) {
+          float* row = mp + size_t(r) * mk;
+          const int lim_local = (r < slice_valid) ? r : -1;
+          const int n_zero = std::min(mk, kQsaBudget + lim_local + 1);
+          if (n_zero > 0) std::memset(row, 0, size_t(n_zero) * 4u);
+          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 4u);
+        }
+      } else {
+        std::vector<uint16_t> neg_row(size_t(mk), bf_neg);
+        uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
+        for (int r = 0; r < mq; ++r) {
+          uint16_t* row = mp + size_t(r) * mk;
+          const int lim_local = (r < slice_valid) ? r : -1;
+          const int n_zero = std::min(mk, kQsaBudget + lim_local + 1);
+          if (n_zero > 0) {
+            if (bf_zero == 0) std::memset(row, 0, size_t(n_zero) * 2u);
+            else std::fill(row, row + n_zero, bf_zero);
+          }
+          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 2u);
+        }
+      }
+      cpu_dsb_sy();
+      fa_mask_cache_mode = 2;
+      fa_mask_q_mq = mq;
+      fa_mask_q_valid = slice_valid;
+      fa_mask_q_mk = mk;
+    };
+
+    // Helper: 8-core FastPool gather of 512 x 4-row blocks + slice_valid local KV rows into target bank_s
+    auto gather_slice_into_bank = [&](int bank_s, int off, int mq, int slice_valid, const int* sel_g) -> bool {
+      constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;  // 4096 B
+      uint8_t* hk_dst = static_cast<uint8_t*>(hk_vaddr[bank_s]);
+      uint8_t* hv_dst = static_cast<uint8_t*>(hv_vaddr[bank_s]);
+      auto copy_blocks = [&](int b_lo, int b_hi) {
+        for (int bi = b_lo; bi < b_hi; ++bi) {
+          const size_t g = static_cast<size_t>(sel_g[bi]);
+          const size_t dst_off = size_t(bi) * kBlockBytes;
+          std::memcpy(hk_dst + dst_off, host_hk[s].block4_ptr(g), kBlockBytes);
+          std::memcpy(hv_dst + dst_off, host_hv[s].block4_ptr(g), kBlockBytes);
+        }
+      };
+      if (pool4.started && pool4.num_threads > 1) {
+        pool4.run([&](int tid, int nt) {
+          copy_blocks((top_blocks * tid) / nt, (top_blocks * (tid + 1)) / nt);
+        });
+      } else {
+        copy_blocks(0, top_blocks);
+      }
+      std::memcpy(hk_dst + size_t(kQsaBudget) * kKvRowBytes,
+                  reinterpret_cast<const uint8_t*>(k_new_p + size_t(off) * kKvRowElems),
+                  size_t(slice_valid) * kKvRowBytes);
+      std::memcpy(hv_dst + size_t(kQsaBudget) * kKvRowBytes,
+                  reinterpret_cast<const uint8_t*>(v_new_p + size_t(off) * kKvRowElems),
+                  size_t(slice_valid) * kKvRowBytes);
+      if (slice_valid < mq) {
+        const size_t pad_kv_b = size_t(mq - slice_valid) * kKvRowBytes;
+        std::memset(hk_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
+        std::memset(hv_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
+      }
+      const size_t used_kv_bytes = size_t(kQsaBudget + mq) * kKvRowBytes;
+      if (used_kv_bytes >= (512u << 10) && pool4.started && pool4.num_threads >= 4) {
+        std::atomic<bool> ok_fl{true};
+        const size_t half = (used_kv_bytes / 2u) & ~size_t(4095);
+        pool4.run_n(4, [&](int tid, int /*nt*/) {
+          bm_device_mem_t& buf = (tid < 2) ? hk_buf[bank_s] : hv_buf[bank_s];
+          const size_t off = ((tid & 1) == 0) ? 0u : half;
+          const size_t len = ((tid & 1) == 0) ? half : (used_kv_bytes - half);
+          if (len > 0 && !flush_cached(buf, len, off)) ok_fl.store(false, std::memory_order_relaxed);
+        });
+        return ok_fl.load(std::memory_order_relaxed);
+      }
+      return flush_cached(hk_buf[bank_s], used_kv_bytes) && flush_cached(hv_buf[bank_s], used_kv_bytes);
+    };
+
+    // 5) Phase A: compute exact top-512 selected groups for all slices [0 .. vL)
+    //    Back-to-back TPU FIFO launch (qsa_group -> qwen4_qsa_score) overlapped with:
+    //    - Deferred k/v/mixed[256..vL) invalidate + archive (hidden behind slice 0 TPU!)
+    //    - Previous slice's nth_element + sort (hidden behind slice i TPU!)
+    //    - Next 256-token block's CPU BF16->FP32 prep (hidden behind slice i TPU!)
+    //    - Plan 0's 8-core gather into bank 0 (hidden behind the last slice TPU!)
+    struct QsaSlicePlan {
+      int off = 0;
+      int mq = 0;
+      int slice_valid = 0;
+      int fa_st = -1;
+      int mk = 0;
+      std::vector<int> sel_groups;
+    };
+    std::vector<QsaSlicePlan> plans;
+    plans.reserve(size_t((vL + 255) / 256) + 2);
+    std::vector<float> pending_scores;
+    int pending_plan_idx = -1;
+    int pending_g_hist = 0;
+    bool plan0_pre_gathered = false;
+
+    auto finish_pending_topk = [&]() {
+      if (pending_plan_idx < 0) return;
+      const float* scores = pending_scores.data();
+      group_order.resize(size_t(pending_g_hist));
+      std::iota(group_order.begin(), group_order.end(), 0);
+      std::nth_element(group_order.begin(), group_order.begin() + top_blocks, group_order.end(),
+                       [scores](int a, int b) {
+                         if (scores[a] != scores[b]) return scores[a] > scores[b];
+                         return a < b;
+                       });
+      auto& dst = plans[size_t(pending_plan_idx)].sel_groups;
+      dst.resize(size_t(top_blocks));
+      std::memcpy(dst.data(), group_order.data(), size_t(top_blocks) * sizeof(int));
+      std::sort(dst.begin(), dst.end());
+      pending_plan_idx = -1;
+    };
+
+    int prepped_blk_base = -1;
+    int prepped_bk = 0;
     for (int off = 0; off < vL; ) {
       const int rem = vL - off;
       const int g_hist = (pos + off) / kQsaGroup;
@@ -4614,50 +5638,34 @@ struct FastEngine {
       const int slice_valid = std::min(mq, rem);
       const int g_slice = slice_valid / kQsaGroup;
       const int mk = pf_fa_configs[size_t(fa_st)].second;
-      const auto& fa_s = fa_net->stages[fa_st];
-
-      // Rewrite QSA+local causal mask only when (mq, slice_valid, mk) changes.
-      // Guardrail B: cols >= kQsaBudget + slice_valid are strictly masked to -inf for ALL rows [0..mq).
-      if (mq != last_mask_mq || slice_valid != last_mask_valid || mk != last_mask_mk) {
-        if (mask_is_f32) {
-          float* mp = static_cast<float*>(pf_fa_mask_vaddr);
-          for (int r = 0; r < mq; ++r) {
-            float* row = mp + size_t(r) * mk;
-            for (int c = 0; c < kQsaBudget; ++c) row[c] = 0.0f;
-            const int lim_local = (r < slice_valid) ? r : -1;
-            for (int c = 0; c < mk - kQsaBudget; ++c) row[kQsaBudget + c] = (c <= lim_local) ? 0.0f : -1.0e9f;
-          }
-        } else {
-          uint16_t* mp = static_cast<uint16_t*>(pf_fa_mask_vaddr);
-          for (int r = 0; r < mq; ++r) {
-            uint16_t* row = mp + size_t(r) * mk;
-            for (int c = 0; c < kQsaBudget; ++c) row[c] = bf_zero;
-            const int lim_local = (r < slice_valid) ? r : -1;
-            for (int c = 0; c < mk - kQsaBudget; ++c) row[kQsaBudget + c] = (c <= lim_local) ? bf_zero : bf_neg;
-          }
-        }
-        cpu_dsb_sy();
-        last_mask_mq = mq;
-        last_mask_valid = slice_valid;
-        last_mask_mk = mk;
-      }
 
       bm_device_mem_t q_slice_dev{};
+      bool launched_grp_async = false;
+      int async_grp_bk = 0;
+      int async_grp_blk_base = -1;
+      const int blk_base = (qsa_group_batch_len == 256) ? ((off / 256) * 256) : -1;
       {
         const double tg0 = profile ? now_us() : 0.0;
-        const int blk_base = (qsa_group_batch_len == 256) ? ((off / 256) * 256) : -1;
         if (qsa_group_batch_len == 256 && blk_base + 256 <= vL) {
           if (blk_base != qsa_grp_cached_base) {
-            float* dst_keys = qsa_compressed[s].data() + size_t((pos + blk_base) / kQsaGroup) * 128;
-            if (!run_qsa_group_batch(s, mixed_p + size_t(blk_base) * kHidden,
-                                     cos_f32 + size_t(blk_base) * kRopeDim,
-                                     sin_f32 + size_t(blk_base) * kRopeDim, dst_keys)) {
-              return false;
+            int cur_bk = 0;
+            if (prepped_blk_base == blk_base) {
+              cur_bk = prepped_bk;
+            } else {
+              prep_qsa_group_bank(0, mixed_p + size_t(blk_base) * kHidden,
+                                  cos_f32 + size_t(blk_base) * kRopeDim,
+                                  sin_f32 + size_t(blk_base) * kRopeDim);
+              cur_bk = 0;
             }
+            if (!launch_qsa_group_bank(s, cur_bk)) return false;
+            launched_grp_async = true;
+            async_grp_bk = cur_bk;
+            async_grp_blk_base = blk_base;
             qsa_grp_cached_base = blk_base;
           }
           q_slice_dev = view_mem(pf_qsa_q_buf, size_t(off - blk_base) * 4 * 128 * 4, size_t(mq) * 4 * 128 * 4);
         } else {
+          if (archive_deferred && !finish_deferred_archive()) return false;
           // Tail slice (< 256 real tokens): compute Stage-0 qsa_group (N=4) ONLY on slice_valid real tokens;
           // zero-fill [slice_valid .. mq) so ReLU(0 @ k) = 0 contributes exactly 0 to qwen4_qsa_score!
           std::vector<float> q_host(size_t(mq) * 4 * 128, 0.0f);
@@ -4672,6 +5680,7 @@ struct FastEngine {
               return false;
             }
           }
+          sync_qsa_compressed_bf16(s, size_t(g_hist), size_t(g_slice));
           if (bm_memcpy_s2d_partial(dev, pf_qsa_q_buf, q_host.data(),
                                     static_cast<unsigned int>(q_host.size() * 4)) != BM_SUCCESS) {
             return false;
@@ -4681,7 +5690,7 @@ struct FastEngine {
         if (profile) prof_pf_qsa_grp_us += (now_us() - tg0);
       }
 
-      // Score queries [mq, 4, 128] against keys [G_pad, 128] on 4-core TPU
+      // Score queries [mq, 4, 128] against keys [G_pad, 128] on 4-core TPU (queued directly behind qsa_group!)
       const int g_pad = qsa_score_configs[size_t(sc_st)].second;
       {
         const double ts0 = profile ? now_us() : 0.0;
@@ -4693,72 +5702,68 @@ struct FastEngine {
         };
         bm_tensor_t out0 = make_t(view_mem(pf_qsa_scores_buf, 0, size_t(g_pad) * 4),
                                   sc_net->output_dtypes[0], sst.output_shapes[0]);
-        if (!launch(sc_net, ins, &out0) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (!launch(sc_net, ins, &out0)) return false;
+
+        // Overlap ALL CPU prep behind in-flight TPU qsa_group + qsa_score:
+        // 1) Deferred bulk k/v/mixed[256..vL) invalidate + host KV archive (slice 0)
+        if (archive_deferred) {
+          if (!finish_deferred_archive()) {
+            bm_thread_sync(dev);
+            return false;
+          }
+        }
+        // 2) Previous slice's nth_element + sort
+        finish_pending_topk();
+        // 3) On the final slice (off + slice_valid == vL), pre-gather plans[0] into bank 0 while TPU scores last slice!
+        if (use_qsa_pf_overlap && !plan0_pre_gathered && !plans.empty() &&
+            !plans[0].sel_groups.empty() && (off + slice_valid >= vL)) {
+          if (!gather_slice_into_bank(s, plans[0].off, plans[0].mq, plans[0].slice_valid, plans[0].sel_groups.data())) {
+            bm_thread_sync(dev);
+            return false;
+          }
+          plan0_pre_gathered = true;
+        }
+        // 4) CPU BF16->FP32 prep of the NEXT 256-token block into alternate bank
+        if (qsa_group_batch_len == 256 && blk_base >= 0 &&
+            (off + slice_valid == blk_base + 256) && (blk_base + 512 <= vL)) {
+          const int nxt_blk = blk_base + 256;
+          const int nxt_bk = launched_grp_async ? (1 - async_grp_bk) : (1 - prepped_bk);
+          prep_qsa_group_bank(nxt_bk, mixed_p + size_t(nxt_blk) * kHidden,
+                              cos_f32 + size_t(nxt_blk) * kRopeDim,
+                              sin_f32 + size_t(nxt_blk) * kRopeDim);
+          prepped_blk_base = nxt_blk;
+          prepped_bk = nxt_bk;
+        }
+        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (launched_grp_async) {
+          const size_t g_blk = size_t((pos + async_grp_blk_base) / kQsaGroup);
+          const size_t n_blk_g = size_t(qsa_group_batch_len / kQsaGroup);
+          if (!read_cached(pf_qsa_k_buf[async_grp_bk], pf_qsa_k_vaddr[async_grp_bk],
+                           qsa_compressed[s].data() + g_blk * 128, n_blk_g * 128 * 4)) {
+            return false;
+          }
+        }
         if (profile) prof_pf_qsa_sc_us += (now_us() - ts0);
       }
 
+      QsaSlicePlan plan;
+      plan.off = off;
+      plan.mq = mq;
+      plan.slice_valid = slice_valid;
+      plan.fa_st = fa_st;
+      plan.mk = mk;
+      plans.push_back(std::move(plan));
       {
         const double tga0 = profile ? now_us() : 0.0;
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
                                                  static_cast<unsigned int>(size_t(g_hist) * 4)) != BM_SUCCESS) {
           return false;
         }
-        const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
-        group_order.resize(size_t(g_hist));
-        std::iota(group_order.begin(), group_order.end(), 0);
-        std::nth_element(group_order.begin(), group_order.begin() + top_blocks, group_order.end(),
-                         [scores](int a, int b) {
-                           if (scores[a] != scores[b]) return scores[a] > scores[b];
-                           return a < b;
-                         });
-        std::memcpy(sel_groups.data(), group_order.data(), size_t(top_blocks) * sizeof(int));
-        std::sort(sel_groups.begin(), sel_groups.end());
-
-        // Gather 512 x 4-row blocks (4096 B each) into hk_vaddr[s]/hv_vaddr[s] + append slice_valid local rows
-        constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;  // 4096 B
-        uint8_t* hk_dst = static_cast<uint8_t*>(hk_vaddr[s]);
-        uint8_t* hv_dst = static_cast<uint8_t*>(hv_vaddr[s]);
-        const uint8_t* hk_src = reinterpret_cast<const uint8_t*>(host_hk[s].data());
-        const uint8_t* hv_src = reinterpret_cast<const uint8_t*>(host_hv[s].data());
-        for (int bi = 0; bi < top_blocks; ++bi) {
-          const size_t src_off = size_t(sel_groups[size_t(bi)]) * kBlockBytes;
-          const size_t dst_off = size_t(bi) * kBlockBytes;
-          std::memcpy(hk_dst + dst_off, hk_src + src_off, kBlockBytes);
-          std::memcpy(hv_dst + dst_off, hv_src + src_off, kBlockBytes);
-        }
-        std::memcpy(hk_dst + size_t(kQsaBudget) * kKvRowBytes,
-                    reinterpret_cast<const uint8_t*>(k_new_p + size_t(off) * kKvRowElems),
-                    size_t(slice_valid) * kKvRowBytes);
-        std::memcpy(hv_dst + size_t(kQsaBudget) * kKvRowBytes,
-                    reinterpret_cast<const uint8_t*>(v_new_p + size_t(off) * kKvRowElems),
-                    size_t(slice_valid) * kKvRowBytes);
-        if (slice_valid < mq) {
-          const size_t pad_kv_b = size_t(mq - slice_valid) * kKvRowBytes;
-          std::memset(hk_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
-          std::memset(hv_dst + size_t(kQsaBudget + slice_valid) * kKvRowBytes, 0, pad_kv_b);
-        }
-        const size_t used_kv_bytes = size_t(kQsaBudget + mq) * kKvRowBytes;
-        if (!flush_cached(hk_buf[s], used_kv_bytes) || !flush_cached(hv_buf[s], used_kv_bytes)) return false;
+        pending_scores.resize(size_t(g_hist));
+        std::memcpy(pending_scores.data(), pf_qsa_scores_vaddr, size_t(g_hist) * 4);
+        pending_plan_idx = static_cast<int>(plans.size()) - 1;
+        pending_g_hist = g_hist;
         if (profile) prof_pf_qsa_gath_us += (now_us() - tga0);
-      }
-
-      // Launch qwen4_pf_fa(mq, mk)
-      {
-        const double tfa0 = profile ? now_us() : 0.0;
-        bm_tensor_t fa_ins[4] = {
-            make_t(view_mem(pf_q_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
-                   fa_net->input_dtypes[0], fa_s.input_shapes[0]),
-            make_t(view_mem(hk_buf[s], 0, size_t(mk) * kKvRowBytes),
-                   fa_net->input_dtypes[1], fa_s.input_shapes[1]),
-            make_t(view_mem(hv_buf[s], 0, size_t(mk) * kKvRowBytes),
-                   fa_net->input_dtypes[2], fa_s.input_shapes[2]),
-            make_t(view_mem(pf_fa_mask_buf, 0, size_t(mq) * mk * (mask_is_f32 ? 4u : 2u)),
-                   fa_net->input_dtypes[3], fa_s.input_shapes[3]),
-        };
-        bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(off) * 4096 * 2, size_t(mq) * 4096 * 2),
-                                    fa_net->output_dtypes[0], fa_s.output_shapes[0]);
-        if (!launch(fa_net, fa_ins, &fa_out) || bm_thread_sync(dev) != BM_SUCCESS) return false;
-        if (profile) prof_pf_fa_us += (now_us() - tfa0);
       }
 
       // Append strictly g_slice newly computed keys into device qsa_sel_k_vaddr for subsequent slices
@@ -4767,6 +5772,91 @@ struct FastEngine {
                   size_t(g_slice) * 128 * 4);
       cpu_dsb_sy();
       off += slice_valid;
+    }
+    if (archive_deferred && !finish_deferred_archive()) return false;
+    sync_qsa_compressed_bf16(s, size_t(g_init), size_t(g_add));
+    {
+      const double tga0 = profile ? now_us() : 0.0;
+      finish_pending_topk();
+      if (profile) prof_pf_qsa_gath_us += (now_us() - tga0);
+    }
+
+    // 5B) Phase B: Double-buffered 8-core FastPool Gather overlapped with asynchronous qwen4_pf_fa!
+    // All 10 stages' KV are archived in Host RAM, so hk_buf[s] and hk_buf[(s+1)%10] form a zero-extra-ION
+    // ping-pong pair. While TPU executes pf_fa(k) on bank_stage[k&1], 8 cores gather slice k+1 into bank_stage[(k+1)&1].
+    if (!plans.empty()) {
+      const int bank_stage[2] = {s, (s + 1) % kNumStages};
+      const bool do_overlap = use_qsa_pf_overlap && (plans.size() > 1);
+      if (do_overlap) {
+        if (!plan0_pre_gathered) {
+          const double tg0 = profile ? now_us() : 0.0;
+          if (!gather_slice_into_bank(bank_stage[0], plans[0].off, plans[0].mq,
+                                      plans[0].slice_valid, plans[0].sel_groups.data())) {
+            return false;
+          }
+          if (profile) prof_pf_qsa_gath_us += (now_us() - tg0);
+        }
+
+        for (size_t pi = 0; pi < plans.size(); ++pi) {
+          const auto& pl = plans[pi];
+          const int cur_bs = bank_stage[pi & 1u];
+          const auto& fa_s = fa_net->stages[pl.fa_st];
+          update_fa_mask_if_needed(pl.mq, pl.slice_valid, pl.mk);
+
+          const double tfa0 = profile ? now_us() : 0.0;
+          bm_tensor_t fa_ins[4] = {
+              make_t(view_mem(pf_q_buf, size_t(pl.off) * 4096 * 2, size_t(pl.mq) * 4096 * 2),
+                     fa_net->input_dtypes[0], fa_s.input_shapes[0]),
+              make_t(view_mem(hk_buf[cur_bs], 0, size_t(pl.mk) * kKvRowBytes),
+                     fa_net->input_dtypes[1], fa_s.input_shapes[1]),
+              make_t(view_mem(hv_buf[cur_bs], 0, size_t(pl.mk) * kKvRowBytes),
+                     fa_net->input_dtypes[2], fa_s.input_shapes[2]),
+              make_t(view_mem(pf_fa_mask_buf, 0, size_t(pl.mq) * pl.mk * (mask_is_f32 ? 4u : 2u)),
+                     fa_net->input_dtypes[3], fa_s.input_shapes[3]),
+          };
+          bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(pl.off) * 4096 * 2, size_t(pl.mq) * 4096 * 2),
+                                      fa_net->output_dtypes[0], fa_s.output_shapes[0]);
+          if (!launch(fa_net, fa_ins, &fa_out)) return false;
+
+          // Overlap 8-core gather of slice pi+1 into the alternate bank while TPU executes pf_fa(pi)
+          if (pi + 1 < plans.size()) {
+            const auto& nxt = plans[pi + 1];
+            const int nxt_bs = bank_stage[(pi + 1) & 1u];
+            if (!gather_slice_into_bank(nxt_bs, nxt.off, nxt.mq, nxt.slice_valid, nxt.sel_groups.data())) {
+              bm_thread_sync(dev);
+              return false;
+            }
+          }
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (profile) prof_pf_fa_us += (now_us() - tfa0);
+        }
+      } else {
+        for (size_t pi = 0; pi < plans.size(); ++pi) {
+          const auto& pl = plans[pi];
+          const auto& fa_s = fa_net->stages[pl.fa_st];
+          update_fa_mask_if_needed(pl.mq, pl.slice_valid, pl.mk);
+          const double tga0 = profile ? now_us() : 0.0;
+          if (!gather_slice_into_bank(s, pl.off, pl.mq, pl.slice_valid, pl.sel_groups.data())) {
+            return false;
+          }
+          if (profile) prof_pf_qsa_gath_us += (now_us() - tga0);
+          const double tfa0 = profile ? now_us() : 0.0;
+          bm_tensor_t fa_ins[4] = {
+              make_t(view_mem(pf_q_buf, size_t(pl.off) * 4096 * 2, size_t(pl.mq) * 4096 * 2),
+                     fa_net->input_dtypes[0], fa_s.input_shapes[0]),
+              make_t(view_mem(hk_buf[s], 0, size_t(pl.mk) * kKvRowBytes),
+                     fa_net->input_dtypes[1], fa_s.input_shapes[1]),
+              make_t(view_mem(hv_buf[s], 0, size_t(pl.mk) * kKvRowBytes),
+                     fa_net->input_dtypes[2], fa_s.input_shapes[2]),
+              make_t(view_mem(pf_fa_mask_buf, 0, size_t(pl.mq) * pl.mk * (mask_is_f32 ? 4u : 2u)),
+                     fa_net->input_dtypes[3], fa_s.input_shapes[3]),
+          };
+          bm_tensor_t fa_out = make_t(view_mem(pf_fa_out_buf, size_t(pl.off) * 4096 * 2, size_t(pl.mq) * 4096 * 2),
+                                      fa_net->output_dtypes[0], fa_s.output_shapes[0]);
+          if (!launch(fa_net, fa_ins, &fa_out) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (profile) prof_pf_fa_us += (now_us() - tfa0);
+        }
+      }
     }
 
     // 6) Post-FA at full batch pad_L -> res_out (with MoE strictly over [0..vL))
@@ -4815,15 +5905,10 @@ struct FastEngine {
   bool prefill_chunk_batched_qsa(const int32_t* token_ids, int count,
                                  const int32_t* patches, const float* image_embeds, int num_image_embeds,
                                  int* img_cursor, bool compute_logits, int* out_next, float* out_logits,
-                                 int* out_done) {
+                                 int* out_done, CrossPrefetchState* cross_in = nullptr) {
     *out_done = 0;
     if (!use_batched_prefill || !has_batched_qsa || pf_lens.empty() || count < pf_lens.front()) return true;
     if ((length % kQsaGroup) != 0) return true;
-    if (!ensure_host_kv_archived() || !ensure_host_hist_synced() || !ensure_qsa_compressed_upto(length)) {
-      return false;
-    }
-    FgBusyGuard fg_guard(this);
-    wait_spec_idle();
 
     int tail_reserve = 0;
     const char* tr_env = std::getenv("CV_Q4F_QSA_EXACT_TAIL");
@@ -4843,8 +5928,18 @@ struct FastEngine {
     const std::vector<PfChunk> chunk_plan = plan_pf_chunks(max_batched_n, length, chunk_limit, /*is_qsa=*/true);
     if (chunk_plan.empty()) return true;
 
+    if (!ensure_host_kv_archived() || !ensure_host_hist_synced() || !ensure_qsa_compressed_upto(length)) {
+      return false;
+    }
+    FgBusyGuard fg_guard(this);
+    wait_spec_idle();
+    invalidate_qsa_slot_cache();
+
     int total_batched = 0;
     for (const auto& c : chunk_plan) total_batched += c.valid_L;
+    const bool has_cross_in = (direct_mode && cross_in && cross_in->active &&
+                               cross_in->target_vL == chunk_plan[0].valid_L);
+    const int base_ple_bank = has_cross_in ? cross_in->bank_idx : 0;
     const bool async_double_buf = (direct_mode && prefill_async_enabled && chunk_plan.size() > 1);
     std::vector<int32_t> all_ple_wins;
     if (direct_mode) {
@@ -4887,7 +5982,7 @@ struct FastEngine {
       if (pf_st < 0) return false;
       const bool is_last_chunk = (ci + 1 == chunk_plan.size());
       const bool emit_logits_here = (is_last_chunk && (count - total_batched) == 0 && compute_logits);
-      const int ple_bank_idx = async_double_buf ? int(ci & 1u) : 0;
+      const int ple_bank_idx = (async_double_buf || has_cross_in) ? ((base_ple_bank + int(ci & 1u)) & 1) : 0;
 
       if (profile) reset_pf_prof();
       const double t0 = profile ? now_us() : 0.0;
@@ -4930,13 +6025,27 @@ struct FastEngine {
 
       uint16_t* pf_res_p = static_cast<uint16_t*>(pf_res_vaddr);
       uint16_t* pf_ple_p = static_cast<uint16_t*>(pf_ple_vaddr[ple_bank_idx]);
+      BatchPleDelta l0_ple_delta{};
+      bool l0_ple_ok = true;
+      bool l0_ple_active = false;
+      std::thread l0_ple_th;
+      BgJoinGuard l0_guard{&l0_ple_th};
+
       if (direct_mode) {
-        if (bg_pf_active) {
+        const bool consume_cross_now = (ci == 0 && has_cross_in && cross_in->active);
+        const bool do_l0_overlap = (!bg_pf_active && !consume_cross_now &&
+                                    prefill_async_enabled && l0_ple_overlap_enabled);
+        if (consume_cross_now) {
+          if (cross_in->th.joinable()) cross_in->th.join();
+          cross_in->active = false;
+          if (!cross_in->ok) return false;
+          merge_batch_ple_delta(cross_in->delta, cross_in->target_vL);
+        } else if (bg_pf_active) {
           if (bg_pf_th.joinable()) bg_pf_th.join();
           bg_pf_active = false;
           if (!bg_pf_ok) return false;
           merge_batch_ple_delta(bg_pf_delta, bg_pf_n);
-        } else {
+        } else if (!do_l0_overlap) {
           BatchPleDelta d{};
           if (!fill_ple_batch_direct(ple_wins.data(), vL, pf_ple_p, fg_ple_io, &d)) return false;
           merge_batch_ple_delta(d, vL);
@@ -4951,6 +6060,15 @@ struct FastEngine {
             embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
           }
           tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
+        }
+        if (do_l0_overlap) {
+          l0_ple_active = true;
+          l0_ple_ok = true;
+          l0_ple_delta = BatchPleDelta{};
+          const int32_t* pw_ptr = ple_wins.data();
+          l0_ple_th = std::thread([this, pw_ptr, vL, pf_ple_p, &l0_ple_ok, &l0_ple_delta]() {
+            l0_ple_ok = fill_ple_batch_direct(pw_ptr, vL, pf_ple_p, fg_ple_io, &l0_ple_delta);
+          });
         }
       } else {
         const double t_pf_ple0 = now_us();
@@ -5002,7 +6120,9 @@ struct FastEngine {
       if (vL < L) {
         const size_t pad_rows = size_t(L - vL);
         std::memset(pf_res_p + size_t(vL) * kResDim, 0, pad_rows * kResDim * 2);
-        std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        if (!l0_ple_active) {
+          std::memset(pf_ple_p + size_t(vL) * kHidden, 0, pad_rows * kHidden * 2);
+        }
         std::memset(cos_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
         std::memset(sin_p + size_t(vL) * kRopeDim, 0, pad_rows * kRopeDim * 2);
       }
@@ -5010,19 +6130,25 @@ struct FastEngine {
 
       const double t1 = profile ? now_us() : 0.0;
 
-      if (async_double_buf && !is_last_chunk) {
-        const int next_done = done + vL;
-        const int next_vL = chunk_plan[ci + 1].valid_L;
-        const int next_bank = 1 - ple_bank_idx;
-        const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
-        uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
-        bg_pf_ok = true;
-        bg_pf_delta = BatchPleDelta{};
-        bg_pf_n = next_vL;
-        bg_pf_active = true;
-        bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
-          bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
-        });
+      auto kick_next_qsa_ple = [&]() {
+        if (async_double_buf && !is_last_chunk) {
+          const int next_done = done + vL;
+          const int next_vL = chunk_plan[ci + 1].valid_L;
+          const int next_bank = 1 - ple_bank_idx;
+          const int32_t* next_wins = all_ple_wins.data() + size_t(next_done) * 3;
+          uint16_t* next_dst = static_cast<uint16_t*>(pf_ple_vaddr[next_bank]);
+          bg_pf_ok = true;
+          bg_pf_delta = BatchPleDelta{};
+          bg_pf_n = next_vL;
+          bg_pf_active = true;
+          bg_pf_th = std::thread([this, next_wins, next_vL, next_dst, &bg_pf_ok, &bg_pf_delta]() {
+            bg_pf_ok = fill_ple_batch_direct(next_wins, next_vL, next_dst, bg_ple_io, &bg_pf_delta);
+          });
+        }
+      };
+
+      if (!l0_ple_active) {
+        kick_next_qsa_ple();
       }
 
       const int cb_in = conv_bank;
@@ -5036,6 +6162,17 @@ struct FastEngine {
       for (int s = 0; s < kNumStages; ++s) {
         for (int j = 0; j < kLinearPerStage; ++j) {
           const int lid = s * 4 + j;
+          if (lid == 1 && l0_ple_active) {
+            if (l0_ple_th.joinable()) l0_ple_th.join();
+            l0_ple_active = false;
+            if (!l0_ple_ok) return false;
+            merge_batch_ple_delta(l0_ple_delta, vL);
+            if (vL < L) {
+              std::memset(pf_ple_p + size_t(vL) * kHidden, 0, size_t(L - vL) * kHidden * 2);
+            }
+            cpu_dsb_sy();
+            kick_next_qsa_ple();
+          }
           if (!launch_pf_lin_layer(lid, pf_st, vL, res_cur, res_alt, ple_m, cb_in, cb_out, pb_in, pb_out)) {
             return false;
           }
@@ -5099,6 +6236,7 @@ struct FastEngine {
                             bool compute_logits, int* out_next, float* out_logits) {
     FgBusyGuard fg_guard(this);
     wait_spec_idle();
+    if (qsa_slot_any_valid) invalidate_qsa_slot_cache();
     const bool cpu_front = (use_cpu_ple && use_cpu_embed && use_cpu_rope);
     const bool fast_front = (!cpu_front && use_ple_quad && embed_is_bf16_tiled && ple_ids_two_stage);
     const bool direct_mode = (cpu_front && ple_mem_mode == PleMemMode::EmmcDirect);
@@ -5563,7 +6701,8 @@ struct FastEngine {
         std::memcpy(h_ple, precomputed_ple_opt, kHidden * 2);
       } else {
         const double t_ple0 = now_us();
-        if (!lookup_ple_token(tok, prev_t, older_t, h_ple, /*check_spec_rescue=*/false)) return false;
+        // O5-3: Enable speculative PLE rescue tracking on QSA decode steps (matches decode_one_fast)
+        if (!lookup_ple_token(tok, prev_t, older_t, h_ple, /*check_spec_rescue=*/true)) return false;
         ple_stats.last_decode_ple_us = now_us() - t_ple0;
         ple_stats.decode_steps += 1;
       }
@@ -5580,6 +6719,12 @@ struct FastEngine {
       std::memcpy(dec_cos_vaddr, h_c, kRopeDim * 2);
       std::memcpy(dec_sin_vaddr, h_s, kRopeDim * 2);
       cpu_dsb_sy();
+      // O5-3: Overlap speculative PLE prefetch with the ~70 ms 10-stage QSA TPU decode step!
+      // Only fire on interactive 1-token decode (!precomputed_ple_opt && compute_logits) so it never
+      // contends with qsa_bg_th on bg_ple_io during multi-token QSA tail prefill.
+      if (!precomputed_ple_opt && compute_logits) {
+        kick_speculative_prefetch(ple_prev[0], ple_prev[1]);
+      }
     } else {
       if (!launch_text_pos(static_cast<float>(position), static_cast<float>(patch)) || bm_thread_sync(dev) != BM_SUCCESS) return false;
       int32_t next_cur = position;
@@ -5676,6 +6821,14 @@ struct FastEngine {
       }
     }
 
+    struct SpecCancelGuard {
+      std::atomic<bool>* cancel;
+      bool active;
+      ~SpecCancelGuard() {
+        if (active && cancel) cancel->store(true, std::memory_order_release);
+      }
+    } spec_guard{&spec_cancel, !precomputed_ple_opt && compute_logits && use_cpu_ple && use_cpu_embed && use_cpu_rope};
+
     const uint16_t bf_zero = f32_to_bf16(0.0f);
     const uint16_t bf_neg = f32_to_bf16(-10000.0f);
     const int pass1_st = 0;
@@ -5706,12 +6859,17 @@ struct FastEngine {
     float queries_4x4x128[4 * 4 * 128];
     float comp_key[128];
     int32_t qsa_indices[kQsaSelectOut];
+    int sel_groups_buf[kQsaTopGroups];
     std::vector<int> selected;
     selected.reserve(kQsaSelectOut);
     std::vector<uint16_t> qsa_mask(max_stage_win + 1, bf_neg);
     uint16_t new_k_row[kKvRowElems];
     uint16_t new_v_row[kKvRowElems];
+    double select_us_total = 0.0;
     double gather_us_total = 0.0;
+    double arch_us_total = 0.0;
+    int dirty_blocks_total = 0;
+    const int max_top_groups = std::min(kQsaTopGroups, max_stage_win / kQsaGroup);
 
     for (int s = 0; s < kNumStages; ++s) {
       for (int j = 0; j < kLinearPerStage; ++j) {
@@ -5742,46 +6900,255 @@ struct FastEngine {
       if (!run_qsa_group(s, h4.data(), c4.data(), s4.data(), queries_4x4x128, comp_key)) return false;
       if (grp_row + 1 == kQsaGroup) {
         if (grp_idx >= qsa_max_groups) return false;
-        if (qsa_compressed[s].size() < size_t(grp_idx + 1) * 128) {
-          qsa_compressed[s].resize(size_t(grp_idx + 1) * 128, 0.0f);
-        }
+        ensure_qsa_compressed_rows(s, size_t(grp_idx + 1));
         std::memcpy(qsa_compressed[s].data() + size_t(grp_idx) * 128, comp_key, 128 * 4);
+        sync_qsa_compressed_bf16(s, size_t(grp_idx), 1);
       }
-      if (!run_qsa_select(s, queries_4x4x128 + grp_row * 4 * 128, pos + 1, qsa_indices)) return false;
 
-      // Zero-copy Cached ION mmap Gather directly from Host-RAM 128K KV archive -> hk_vaddr[s]/hv_vaddr[s]!
+      const int count_sel = pos + 1;
+      const int complete = count_sel / kQsaGroup;
+      int n_grp = 0;
+      const double tsel0 = profile ? now_us() : 0.0;
+      if (use_tpu_qsa_select) {
+        if (!run_qsa_select(s, queries_4x4x128 + grp_row * 4 * 128, count_sel, qsa_indices)) return false;
+        if (use_incr_qsa_gather) {
+          // Extract unique complete group IDs from TPU qsa_select output
+          int last_g = -1;
+          for (int i = 0; i < kQsaSelectOut; ++i) {
+            const int idx = qsa_indices[i];
+            if (idx < 0 || idx >= complete * kQsaGroup) continue;
+            const int g = idx / kQsaGroup;
+            if (g == last_g) continue;
+            bool dup = false;
+            for (int k = 0; k < n_grp; ++k) {
+              if (sel_groups_buf[k] == g) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup && n_grp < max_top_groups) {
+              sel_groups_buf[n_grp++] = g;
+              last_g = g;
+            }
+          }
+        }
+      } else {
+        if (!run_qsa_select_cpu_groups(s, queries_4x4x128 + grp_row * 4 * 128, count_sel,
+                                       sel_groups_buf, &n_grp, max_top_groups)) {
+          return false;
+        }
+      }
+      if (profile) select_us_total += (now_us() - tsel0);
+
+      // Zero-copy Cached ION mmap Gather from paged Host-RAM 128K KV archive -> hk_vaddr[s]/hv_vaddr[s]
       const double tg0 = profile ? now_us() : 0.0;
-      selected.clear();
-      for (int i = 0; i < kQsaSelectOut; ++i) {
-        int idx = qsa_indices[i];
-        if (idx >= 0 && idx < pos) selected.push_back(idx);
-      }
-      std::sort(selected.begin(), selected.end());
-      selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
-      if (static_cast<int>(selected.size()) > max_stage_win) {
-        selected.resize(max_stage_win);
-      }
-      const int n_sel = static_cast<int>(selected.size());
       uint16_t* dst_k = static_cast<uint16_t*>(hk_vaddr[s]);
       uint16_t* dst_v = static_cast<uint16_t*>(hv_vaddr[s]);
-      for (int i = 0; i < n_sel; ++i) {
-        const size_t src_off = size_t(selected[i]) * kKvRowElems;
-        const size_t dst_off = size_t(i) * kKvRowElems;
-        std::memcpy(dst_k + dst_off, host_hk[s].data() + src_off, kKvRowBytes);
-        std::memcpy(dst_v + dst_off, host_hv[s].data() + src_off, kKvRowBytes);
-      }
-      if (n_sel > 0) {
-        const size_t gather_bytes = size_t(n_sel) * kKvRowBytes;
-        if (!flush_cached(hk_buf[s], gather_bytes)) return false;
-        if (!flush_cached(hv_buf[s], gather_bytes)) return false;
+      int n_kv_used = 0;
+      int partial_masked_row = -1;
+
+      if (use_incr_qsa_gather) {
+        if (qsa_group_to_slot[s].size() < size_t(qsa_max_groups)) {
+          qsa_group_to_slot[s].assign(size_t(qsa_max_groups), int16_t(-1));
+          qsa_slot_valid[s] = false;
+          std::fill(std::begin(qsa_slot_group[s]), std::end(qsa_slot_group[s]), -1);
+        }
+        uint8_t keep_slot[kQsaTopGroups]{};
+        int new_groups[kQsaTopGroups];
+        int n_new = 0;
+        const bool have_cache = qsa_slot_valid[s];
+        if (!have_cache && n_grp > 1) {
+          // Cold slot fill (step 0 after prefill/reset/restore): sort ascending for exact row-order parity
+          // with full sorted gather and cleaner spatial locality on subsequent incremental steps.
+          std::sort(sel_groups_buf, sel_groups_buf + n_grp);
+        }
+        for (int i = 0; i < n_grp; ++i) {
+          const int g = sel_groups_buf[i];
+          const bool is_partial_3row = (grp_row + 1 == kQsaGroup && g == grp_idx);
+          const int sl = (have_cache && !is_partial_3row) ? int(qsa_group_to_slot[s][size_t(g)]) : -1;
+          if (sl >= 0 && sl < n_grp && qsa_slot_group[s][sl] == g) {
+            keep_slot[sl] = 1;
+          } else {
+            new_groups[n_new++] = g;
+          }
+        }
+        for (int sl = 0; sl < kQsaTopGroups; ++sl) {
+          if (sl >= n_grp || !keep_slot[sl]) {
+            const int old_g = qsa_slot_group[s][sl];
+            if (old_g >= 0) {
+              qsa_group_to_slot[s][size_t(old_g)] = int16_t(-1);
+              qsa_slot_group[s][sl] = -1;
+            }
+          }
+        }
+        struct DirtyBlock {
+          int slot;
+          int group;
+          bool partial3;
+        };
+        DirtyBlock dirty[kQsaTopGroups];
+        int n_dirty = 0;
+        int ni = 0;
+        for (int sl = 0; sl < n_grp && ni < n_new; ++sl) {
+          if (keep_slot[sl]) continue;
+          const int g = new_groups[ni++];
+          const bool p3 = (grp_row + 1 == kQsaGroup && g == grp_idx);
+          dirty[n_dirty++] = DirtyBlock{sl, g, p3};
+          if (!p3) {
+            qsa_slot_group[s][sl] = g;
+            qsa_group_to_slot[s][size_t(g)] = int16_t(sl);
+          } else {
+            // Row 4*g + 3 == pos is NOT yet archived; mask it and leave slot uncached so pos+1 copies all 4 rows.
+            qsa_slot_group[s][sl] = -1;
+            partial_masked_row = sl * kQsaGroup + 3;
+          }
+        }
+        dirty_blocks_total += n_dirty;
+
+        auto copy_dirty_range = [&](int lo, int hi) {
+          constexpr size_t kBlockBytes = size_t(kQsaGroup) * kKvRowBytes;
+          for (int di = lo; di < hi; ++di) {
+            const auto& db = dirty[di];
+            const size_t dst_off = size_t(db.slot) * kQsaGroup * kKvRowElems;
+            if (!db.partial3) {
+              std::memcpy(dst_k + dst_off, host_hk[s].block4_ptr(size_t(db.group)), kBlockBytes);
+              std::memcpy(dst_v + dst_off, host_hv[s].block4_ptr(size_t(db.group)), kBlockBytes);
+            } else {
+              std::memcpy(dst_k + dst_off, host_hk[s].block4_ptr(size_t(db.group)), 3u * kKvRowBytes);
+              std::memcpy(dst_v + dst_off, host_hv[s].block4_ptr(size_t(db.group)), 3u * kKvRowBytes);
+              std::memset(dst_k + dst_off + 3u * kKvRowElems, 0, kKvRowBytes);
+              std::memset(dst_v + dst_off + 3u * kKvRowElems, 0, kKvRowBytes);
+            }
+          }
+        };
+        if (n_dirty >= 32 && pool4.started && pool4.num_threads > 1) {
+          pool4.run([&](int tid, int nt) {
+            copy_dirty_range((n_dirty * tid) / nt, (n_dirty * (tid + 1)) / nt);
+          });
+        } else {
+          copy_dirty_range(0, n_dirty);
+        }
+
+        const int tail_start = complete * kQsaGroup;
+        const int n_tail = std::min(std::max(0, pos - tail_start),
+                                    std::max(0, max_stage_win - n_grp * kQsaGroup));
+        for (int ti = 0; ti < n_tail; ++ti) {
+          const size_t dst_off = size_t(n_grp * kQsaGroup + ti) * kKvRowElems;
+          std::memcpy(dst_k + dst_off, host_hk[s].row_ptr(size_t(tail_start + ti)), kKvRowBytes);
+          std::memcpy(dst_v + dst_off, host_hv[s].row_ptr(size_t(tail_start + ti)), kKvRowBytes);
+        }
+        n_kv_used = n_grp * kQsaGroup + n_tail;
+
+        // Selective Cached ION flush: coalesce dirty slot runs (gap <= 16 slots) and flush K/V in parallel!
+        if (n_dirty > 0 || n_tail > 0) {
+          struct FlushSpan {
+            size_t off;
+            size_t len;
+          };
+          FlushSpan spans[32];
+          int n_spans = 0;
+          constexpr size_t kSlotBytes = size_t(kQsaGroup) * kKvRowBytes;
+          if (n_dirty > 0) {
+            int r_lo = dirty[0].slot;
+            int r_hi = dirty[0].slot + 1;
+            for (int di = 1; di < n_dirty; ++di) {
+              const int sl = dirty[di].slot;
+              if (sl <= r_hi + 16 || n_spans + 2 >= 32) {
+                if (sl + 1 > r_hi) r_hi = sl + 1;
+              } else {
+                spans[n_spans++] = FlushSpan{size_t(r_lo) * kSlotBytes, size_t(r_hi - r_lo) * kSlotBytes};
+                r_lo = sl;
+                r_hi = sl + 1;
+              }
+            }
+            spans[n_spans++] = FlushSpan{size_t(r_lo) * kSlotBytes, size_t(r_hi - r_lo) * kSlotBytes};
+          }
+          if (n_tail > 0) {
+            const size_t t_off = size_t(n_grp * kQsaGroup) * kKvRowBytes;
+            const size_t t_end = size_t(n_kv_used) * kKvRowBytes;
+            if (n_spans > 0 && spans[n_spans - 1].off + spans[n_spans - 1].len + 16u * kSlotBytes >= t_off) {
+              spans[n_spans - 1].len = t_end - spans[n_spans - 1].off;
+            } else {
+              spans[n_spans++] = FlushSpan{t_off, t_end - t_off};
+            }
+          }
+          size_t tot_fl = 0;
+          for (int si = 0; si < n_spans; ++si) tot_fl += spans[si].len;
+          if (tot_fl >= (256u << 10) && pool4.started && pool4.num_threads >= 2) {
+            std::atomic<bool> ok_fl{true};
+            pool4.run_n(2, [&](int tid, int /*nt*/) {
+              bm_device_mem_t& buf = (tid == 0) ? hk_buf[s] : hv_buf[s];
+              for (int si = 0; si < n_spans; ++si) {
+                if (!flush_cached(buf, spans[si].len, spans[si].off)) {
+                  ok_fl.store(false, std::memory_order_relaxed);
+                  return;
+                }
+              }
+            });
+            if (!ok_fl.load(std::memory_order_relaxed)) return false;
+          } else {
+            for (int si = 0; si < n_spans; ++si) {
+              if (!flush_cached(hk_buf[s], spans[si].len, spans[si].off)) return false;
+              if (!flush_cached(hv_buf[s], spans[si].len, spans[si].off)) return false;
+            }
+          }
+        }
+        qsa_slot_valid[s] = true;
+        qsa_slot_any_valid = true;
+      } else {
+        // Full sorted gather fallback (CV_Q4F_NO_INCR_QSA_GATHER=1 for A/B)
+        selected.clear();
+        if (use_tpu_qsa_select) {
+          for (int i = 0; i < kQsaSelectOut; ++i) {
+            const int idx = qsa_indices[i];
+            if (idx >= 0 && idx < pos) selected.push_back(idx);
+          }
+          std::sort(selected.begin(), selected.end());
+          selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+        } else {
+          std::sort(sel_groups_buf, sel_groups_buf + n_grp);
+          for (int i = 0; i < n_grp; ++i) {
+            const int base_r = sel_groups_buf[i] * kQsaGroup;
+            for (int r = 0; r < kQsaGroup; ++r) {
+              if (base_r + r < pos) selected.push_back(base_r + r);
+            }
+          }
+          for (int r = complete * kQsaGroup; r < pos; ++r) selected.push_back(r);
+        }
+        if (static_cast<int>(selected.size()) > max_stage_win) {
+          selected.resize(size_t(max_stage_win));
+        }
+        n_kv_used = static_cast<int>(selected.size());
+        auto copy_full_range = [&](int lo, int hi) {
+          for (int i = lo; i < hi; ++i) {
+            const size_t dst_off = size_t(i) * kKvRowElems;
+            std::memcpy(dst_k + dst_off, host_hk[s].row_ptr(size_t(selected[size_t(i)])), kKvRowBytes);
+            std::memcpy(dst_v + dst_off, host_hv[s].row_ptr(size_t(selected[size_t(i)])), kKvRowBytes);
+          }
+        };
+        if (n_kv_used >= 128 && pool4.started && pool4.num_threads > 1) {
+          pool4.run([&](int tid, int nt) {
+            copy_full_range((n_kv_used * tid) / nt, (n_kv_used * (tid + 1)) / nt);
+          });
+        } else {
+          copy_full_range(0, n_kv_used);
+        }
+        if (n_kv_used > 0) {
+          const size_t gather_bytes = size_t(n_kv_used) * kKvRowBytes;
+          if (!flush_cached(hk_buf[s], gather_bytes)) return false;
+          if (!flush_cached(hv_buf[s], gather_bytes)) return false;
+        }
       }
       if (profile) gather_us_total += (now_us() - tg0);
 
-      const int pass2_st = pick_stage_idx(s, n_sel);
+      const int pass2_st = pick_stage_idx(s, n_kv_used);
       const int win2 = stage_wins[s][pass2_st];
-      qsa_mask.assign(win2 + 1, bf_neg);
-      for (int i = 0; i < n_sel; ++i) qsa_mask[i] = bf_zero;
-      qsa_mask[win2] = bf_zero;
+      qsa_mask.assign(size_t(win2 + 1), bf_neg);
+      for (int i = 0; i < n_kv_used; ++i) qsa_mask[size_t(i)] = bf_zero;
+      if (partial_masked_row >= 0 && partial_masked_row < win2) {
+        qsa_mask[size_t(partial_masked_row)] = bf_neg;
+      }
+      qsa_mask[size_t(win2)] = bf_zero;
 
       for (int j = 0; j < kLinearPerStage; ++j) {
         if (bm_memcpy_d2d_byte(dev, rec_buf[s * 3 + j], 0, rec_backup[j], 0, kRecElems * 2) != BM_SUCCESS) {
@@ -5801,8 +7168,10 @@ struct FastEngine {
       }
       if (!read_cached(k_tmp_buf, k_tmp_vaddr, new_k_row, kKvRowBytes)) return false;
       if (!read_cached(v_tmp_buf, v_tmp_vaddr, new_v_row, kKvRowBytes)) return false;
-      host_hk[s].insert(host_hk[s].end(), new_k_row, new_k_row + kKvRowElems);
-      host_hv[s].insert(host_hv[s].end(), new_v_row, new_v_row + kKvRowElems);
+      const double ta0 = profile ? now_us() : 0.0;
+      host_hk[s].append_row(new_k_row);
+      host_hv[s].append_row(new_v_row);
+      if (profile) arch_us_total += (now_us() - ta0);
     }
 
     host_kv_len = pos + 1;
@@ -5820,12 +7189,20 @@ struct FastEngine {
 
     bool ok = true;
     if (compute_logits) {
-      if (!launch_lm_head(res_buf[kNumStages & 1]) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+      if (!launch_lm_head(res_buf[kNumStages & 1]) || bm_thread_sync(dev) != BM_SUCCESS) {
+        spec_cancel.store(true, std::memory_order_release);
+        return false;
+      }
+      spec_cancel.store(true, std::memory_order_release);
       ok = read_logits_and_argmax(out_next, out_logits);
+    } else {
+      spec_cancel.store(true, std::memory_order_release);
     }
     if (profile) {
-      std::fprintf(stderr, "[q4f-prof] qsa pos=%d gather_us=%.1f tot_us=%.1f\n",
-                   pos, gather_us_total, now_us() - t_step0);
+      std::fprintf(stderr,
+                   "[q4f-prof] qsa pos=%d select_us=%.1f gather_us=%.1f arch_us=%.1f dirty=%d/%d tot_us=%.1f\n",
+                   pos, select_us_total, gather_us_total, arch_us_total,
+                   dirty_blocks_total, kNumStages * max_top_groups, now_us() - t_step0);
     }
     return ok;
   }
@@ -5841,29 +7218,105 @@ struct FastEngine {
     }
 
     int img_cursor = 0;
-    // When entering QSA batched prefill from causal region (length + count > 2051), split at
-    // kQsaBudget (2048, exact 512 groups) instead of 2051+1=2052: at pos=2048 all 512 groups are
-    // selected (100% exact causal for 2048..2050 too) and 4K/8K/16K align cleanly to 2048-token
-    // chunks with zero step_one_qsa tail penalty!
+    // When entering QSA batched prefill from causal region (or continuing right at pos == 2048),
+    // split at kQsaBudget (2048, exact 512 groups) instead of 2051+1=2052: at pos=2048 all 512 groups
+    // are selected (100% exact causal for 2048..2050 too) and 2K+2K / 4K / 8K / 16K align cleanly to
+    // 2048-token chunks with zero seq=1 / step_one_qsa boundary penalty!
     const bool split_at_qsa_budget = (use_batched_prefill && has_batched_qsa &&
                                       use_cpu_ple && use_cpu_embed && use_cpu_rope &&
-                                      !pf_lens.empty() && length < kQsaBudget &&
-                                      length + count > kQsaExactThreshold);
+                                      !pf_lens.empty() && length <= kQsaBudget &&
+                                      length + count > kQsaExactThreshold &&
+                                      (length + count - kQsaBudget) >= pf_lens.front());
     const int causal_limit = split_at_qsa_budget ? kQsaBudget : kQsaExactThreshold;
     int split_causal = std::min(count, std::max(0, causal_limit - length));
+
+    // O5-2: Hoist cross-boundary causal -> QSA async PLE double-buffering to append().
+    // When eMMC direct prefill spans pos=2048 (e.g. cold 4K = 2K causal + 2K QSA), precompute
+    // Chunk 0 of the upcoming QSA phase and prefetch it into the alternate pf_ple_buf bank while
+    // the last causal chunk runs on TPU — eliminating the ~139-800 ms cold 4K boundary stall!
+    CrossPrefetchState cross_pf;
+    if (split_causal > 0 && split_at_qsa_budget &&
+        ple_mem_mode == PleMemMode::EmmcDirect && prefill_async_enabled) {
+      int chunk_limit = pf_max_len;
+      const char* ec_env = std::getenv("CV_Q4F_PF_EMMC_CHUNK");
+      if (ec_env && ec_env[0]) {
+        const int v = std::atoi(ec_env);
+        if (v >= pf_lens.front()) chunk_limit = std::min(chunk_limit, v);
+      }
+      const auto causal_plan = plan_pf_chunks(split_causal, length, chunk_limit, /*is_qsa=*/false);
+      int causal_sum = 0;
+      for (const auto& c : causal_plan) causal_sum += c.valid_L;
+      int tail_reserve = 0;
+      const char* tr_env = std::getenv("CV_Q4F_QSA_EXACT_TAIL");
+      if (tr_env && tr_env[0]) tail_reserve = std::max(0, std::atoi(tr_env));
+      const int qsa_rem_n = count - split_causal;
+      const int qsa_max_b = std::max(0, qsa_rem_n - tail_reserve);
+      const auto qsa_plan0 = plan_pf_chunks(qsa_max_b, kQsaBudget, chunk_limit, /*is_qsa=*/true);
+      if (causal_sum == split_causal && !qsa_plan0.empty()) {
+        const int first_qsa_vL = qsa_plan0[0].valid_L;
+        int32_t sim_p0 = ple_prev[0];
+        int32_t sim_p1 = ple_prev[1];
+        bool valid_ids = true;
+        for (int i = 0; i < split_causal; ++i) {
+          const int32_t t = token_ids[i];
+          if (t < 0 || t >= kVocab) {
+            valid_ids = false;
+            break;
+          }
+          if (t == eos_id) {
+            sim_p0 = eos_id;
+            sim_p1 = eos_id;
+          } else {
+            sim_p0 = sim_p1;
+            sim_p1 = t;
+          }
+        }
+        if (valid_ids && first_qsa_vL > 0) {
+          cross_pf.wins.resize(size_t(first_qsa_vL) * 3);
+          for (int i = 0; i < first_qsa_vL; ++i) {
+            const int32_t t = token_ids[split_causal + i];
+            if (t < 0 || t >= kVocab) {
+              valid_ids = false;
+              break;
+            }
+            cross_pf.wins[size_t(i) * 3 + 0] = t;
+            cross_pf.wins[size_t(i) * 3 + 1] = sim_p1;
+            cross_pf.wins[size_t(i) * 3 + 2] = sim_p0;
+            if (t == eos_id) {
+              sim_p0 = eos_id;
+              sim_p1 = eos_id;
+            } else {
+              sim_p0 = sim_p1;
+              sim_p1 = t;
+            }
+          }
+          if (valid_ids) {
+            cross_pf.target_vL = first_qsa_vL;
+          } else {
+            cross_pf.wins.clear();
+          }
+        }
+      }
+    }
+
     if (split_causal > 0) {
       bool want_logits = (split_causal == count);
       int batched_done = 0;
       if (use_batched_prefill && use_cpu_ple && use_cpu_embed && use_cpu_rope &&
           !pf_lens.empty() && split_causal >= pf_lens.front()) {
         if (!prefill_chunk_batched_causal(token_ids, split_causal, patches, image_embeds, num_image_embeds,
-                                          &img_cursor, want_logits, out_next, out_logits, &batched_done)) {
+                                          &img_cursor, want_logits, out_next, out_logits, &batched_done,
+                                          cross_pf.target_vL > 0 ? &cross_pf : nullptr)) {
           failed = true;
           return false;
         }
       }
       const int rem_causal = split_causal - batched_done;
       if (rem_causal > 0) {
+        if (cross_pf.active && cross_pf.th.joinable()) {
+          cross_pf.th.join();
+          cross_pf.active = false;
+        }
         if (!prefill_chunk_causal(token_ids + batched_done, rem_causal,
                                   patches ? (patches + batched_done) : nullptr,
                                   image_embeds, num_image_embeds, &img_cursor,
@@ -5880,6 +7333,10 @@ struct FastEngine {
         !pf_lens.empty() && qsa_n >= pf_lens.front()) {
       // Align length to multiple of kQsaGroup (4) via exact step_one_qsa (at most 3 tokens)
       const int align_n = std::min(qsa_n, (kQsaGroup - (length % kQsaGroup)) % kQsaGroup);
+      if (align_n > 0 && cross_pf.active && cross_pf.th.joinable()) {
+        cross_pf.th.join();
+        cross_pf.active = false;
+      }
       for (int i = 0; i < align_n; ++i) {
         const int idx = qsa_off + i;
         const int patch = patches ? patches[idx] : -1;
@@ -5904,13 +7361,29 @@ struct FastEngine {
         if (!prefill_chunk_batched_qsa(token_ids + qsa_off, qsa_n,
                                        patches ? (patches + qsa_off) : nullptr,
                                        image_embeds, num_image_embeds, &img_cursor,
-                                       /*compute_logits=*/true, out_next, out_logits, &bqsa_done)) {
+                                       /*compute_logits=*/true, out_next, out_logits, &bqsa_done,
+                                       cross_pf.active ? &cross_pf : nullptr)) {
           failed = true;
           return false;
         }
         qsa_off += bqsa_done;
         qsa_n -= bqsa_done;
       }
+    }
+    // Defensive guard: if batched QSA consumed 0 tokens while length < 2051 (e.g., CV_Q4F_QSA_EXACT_TAIL
+    // reserved all remaining tokens at pos==2048), finish [length..2051) causally before step_one_qsa.
+    if (qsa_n > 0 && length < kQsaExactThreshold) {
+      const int fix_causal = std::min(qsa_n, kQsaExactThreshold - length);
+      const bool want_logits = (fix_causal == qsa_n);
+      if (!prefill_chunk_causal(token_ids + qsa_off, fix_causal,
+                                patches ? (patches + qsa_off) : nullptr,
+                                image_embeds, num_image_embeds, &img_cursor,
+                                want_logits, out_next, out_logits)) {
+        failed = true;
+        return false;
+      }
+      qsa_off += fix_causal;
+      qsa_n -= fix_causal;
     }
     if (qsa_n > 0) {
       const bool qsa_async = (use_cpu_ple && use_cpu_embed && use_cpu_rope &&
@@ -6136,77 +7609,549 @@ struct FastEngine {
     return sz;
   }
 
+  int snap_target_precompress_groups() const {
+    if (!snap_precompress_enabled || length < 1024 || length > kQsaExactThreshold) {
+      return qsa_groups_done;
+    }
+    if (!has_batched_qsa || !use_cpu_rope || qsa_group_batch_len <= 0) {
+      return qsa_groups_done;
+    }
+    const int batch_g = qsa_group_batch_len / kQsaGroup;
+    const int target_g = (length / qsa_group_batch_len) * batch_g;
+    if (target_g > qsa_max_groups) return qsa_groups_done;
+    return std::max(qsa_groups_done, target_g);
+  }
+
   size_t snapshot_bytes() const {
-    return snapshot_bytes_for(length, hist_base, qsa_groups_done);
+    const int eff_g = snap_target_precompress_groups();
+    const int eff_hbase = (eff_g > qsa_groups_done) ? (eff_g * kQsaGroup) : hist_base;
+    return snapshot_bytes_for(length, eff_hbase, eff_g);
   }
 
   bool save_snapshot(uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
     if (failed) return false;
-    const size_t need = snapshot_bytes();
+    const int target_g = snap_target_precompress_groups();
+    const bool do_precompress = (target_g > qsa_groups_done);
+    const int eff_hbase = do_precompress ? (target_g * kQsaGroup) : hist_base;
+    const int eff_g = do_precompress ? target_g : qsa_groups_done;
+    const size_t need = snapshot_bytes_for(length, eff_hbase, eff_g);
     if (out_bytes) *out_bytes = need;
     if (!dst || max_bytes < need) return false;
-    if (!ensure_host_hist_synced()) return false;
-    const int tail_len = length - hist_base;
-    if (tail_len < 0) return false;
-    uint8_t* p = dst;
-    SnapHeader hdr{kSnapMagic, length, position, ple_prev[0], ple_prev[1], qsa_groups_done, hist_base};
-    std::memcpy(p, &hdr, sizeof(hdr));
-    p += sizeof(hdr);
+#if defined(MADV_NOHUGEPAGE)
+    // Avoid synchronous Linux 5.10 THP compaction stalls (~150 ms) when host page cache holds ~26 GiB!
+    if (need >= (2u << 20)) {
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+      const uintptr_t pg_start = addr & ~uintptr_t(4095);
+      const uintptr_t pg_end = (addr + need + 4095u) & ~uintptr_t(4095);
+      ::madvise(reinterpret_cast<void*>(pg_start), size_t(pg_end - pg_start), MADV_NOHUGEPAGE);
+    }
+#endif
 
-    for (int s = 0; s < kNumStages; ++s) {
-      size_t b = size_t(kLinearPerStage) * kConvDim * kConvK * 2;
-      if (bm_memcpy_d2s_partial(dev, p, conv_stage_buf[conv_bank][s], static_cast<unsigned int>(b)) != BM_SUCCESS) return false;
-      p += b;
-    }
-    for (int i = 0; i < kNumLinear; ++i) {
-      size_t b = kRecElems * 2;
-      if (bm_memcpy_d2s_partial(dev, p, rec_buf[i], static_cast<unsigned int>(b)) != BM_SUCCESS) return false;
-      p += b;
-    }
-    {
-      size_t b = kResDim * kPleHistCols * 2;
-      if (bm_memcpy_d2s_partial(dev, p, ple_hist_buf[ple_bank], static_cast<unsigned int>(b)) != BM_SUCCESS) return false;
-      p += b;
-    }
-    if (length > 0) {
-      size_t kv_b = size_t(length) * kKvRowBytes;
-      if (host_kv_len == length) {
+    const size_t conv_b = size_t(kLinearPerStage) * kConvDim * kConvK * 2;
+    const size_t rec_b = kRecElems * 2;
+    const size_t ple_b = kResDim * kPleHistCols * 2;
+    const size_t kv_b = size_t(length) * kKvRowBytes;
+    const int eff_tail = length - eff_hbase;
+    if (eff_tail < 0) return false;
+
+    uint8_t* const p_hdr = dst;
+    uint8_t* const p_conv = p_hdr + sizeof(SnapHeader);
+    uint8_t* const p_rec = p_conv + size_t(kNumStages) * conv_b;
+    uint8_t* const p_ple = p_rec + size_t(kNumLinear) * rec_b;
+    uint8_t* const p_kv = p_ple + ple_b;
+    uint8_t* const p_tail_mx = p_kv + size_t(kNumStages) * 2 * kv_b;
+    uint8_t* const p_tail_cs = p_tail_mx + size_t(kNumStages) * size_t(eff_tail) * kHidden * 2;
+    uint8_t* const p_qsa_k = p_tail_cs + size_t(eff_tail) * kRopeDim * 4 * 2;
+
+    if (do_precompress) {
+      // O4: Pre-compress 1024..2048 causal mixed_hist directly from Cached dev_mixed_hist into
+      // QSA compressed keys using ping-pong pf_qsa_*_buf[2], overlapping Cached rec_buf + hk/hv
+      // snapshot copies with TPU qsa_group execution (2K snapshot: 160 MB / 101 ms -> ~78 MB / <40 ms!).
+      const int orig_synced = host_hist_synced;
+      const int orig_hbase = hist_base;
+      const int N = qsa_group_batch_len;
+      const int batch_g = N / kQsaGroup;
+      const int new_base = target_g * kQsaGroup;
+      if (length > max_stage_win || size_t(length - orig_hbase) * kRopeDim > cos_hist.size()) {
+        return false;
+      }
+
+      // 1) Pipeline device invalidation (bg_inv) into a SINGLE sequential copy thread (bg_copy)
+      //    so fresh anonymous mmap buffers suffer ZERO Linux kernel mmap_lock contention, while
+      //    idle pf_exp_x_buf[0/1] + pf_exp_y_buf[0/1] batch all 8 blocks per stage into TPU FIFO
+      //    (reducing 80 bm_thread_sync bubbles -> 10 syncs, zero extra ION!).
+      if (length > 0 && host_kv_len != length && length > max_stage_win) return false;
+      for (int s = 0; s < kNumStages; ++s) ensure_qsa_compressed_rows(s, size_t(target_g));
+
+      const size_t mix_off_b = size_t(orig_synced) * kHidden * 2;
+      const size_t mix_inv_b = (orig_synced < length) ? (size_t(length - orig_synced) * kHidden * 2) : 0;
+      bool mix_inv_done[kNumStages]{};
+
+      const int n_copy_items = kNumLinear + (length > 0 ? (kNumStages * 2) : 0);
+      std::atomic<int> inv_ready{0};
+      std::atomic<bool> bg_ok{true};
+      std::thread bg_inv([&]() {
+        int done_c = 0;
+        for (int i = 0; i < kNumLinear; ++i) {
+          if (bm_mem_invalidate_partial_device_mem(dev, &rec_buf[i], 0,
+                                                   static_cast<unsigned int>(rec_b)) != BM_SUCCESS) {
+            bg_ok.store(false, std::memory_order_release);
+            inv_ready.store(n_copy_items, std::memory_order_release);
+            return;
+          }
+          inv_ready.store(++done_c, std::memory_order_release);
+        }
+        if (length > 0) {
+          for (int s = 0; s < kNumStages; ++s) {
+            if (host_kv_len != length) {
+              if (bm_mem_invalidate_partial_device_mem(dev, &hk_buf[s], 0,
+                                                       static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
+                bg_ok.store(false, std::memory_order_release);
+                inv_ready.store(n_copy_items, std::memory_order_release);
+                return;
+              }
+            }
+            inv_ready.store(++done_c, std::memory_order_release);
+            if (host_kv_len != length) {
+              if (bm_mem_invalidate_partial_device_mem(dev, &hv_buf[s], 0,
+                                                       static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
+                bg_ok.store(false, std::memory_order_release);
+                inv_ready.store(n_copy_items, std::memory_order_release);
+                return;
+              }
+            }
+            inv_ready.store(++done_c, std::memory_order_release);
+          }
+        }
+      });
+      std::thread bg_copy([&]() {
+        for (int ci = 0; ci < n_copy_items; ++ci) {
+          while (inv_ready.load(std::memory_order_acquire) <= ci) {
+            std::this_thread::yield();
+          }
+          if (!bg_ok.load(std::memory_order_acquire)) return;
+          if (ci < kNumLinear) {
+            std::memcpy(p_rec + size_t(ci) * rec_b, rec_vaddr[ci], rec_b);
+          } else if (length > 0) {
+            const int kvi = ci - kNumLinear;
+            const int s = kvi / 2;
+            const bool is_v = (kvi & 1) != 0;
+            uint8_t* out_p = p_kv + size_t(kvi) * kv_b;
+            if (host_kv_len == length) {
+              if (!is_v) host_hk[s].copy_rows_to(0, out_p, size_t(length));
+              else host_hv[s].copy_rows_to(0, out_p, size_t(length));
+            } else {
+              std::memcpy(out_p, is_v ? hv_vaddr[s] : hk_vaddr[s], kv_b);
+            }
+          }
+        }
+      });
+      struct CopyJoinGuard {
+        std::thread* a;
+        std::thread* b;
+        ~CopyJoinGuard() {
+          if (a && a->joinable()) a->join();
+          if (b && b->joinable()) b->join();
+        }
+      } copy_guard{&bg_inv, &bg_copy};
+
+      const int n_blocks = (target_g - qsa_groups_done) / batch_g;
+      const size_t stage_toks = size_t(n_blocks) * size_t(N);
+      const size_t h_stage_bytes = stage_toks * kHidden * 4;
+      const size_t cs_stage_bytes = stage_toks * kRopeDim * 4;
+      const size_t stage_x_need = align_4k(h_stage_bytes) + align_4k(cs_stage_bytes) * 2;
+      const size_t stage_y_need = size_t(n_blocks) * size_t(batch_g) * 128 * 4;
+      const size_t exp_bank_bytes = size_t(exp_bank_rows) * kHidden * 2;
+      const bool use_stage_fifo = (n_blocks > 1 && use_expert_mlp_moe &&
+                                   pf_exp_x_vaddr[0] && pf_exp_x_vaddr[1] &&
+                                   pf_exp_y_vaddr[0] && pf_exp_y_vaddr[1] &&
+                                   stage_x_need <= exp_bank_bytes && stage_y_need <= exp_bank_bytes);
+      const int prep_nt = (pool4.num_threads >= 6) ? (pool4.num_threads - 2) : 0;
+
+      if (use_stage_fifo) {
+        const size_t cos_off = align_4k(h_stage_bytes);
+        const size_t sin_off = cos_off + align_4k(cs_stage_bytes);
+        const uint64_t x_dev_base[2] = {bm_mem_get_device_addr(pf_exp_x_buf[0]),
+                                        bm_mem_get_device_addr(pf_exp_x_buf[1])};
+        const uint64_t y_dev_base[2] = {bm_mem_get_device_addr(pf_exp_y_buf[0]),
+                                        bm_mem_get_device_addr(pf_exp_y_buf[1])};
+        const int t_start = qsa_groups_done * kQsaGroup;
+        const float* cb_all = cos_hist.data() + size_t(t_start - orig_hbase) * kRopeDim;
+        const float* sb_all = sin_hist.data() + size_t(t_start - orig_hbase) * kRopeDim;
+        // Stage cos/sin into bank 0 now; bank 1 cos/sin is copied while Stage 0 runs on TPU!
+        std::memcpy(static_cast<uint8_t*>(pf_exp_x_vaddr[0]) + cos_off, cb_all, cs_stage_bytes);
+        std::memcpy(static_cast<uint8_t*>(pf_exp_x_vaddr[0]) + sin_off, sb_all, cs_stage_bytes);
+        bool bank1_cs_copied = false;
+        auto zero_exp_bank_parallel = [&](int bk) {
+          uint8_t* bp = static_cast<uint8_t*>(pf_exp_x_vaddr[bk]);
+          if (stage_x_need >= (1u << 20) && pool4.started && pool4.num_threads >= 2) {
+            pool4.run([&](int tid, int nt) {
+              const size_t lo = ((stage_x_need * size_t(tid)) / size_t(nt)) & ~size_t(63);
+              const size_t hi = (tid + 1 == nt)
+                                    ? stage_x_need
+                                    : (((stage_x_need * size_t(tid + 1)) / size_t(nt)) & ~size_t(63));
+              if (hi > lo) std::memset(bp + lo, 0, hi - lo);
+            });
+          } else {
+            std::memset(bp, 0, stage_x_need);
+          }
+          if (exp_x_cached) flush_cached(pf_exp_x_buf[bk], stage_x_need);
+          else cpu_dsb_sy();
+        };
+        bool bank_dirty[2]{true, true};
+        struct BankZeroGuard {
+          bool* dirty;
+          std::function<void(int)> zero_fn;
+          ~BankZeroGuard() {
+            for (int bk = 0; bk < 2; ++bk) {
+              if (dirty[bk]) {
+                zero_fn(bk);
+                dirty[bk] = false;
+              }
+            }
+          }
+        } bank_zero_guard{bank_dirty, zero_exp_bank_parallel};
+
+        bool mix_s0_head_inv = false;
+        auto prep_stage_blocks = [&](int s, int bk, int b_lo, int b_hi) -> bool {
+          if (mix_inv_b > 0 && !mix_inv_done[s]) {
+            if (s == 0 && b_lo == 0 && b_hi == 1 && n_blocks > 1 && orig_synced == 0) {
+              const size_t head_b = size_t(N) * kHidden * 2;
+              if (bm_mem_invalidate_partial_device_mem(dev, &dev_mixed_hist[0], 0,
+                                                       static_cast<unsigned int>(head_b)) != BM_SUCCESS) {
+                return false;
+              }
+              mix_s0_head_inv = true;
+            } else if (s == 0 && mix_s0_head_inv) {
+              const size_t head_b = size_t(N) * kHidden * 2;
+              if (mix_inv_b > head_b &&
+                  bm_mem_invalidate_partial_device_mem(dev, &dev_mixed_hist[0],
+                                                       static_cast<unsigned int>(head_b),
+                                                       static_cast<unsigned int>(mix_inv_b - head_b)) != BM_SUCCESS) {
+                return false;
+              }
+              mix_inv_done[0] = true;
+            } else {
+              if (bm_mem_invalidate_partial_device_mem(dev, &dev_mixed_hist[s],
+                                                       static_cast<unsigned int>(mix_off_b),
+                                                       static_cast<unsigned int>(mix_inv_b)) != BM_SUCCESS) {
+                return false;
+              }
+              mix_inv_done[s] = true;
+            }
+          }
+          if (bk == 1 && !bank1_cs_copied) {
+            std::memcpy(static_cast<uint8_t*>(pf_exp_x_vaddr[1]) + cos_off, cb_all, cs_stage_bytes);
+            std::memcpy(static_cast<uint8_t*>(pf_exp_x_vaddr[1]) + sin_off, sb_all, cs_stage_bytes);
+            bank1_cs_copied = true;
+          }
+          float* hp = static_cast<float*>(pf_exp_x_vaddr[bk]);
+          const size_t row_begin = size_t(b_lo) * size_t(N);
+          const size_t row_end = size_t(b_hi) * size_t(N);
+          const size_t n_rows = row_end - row_begin;
+          auto cvt_rows = [&](size_t r_lo, size_t r_hi) {
+            for (size_t r = r_lo; r < r_hi; ++r) {
+              const int abs_t = t_start + int(r);
+              const uint16_t* src = (abs_t >= orig_synced)
+                                        ? (static_cast<const uint16_t*>(dev_mixed_hist_vaddr[s]) + size_t(abs_t) * kHidden)
+                                        : (mixed_hist[s].data() + size_t(abs_t - orig_hbase) * kHidden);
+              float* dst_f = hp + r * kHidden;
+#if defined(__aarch64__)
+              for (int i = 0; i < kHidden; i += 8) {
+                uint16x8_t b8 = vld1q_u16(src + i);
+                vst1q_f32(dst_f + i, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b8), 16)));
+                vst1q_f32(dst_f + i + 4, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b8), 16)));
+              }
+#else
+              for (int i = 0; i < kHidden; ++i) dst_f[i] = bf16_to_f32(src[i]);
+#endif
+            }
+          };
+          if (n_rows >= 64 && pool4.started && pool4.num_threads > 1) {
+            const int nt_u = (prep_nt > 0) ? std::min(prep_nt, pool4.num_threads) : pool4.num_threads;
+            pool4.run_n(nt_u, [&](int tid, int nt) {
+              cvt_rows(row_begin + (n_rows * size_t(tid)) / size_t(nt),
+                       row_begin + (n_rows * size_t(tid + 1)) / size_t(nt));
+            });
+          } else {
+            cvt_rows(row_begin, row_end);
+          }
+          if (exp_x_cached) {
+            return flush_cached(pf_exp_x_buf[bk], stage_x_need);
+          }
+          cpu_dsb_sy();
+          return true;
+        };
+
+        auto launch_stage_block_range = [&](int s, int bk, int b_lo, int b_hi) -> bool {
+          const auto* net = qsa_group_net[s];
+          const auto& st = net->stages[1];
+          const size_t blk_hb = size_t(N) * kHidden * 4;
+          const size_t blk_csb = size_t(N) * kRopeDim * 4;
+          const size_t blk_kb = size_t(batch_g) * 128 * 4;
+          for (int b = b_lo; b < b_hi; ++b) {
+            bm_tensor_t ins[3] = {
+                make_t(bm_mem_from_device(x_dev_base[bk] + size_t(b) * blk_hb, blk_hb),
+                       net->input_dtypes[0], st.input_shapes[0]),
+                make_t(bm_mem_from_device(x_dev_base[bk] + cos_off + size_t(b) * blk_csb, blk_csb),
+                       net->input_dtypes[1], st.input_shapes[1]),
+                make_t(bm_mem_from_device(x_dev_base[bk] + sin_off + size_t(b) * blk_csb, blk_csb),
+                       net->input_dtypes[2], st.input_shapes[2]),
+            };
+            bm_tensor_t outs[2] = {
+                make_t(pf_qsa_q_buf, net->output_dtypes[0], st.output_shapes[0]),
+                make_t(bm_mem_from_device(y_dev_base[bk] + size_t(b) * blk_kb, blk_kb),
+                       net->output_dtypes[1], st.output_shapes[1]),
+            };
+            if (!launch(net, ins, outs)) return false;
+          }
+          return true;
+        };
+
+        // Fast-start Stage 0: prep ONLY block 0 (2 MiB, ~0.3 ms) and launch immediately on TPU,
+        // then overlap blocks 1..n_blocks-1 prep with block 0 execution!
+        if (!prep_stage_blocks(0, 0, 0, 1)) return false;
+        if (!launch_stage_block_range(0, 0, 0, 1)) return false;
+        if (n_blocks > 1) {
+          if (!prep_stage_blocks(0, 0, 1, n_blocks)) {
+            bm_thread_sync(dev);
+            return false;
+          }
+          if (!launch_stage_block_range(0, 0, 1, n_blocks)) return false;
+        }
         for (int s = 0; s < kNumStages; ++s) {
-          std::memcpy(p, host_hk[s].data(), kv_b);
-          p += kv_b;
-          std::memcpy(p, host_hv[s].data(), kv_b);
-          p += kv_b;
+          const int bk = s & 1;
+          const int nbk = 1 - bk;
+          if (s + 1 < kNumStages) {
+            if (!prep_stage_blocks(s + 1, nbk, 0, n_blocks)) {
+              bm_thread_sync(dev);
+              return false;
+            }
+          } else {
+            // Overlap zeroing the idle bank (nbk) while the final stage (s == 9) runs on TPU!
+            if (bank_dirty[nbk]) {
+              zero_exp_bank_parallel(nbk);
+              bank_dirty[nbk] = false;
+            }
+          }
+          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (s + 1 < kNumStages) {
+            if (!launch_stage_block_range(s + 1, nbk, 0, n_blocks)) return false;
+          }
+          if (!read_cached(pf_exp_y_buf[bk], pf_exp_y_vaddr[bk],
+                           qsa_compressed[s].data() + size_t(qsa_groups_done) * 128,
+                           stage_y_need)) {
+            return false;
+          }
+          sync_qsa_compressed_bf16(s, size_t(qsa_groups_done), size_t(n_blocks * batch_g));
         }
       } else {
-        if (length > max_stage_win) return false;
+        struct PrecompJob {
+          int s;
+          int g;
+        };
+        std::vector<PrecompJob> pjobs;
+        pjobs.reserve(size_t(kNumStages) * size_t((target_g - qsa_groups_done) / batch_g + 1));
         for (int s = 0; s < kNumStages; ++s) {
-          if (!read_cached(hk_buf[s], hk_vaddr[s], p, kv_b)) return false;
-          p += kv_b;
-          if (!read_cached(hv_buf[s], hv_vaddr[s], p, kv_b)) return false;
-          p += kv_b;
+          for (int g = qsa_groups_done; g + batch_g <= target_g; g += batch_g) {
+            pjobs.push_back(PrecompJob{s, g});
+          }
+        }
+        std::vector<uint16_t> straddle_tmp;
+        auto prep_job = [&](const PrecompJob& jb, int bk) -> bool {
+          if (mix_inv_b > 0 && !mix_inv_done[jb.s]) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &dev_mixed_hist[jb.s],
+                                                     static_cast<unsigned int>(mix_off_b),
+                                                     static_cast<unsigned int>(mix_inv_b)) != BM_SUCCESS) {
+              return false;
+            }
+            mix_inv_done[jb.s] = true;
+          }
+          const int t0 = jb.g * kQsaGroup;
+          const uint16_t* batch_src = nullptr;
+          if (t0 >= orig_synced) {
+            batch_src = static_cast<const uint16_t*>(dev_mixed_hist_vaddr[jb.s]) + size_t(t0) * kHidden;
+          } else if (t0 + N <= orig_synced) {
+            batch_src = mixed_hist[jb.s].data() + size_t(t0 - orig_hbase) * kHidden;
+          } else {
+            straddle_tmp.resize(size_t(N) * kHidden);
+            const int n1 = orig_synced - t0;
+            const int n2 = N - n1;
+            std::memcpy(straddle_tmp.data(),
+                        mixed_hist[jb.s].data() + size_t(t0 - orig_hbase) * kHidden,
+                        size_t(n1) * kHidden * 2);
+            std::memcpy(straddle_tmp.data() + size_t(n1) * kHidden,
+                        static_cast<const uint16_t*>(dev_mixed_hist_vaddr[jb.s]) + size_t(orig_synced) * kHidden,
+                        size_t(n2) * kHidden * 2);
+            batch_src = straddle_tmp.data();
+          }
+          const float* cb = cos_hist.data() + size_t(t0 - orig_hbase) * kRopeDim;
+          const float* sb = sin_hist.data() + size_t(t0 - orig_hbase) * kRopeDim;
+          prep_qsa_group_bank(bk, batch_src, cb, sb, prep_nt);
+          return true;
+        };
+
+        if (!pjobs.empty()) {
+          if (!prep_job(pjobs[0], 0)) return false;
+          if (!launch_qsa_group_bank(pjobs[0].s, 0)) return false;
+          const size_t k_out_bytes = size_t(batch_g) * 128 * 4;
+          for (size_t ji = 0; ji < pjobs.size(); ++ji) {
+            const int bk = int(ji & 1u);
+            const int nbk = 1 - bk;
+            if (ji + 1 < pjobs.size()) {
+              if (!prep_job(pjobs[ji + 1], nbk)) {
+                bm_thread_sync(dev);
+                return false;
+              }
+            }
+            if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+            if (ji + 1 < pjobs.size()) {
+              if (!launch_qsa_group_bank(pjobs[ji + 1].s, nbk)) return false;
+            }
+            if (!read_cached(pf_qsa_k_buf[bk], pf_qsa_k_vaddr[bk],
+                             qsa_compressed[pjobs[ji].s].data() + size_t(pjobs[ji].g) * 128,
+                             k_out_bytes)) {
+              return false;
+            }
+            sync_qsa_compressed_bf16(pjobs[ji].s, size_t(pjobs[ji].g), size_t(batch_g));
+          }
         }
       }
-      if (tail_len > 0) {
-        size_t mx_b = size_t(tail_len) * kHidden * 2;
+      if (bg_inv.joinable()) bg_inv.join();
+      if (bg_copy.joinable()) bg_copy.join();
+      if (!bg_ok.load(std::memory_order_acquire)) return false;
+      if (mix_inv_b > 0) {
         for (int s = 0; s < kNumStages; ++s) {
-          std::memcpy(p, mixed_hist[s].data(), mx_b);
-          p += mx_b;
+          if (!mix_inv_done[s]) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &dev_mixed_hist[s],
+                                                     static_cast<unsigned int>(mix_off_b),
+                                                     static_cast<unsigned int>(mix_inv_b)) != BM_SUCCESS) {
+              return false;
+            }
+          }
         }
-        size_t cs_b = size_t(tail_len) * kRopeDim * 4;
-        std::memcpy(p, cos_hist.data(), cs_b);
-        p += cs_b;
-        std::memcpy(p, sin_hist.data(), cs_b);
-        p += cs_b;
       }
+
+      // 3) Advance live host history state cleanly to (new_base, target_g)
+      for (int s = 0; s < kNumStages; ++s) {
+        if (eff_tail == 0) {
+          mixed_hist[s].clear();
+        } else if (new_base >= orig_synced) {
+          mixed_hist[s].resize(size_t(eff_tail) * kHidden);
+          std::memcpy(mixed_hist[s].data(),
+                      static_cast<const uint16_t*>(dev_mixed_hist_vaddr[s]) + size_t(new_base) * kHidden,
+                      size_t(eff_tail) * kHidden * 2);
+        } else {
+          const int drop = new_base - orig_hbase;
+          if (drop > 0) {
+            mixed_hist[s].erase(mixed_hist[s].begin(), mixed_hist[s].begin() + ptrdiff_t(size_t(drop) * kHidden));
+          }
+          if (orig_synced < length) {
+            const uint16_t* tail_src = static_cast<const uint16_t*>(dev_mixed_hist_vaddr[s]) + size_t(orig_synced) * kHidden;
+            mixed_hist[s].insert(mixed_hist[s].end(), tail_src, tail_src + size_t(length - orig_synced) * kHidden);
+          }
+        }
+      }
+      const int drop_cs = new_base - orig_hbase;
+      if (drop_cs > 0) {
+        cos_hist.erase(cos_hist.begin(), cos_hist.begin() + ptrdiff_t(size_t(drop_cs) * kRopeDim));
+        sin_hist.erase(sin_hist.begin(), sin_hist.begin() + ptrdiff_t(size_t(drop_cs) * kRopeDim));
+      }
+      hist_base = new_base;
+      qsa_groups_done = target_g;
+      host_hist_synced = length;
+    } else {
+      if (!ensure_host_hist_synced()) return false;
+      // Cached ION mmap read for 30 MiB rec_buf (4-thread parallel vs 30x slow CDMA d2s)
+      for (int i = 0; i < kNumLinear; ++i) {
+        if (bm_mem_invalidate_partial_device_mem(dev, &rec_buf[i], 0, static_cast<unsigned int>(rec_b)) != BM_SUCCESS) {
+          return false;
+        }
+      }
+      auto copy_rec_range = [&](int lo, int hi) {
+        for (int i = lo; i < hi; ++i) {
+          std::memcpy(p_rec + size_t(i) * rec_b, rec_vaddr[i], rec_b);
+        }
+      };
+      if (pool4.started && pool4.num_threads > 1) {
+        pool4.run_n(4, [&](int tid, int nt) {
+          copy_rec_range((kNumLinear * tid) / nt, (kNumLinear * (tid + 1)) / nt);
+        });
+      } else {
+        copy_rec_range(0, kNumLinear);
+      }
+
+      if (length > 0) {
+        if (host_kv_len == length) {
+          auto copy_kv_range = [&](int lo, int hi) {
+            for (int kvi = lo; kvi < hi; ++kvi) {
+              const int s = kvi / 2;
+              uint8_t* out_p = p_kv + size_t(kvi) * kv_b;
+              if ((kvi & 1) == 0) host_hk[s].copy_rows_to(0, out_p, size_t(length));
+              else host_hv[s].copy_rows_to(0, out_p, size_t(length));
+            }
+          };
+          if (length >= 1024 && pool4.started && pool4.num_threads > 1) {
+            pool4.run_n(4, [&](int tid, int nt) {
+              copy_kv_range((kNumStages * 2 * tid) / nt, (kNumStages * 2 * (tid + 1)) / nt);
+            });
+          } else {
+            copy_kv_range(0, kNumStages * 2);
+          }
+        } else {
+          if (length > max_stage_win) return false;
+          for (int s = 0; s < kNumStages; ++s) {
+            if (bm_mem_invalidate_partial_device_mem(dev, &hk_buf[s], 0, static_cast<unsigned int>(kv_b)) != BM_SUCCESS ||
+                bm_mem_invalidate_partial_device_mem(dev, &hv_buf[s], 0, static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
+              return false;
+            }
+          }
+          auto copy_dev_kv = [&](int lo, int hi) {
+            for (int kvi = lo; kvi < hi; ++kvi) {
+              const int s = kvi / 2;
+              std::memcpy(p_kv + size_t(kvi) * kv_b, (kvi & 1) ? hv_vaddr[s] : hk_vaddr[s], kv_b);
+            }
+          };
+          if (length >= 512 && pool4.started && pool4.num_threads > 1) {
+            pool4.run_n(4, [&](int tid, int nt) {
+              copy_dev_kv((kNumStages * 2 * tid) / nt, (kNumStages * 2 * (tid + 1)) / nt);
+            });
+          } else {
+            copy_dev_kv(0, kNumStages * 2);
+          }
+        }
+      }
+    }
+
+    // Write header, conv_stage, ple_hist, remaining tail history, and QSA compressed keys
+    SnapHeader hdr{kSnapMagic, length, position, ple_prev[0], ple_prev[1], qsa_groups_done, hist_base};
+    std::memcpy(p_hdr, &hdr, sizeof(hdr));
+    for (int s = 0; s < kNumStages; ++s) {
+      if (bm_memcpy_d2s_partial(dev, p_conv + size_t(s) * conv_b, conv_stage_buf[conv_bank][s],
+                                static_cast<unsigned int>(conv_b)) != BM_SUCCESS) {
+        return false;
+      }
+    }
+    if (bm_memcpy_d2s_partial(dev, p_ple, ple_hist_buf[ple_bank], static_cast<unsigned int>(ple_b)) != BM_SUCCESS) {
+      return false;
+    }
+    if (length > 0 && eff_tail > 0) {
+      const size_t mx_b = size_t(eff_tail) * kHidden * 2;
+      for (int s = 0; s < kNumStages; ++s) {
+        std::memcpy(p_tail_mx + size_t(s) * mx_b, mixed_hist[s].data(), mx_b);
+      }
+      const size_t cs_b = size_t(eff_tail) * kRopeDim * 4;
+      std::memcpy(p_tail_cs, cos_hist.data(), cs_b);
+      std::memcpy(p_tail_cs + cs_b, sin_hist.data(), cs_b);
     }
     if (qsa_groups_done > 0) {
-      size_t qb = size_t(qsa_groups_done) * 128 * 4;
+      const size_t qb = size_t(qsa_groups_done) * 128 * 4;
       for (int s = 0; s < kNumStages; ++s) {
-        std::memcpy(p, qsa_compressed[s].data(), qb);
-        p += qb;
+        std::memcpy(p_qsa_k + size_t(s) * qb, qsa_compressed[s].data(), qb);
       }
     }
-    return static_cast<size_t>(p - dst) == need;
+    const size_t written = size_t(p_qsa_k - dst) + size_t(kNumStages) * size_t(qsa_groups_done) * 128 * 4;
+    return written == need;
   }
 
   bool restore_snapshot(const uint8_t* src, size_t bytes) {
@@ -6231,14 +8176,28 @@ struct FastEngine {
       }
       p += b;
     }
+    // O4: Cached ION mmap write + flush for 30 MiB rec_buf (4-thread parallel vs 30x slow CDMA s2d)
+    const size_t rec_b = kRecElems * 2;
+    const uint8_t* p_rec = p;
+    auto write_rec_range = [&](int lo, int hi) {
+      for (int i = lo; i < hi; ++i) {
+        std::memcpy(rec_vaddr[i], p_rec + size_t(i) * rec_b, rec_b);
+      }
+    };
+    if (pool4.started && pool4.num_threads > 1) {
+      pool4.run_n(4, [&](int tid, int nt) {
+        write_rec_range((kNumLinear * tid) / nt, (kNumLinear * (tid + 1)) / nt);
+      });
+    } else {
+      write_rec_range(0, kNumLinear);
+    }
     for (int i = 0; i < kNumLinear; ++i) {
-      size_t b = kRecElems * 2;
-      if (bm_memcpy_s2d_partial(dev, rec_buf[i], const_cast<uint8_t*>(p), static_cast<unsigned int>(b)) != BM_SUCCESS) {
+      if (!flush_cached(rec_buf[i], rec_b)) {
         failed = true;
         return false;
       }
-      p += b;
     }
+    p += size_t(kNumLinear) * rec_b;
     {
       size_t b = kResDim * kPleHistCols * 2;
       if (bm_memcpy_s2d_partial(dev, ple_hist_buf[0], const_cast<uint8_t*>(p), static_cast<unsigned int>(b)) != BM_SUCCESS) {
@@ -6248,34 +8207,58 @@ struct FastEngine {
       p += b;
     }
     const size_t kv_dev_bytes = size_t(kv_dev_cap) * kKvRowBytes;
-    for (int s = 0; s < kNumStages; ++s) {
-      std::memset(hk_vaddr[s], 0, kv_dev_bytes);
-      std::memset(hv_vaddr[s], 0, kv_dev_bytes);
-      if (hdr.length > 0) {
-        size_t kv_b = size_t(hdr.length) * kKvRowBytes;
-        if (hdr.length <= kQsaExactThreshold) {
-          host_hk[s].clear();
-          host_hv[s].clear();
-          std::memcpy(hk_vaddr[s], p, kv_b);
-          p += kv_b;
-          std::memcpy(hv_vaddr[s], p, kv_b);
-          p += kv_b;
-        } else {
-          host_hk[s].resize(size_t(hdr.length) * kKvRowElems);
-          std::memcpy(host_hk[s].data(), p, kv_b);
-          p += kv_b;
-          host_hv[s].resize(size_t(hdr.length) * kKvRowElems);
-          std::memcpy(host_hv[s].data(), p, kv_b);
-          p += kv_b;
+    const size_t kv_b = size_t(hdr.length) * kKvRowBytes;
+    const uint8_t* p_kv = p;
+    if (hdr.length > kQsaExactThreshold) {
+      // O4: For QSA snapshots (len > 2051), skip 46 MiB hk_buf/hv_buf zero+flush AND 16 MiB qsa_sel_k zero!
+      // All QSA paths read strictly from Host-RAM host_hk/host_hv and overwrite hk_buf/hv_buf after invalidation.
+      for (int s = 0; s < kNumStages; ++s) {
+        host_hk[s].resize_rows(size_t(hdr.length));
+        host_hv[s].resize_rows(size_t(hdr.length));
+      }
+      auto restore_host_kv = [&](int lo, int hi) {
+        for (int kvi = lo; kvi < hi; ++kvi) {
+          const int s = kvi / 2;
+          const uint8_t* sp = p_kv + size_t(kvi) * kv_b;
+          if ((kvi & 1) == 0) host_hk[s].write_rows(0, sp, size_t(hdr.length));
+          else host_hv[s].write_rows(0, sp, size_t(hdr.length));
         }
+      };
+      if (pool4.started && pool4.num_threads > 1) {
+        pool4.run_n(4, [&](int tid, int nt) {
+          restore_host_kv((kNumStages * 2 * tid) / nt, (kNumStages * 2 * (tid + 1)) / nt);
+        });
       } else {
-        host_hk[s].clear();
-        host_hv[s].clear();
+        restore_host_kv(0, kNumStages * 2);
       }
-      if (!flush_cached(hk_buf[s], kv_dev_bytes) || !flush_cached(hv_buf[s], kv_dev_bytes)) {
-        failed = true;
-        return false;
+      p += size_t(kNumStages) * 2 * kv_b;
+    } else {
+      for (int s = 0; s < kNumStages; ++s) {
+        host_hk[s].clear(3);
+        host_hv[s].clear(3);
       }
+      auto restore_dev_kv = [&](int lo, int hi) {
+        for (int kvi = lo; kvi < hi; ++kvi) {
+          const int s = kvi / 2;
+          uint8_t* dp = static_cast<uint8_t*>((kvi & 1) ? hv_vaddr[s] : hk_vaddr[s]);
+          if (kv_b > 0) std::memcpy(dp, p_kv + size_t(kvi) * kv_b, kv_b);
+          if (kv_dev_bytes > kv_b) std::memset(dp + kv_b, 0, kv_dev_bytes - kv_b);
+        }
+      };
+      if (pool4.started && pool4.num_threads > 1) {
+        pool4.run_n(4, [&](int tid, int nt) {
+          restore_dev_kv((kNumStages * 2 * tid) / nt, (kNumStages * 2 * (tid + 1)) / nt);
+        });
+      } else {
+        restore_dev_kv(0, kNumStages * 2);
+      }
+      for (int s = 0; s < kNumStages; ++s) {
+        if (!flush_cached(hk_buf[s], kv_dev_bytes) || !flush_cached(hv_buf[s], kv_dev_bytes)) {
+          failed = true;
+          return false;
+        }
+      }
+      p += size_t(kNumStages) * 2 * kv_b;
     }
     host_kv_len = (hdr.length > kQsaExactThreshold) ? hdr.length : 0;
     length = hdr.length;
@@ -6306,15 +8289,21 @@ struct FastEngine {
       p += cs_b;
     }
     for (int s = 0; s < kNumStages; ++s) {
-      qsa_compressed[s].resize(size_t(qsa_groups_done) * 128);
+      qsa_compressed[s].clear();
+      qsa_compressed_bf16[s].clear();
       if (qsa_groups_done > 0) {
+        ensure_qsa_compressed_rows(s, size_t(qsa_groups_done));
         size_t qb = size_t(qsa_groups_done) * 128 * 4;
         std::memcpy(qsa_compressed[s].data(), p, qb);
+        sync_qsa_compressed_bf16(s, 0, size_t(qsa_groups_done));
         p += qb;
       }
     }
-    std::memset(qsa_sel_k_vaddr, 0, size_t(qsa_max_groups) * 128 * 4);
-    cpu_dsb_sy();
+    invalidate_qsa_slot_cache();
+    if (hdr.length <= kQsaExactThreshold && use_tpu_qsa_select) {
+      std::memset(qsa_sel_k_vaddr, 0, size_t(qsa_max_groups) * 128 * 4);
+      cpu_dsb_sy();
+    }
     return true;
   }
 };
@@ -6406,6 +8395,18 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
     std::fprintf(stderr, "[q4f] qsa_select groups=%d too small for capacity=%d\n", e->qsa_max_groups, capacity);
     return nullptr;
   }
+  const char* tpu_sel_env = std::getenv("CV_Q4F_TPU_QSA_SELECT");
+  e->use_tpu_qsa_select = (tpu_sel_env && std::strcmp(tpu_sel_env, "1") == 0);
+  const char* no_incr_env = std::getenv("CV_Q4F_NO_INCR_QSA_GATHER");
+  e->use_incr_qsa_gather = !(no_incr_env && std::strcmp(no_incr_env, "1") == 0);
+  const char* no_qpf_ov_env = std::getenv("CV_Q4F_NO_QSA_PF_OVERLAP");
+  e->use_qsa_pf_overlap = !(no_qpf_ov_env && std::strcmp(no_qpf_ov_env, "1") == 0);
+  const char* no_sprec_env = std::getenv("CV_Q4F_NO_SNAP_PRECOMPRESS");
+  e->snap_precompress_enabled = !(no_sprec_env && std::strcmp(no_sprec_env, "1") == 0);
+  for (int s = 0; s < kNumStages; ++s) {
+    e->qsa_group_to_slot[s].assign(size_t(e->qsa_max_groups), int16_t(-1));
+  }
+  e->invalidate_qsa_slot_cache();
   e->use_lm_argmax = (e->lm_head_net->output_num >= kLmChunks + 2);
   e->conv_is_channel_last = e->conv_packed || (e->stage_net[0]->stages[0].input_shapes[1].dims[1] == kConvK);
 
@@ -6803,7 +8804,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
     ok &= e->alloc(&e->ple_hist_buf[b], ple_hist_alloc_rows * kResDim * 2);
   }
   for (int i = 0; i < kNumLinear; ++i) {
-    ok &= e->alloc(&e->rec_buf[i], kRecElems * 2);
+    ok &= e->alloc_mapped(&e->rec_buf[i], &e->rec_vaddr[i], kRecElems * 2, /*cached=*/true);
   }
   for (int j = 0; j < kLinearPerStage; ++j) {
     ok &= e->alloc(&e->rec_backup[j], kRecElems * 2);
@@ -6840,7 +8841,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
   ok &= e->alloc_mapped(&e->pf_mask_buf, &e->pf_mask_vaddr, size_t(e->pf_cap) * kMaskStrideElems * 2, /*cached=*/false);
   if (e->use_batched_prefill) {
     ok &= e->alloc(&e->pf_res_buf2, size_t(e->pf_max_len) * kResDim * 2);
-    ok &= e->alloc(&e->pf_rec_tmp, kRecElems * 2);
+    ok &= e->alloc_mapped(&e->pf_rec_tmp, &e->pf_rec_tmp_vaddr, kRecElems * 2, /*cached=*/true);
     ok &= e->alloc_mapped(&e->pf_cos_packed_buf, &e->pf_cos_packed_vaddr, size_t(e->pf_max_len) * kRopeDim * 2, /*cached=*/false);
     ok &= e->alloc_mapped(&e->pf_sin_packed_buf, &e->pf_sin_packed_vaddr, size_t(e->pf_max_len) * kRopeDim * 2, /*cached=*/false);
 
@@ -6982,30 +8983,66 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       ok &= e->alloc(&e->pf_minj_buf, maxL * 4 * 2);
       ok &= e->alloc_mapped(&e->pf_tk_idx_buf, &e->pf_tk_idx_vaddr, maxL * 8 * 4, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_tk_w_buf, &e->pf_tk_w_vaddr, maxL * 8 * 4, /*cached=*/true);
-      ok &= e->alloc_mapped(&e->pf_moe_acc_buf, &e->pf_moe_acc_vaddr, maxL * kHidden * 2, /*cached=*/false);
+      // Write-only CPU->TPU buffers (pf_exp_x_buf & pf_moe_acc_buf) default to WC mmap (zero RFO & zero flush ioctl);
+      // set CV_Q4F_EXP_X_CACHED=1 / CV_Q4F_MOE_ACC_CACHED=1 (or *_WC=0) to force Cached mmap for A/B.
+      const char* exp_wc_env = std::getenv("CV_Q4F_EXP_X_WC");
+      const char* exp_ca_env = std::getenv("CV_Q4F_EXP_X_CACHED");
+      e->exp_x_cached = (exp_ca_env && std::strcmp(exp_ca_env, "1") == 0) ||
+                        (exp_wc_env && std::strcmp(exp_wc_env, "0") == 0);
+      const char* acc_wc_env = std::getenv("CV_Q4F_MOE_ACC_WC");
+      const char* acc_ca_env = std::getenv("CV_Q4F_MOE_ACC_CACHED");
+      e->moe_acc_cached = (acc_ca_env && std::strcmp(acc_ca_env, "1") == 0) ||
+                          (acc_wc_env && std::strcmp(acc_wc_env, "0") == 0);
+      const char* sync_l_env = std::getenv("CV_Q4F_MOE_SYNC_LAUNCH");
+      e->moe_async_launch = !(sync_l_env && std::strcmp(sync_l_env, "1") == 0);
+      const char* bank_env = std::getenv("CV_Q4F_EXP_BANK_ROWS");
+      if (bank_env && bank_env[0]) {
+        const int br = std::atoi(bank_env);
+        if (br >= 2048 && br <= 8192) e->exp_bank_rows = br;
+      }
+      const char* mt_env = std::getenv("CV_Q4F_MOE_THREADS");
+      if (mt_env && mt_env[0]) {
+        const int mt = std::atoi(mt_env);
+        if (mt >= 1 && mt <= FastEngine::FastPool::kMaxThreads) e->moe_pool_threads = mt;
+      }
+      ok &= e->alloc_mapped(&e->pf_moe_acc_buf, &e->pf_moe_acc_vaddr, maxL * kHidden * 2, /*cached=*/e->moe_acc_cached);
       if (ok) {
         // Zero-init once at open so skipped padding rows [valid_L .. pad_L) are strictly finite BF16 (never NaN/Inf).
         std::memset(e->pf_moe_acc_vaddr, 0, maxL * kHidden * 2);
-        cpu_dsb_sy();
+        if (e->moe_acc_cached) {
+          ok &= e->flush_cached(e->pf_moe_acc_buf, maxL * kHidden * 2);
+        } else {
+          cpu_dsb_sy();
+        }
         std::vector<uint8_t> z_core(maxL * 32 * 128 * 2, 0);
         ok &= (bm_memcpy_s2d_partial(e->dev, e->pf_gdn_core_buf, z_core.data(),
                                      static_cast<unsigned int>(z_core.size())) == BM_SUCCESS);
       }
       if (e->use_expert_mlp_moe) {
-        const size_t bank_bytes = size_t(FastEngine::kExpBankRows) * kHidden * 2;
+        const size_t bank_bytes = size_t(e->exp_bank_rows) * kHidden * 2;
         for (int bk = 0; bk < 2; ++bk) {
-          ok &= e->alloc_mapped(&e->pf_exp_x_buf[bk], &e->pf_exp_x_vaddr[bk], bank_bytes, /*cached=*/false);
+          ok &= e->alloc_mapped(&e->pf_exp_x_buf[bk], &e->pf_exp_x_vaddr[bk], bank_bytes, /*cached=*/e->exp_x_cached);
           ok &= e->alloc_mapped(&e->pf_exp_y_buf[bk], &e->pf_exp_y_vaddr[bk], bank_bytes, /*cached=*/true);
-          if (ok) std::memset(e->pf_exp_x_vaddr[bk], 0, bank_bytes);
+          if (ok) {
+            std::memset(e->pf_exp_x_vaddr[bk], 0, bank_bytes);
+            if (e->exp_x_cached) ok &= e->flush_cached(e->pf_exp_x_buf[bk], bank_bytes);
+          }
         }
         if (ok) {
-          cpu_dsb_sy();
+          if (!e->exp_x_cached) cpu_dsb_sy();
           e->pf_moe_acc_f32.assign(maxL * kHidden, 0.0f);
           e->pf_moe_idx_host.resize(maxL * 8);
           e->pf_moe_w_host.resize(maxL * 8);
           e->pf_moe_hit_tok.resize(maxL * 8);
           e->pf_moe_hit_w.resize(maxL * 8);
-          e->pool4.init();
+          e->pf_moe_tok_total.resize(maxL, 0);
+          e->pf_moe_tok_seen.resize(maxL, 0);
+          e->pf_moe_wv_cnt.resize(maxL, 0);
+          e->pf_moe_wv_off.resize(maxL + 1, 0);
+          e->pf_moe_wv_cursor.resize(maxL, 0);
+          e->pf_moe_wv_slots.resize(size_t(e->exp_bank_rows), 0);
+          e->pf_moe_wv_weights.resize(size_t(e->exp_bank_rows), 0.0f);
+          if (e->moe_async_launch) e->moe_launcher.init();
         }
       } else {
         for (int bk = 0; bk < 2; ++bk) {
@@ -7028,8 +9065,10 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
                                      static_cast<unsigned int>(z_fa.size())) == BM_SUCCESS);
       }
       const size_t fa_mask_elem = (e->pf_fa_net->input_dtypes[3] == BM_FLOAT32) ? 4u : 2u;
+      e->pf_fa_mask_stride = align_4k(size_t(e->pf_fa_max_mq) * e->pf_fa_max_mk * fa_mask_elem);
+      e->pf_fa_mask_slots = 4;
       ok &= e->alloc_mapped(&e->pf_fa_mask_buf, &e->pf_fa_mask_vaddr,
-                            size_t(e->pf_fa_max_mq) * e->pf_fa_max_mk * fa_mask_elem, /*cached=*/false);
+                            e->pf_fa_mask_stride * size_t(e->pf_fa_mask_slots), /*cached=*/false);
     }
     if (e->has_batched_qsa || e->use_decoupled_pf) {
       ok &= e->alloc_mapped(&e->pf_mixed_tmp_buf, &e->pf_mixed_tmp_vaddr, size_t(e->pf_max_len) * kHidden * 2, /*cached=*/true);
@@ -7038,11 +9077,13 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
     }
     if (e->has_batched_qsa) {
       const int g_bn = e->qsa_group_batch_len;
-      ok &= e->alloc_mapped(&e->pf_qsa_h_buf, &e->pf_qsa_h_vaddr, size_t(g_bn) * kHidden * 4, /*cached=*/false);
-      ok &= e->alloc_mapped(&e->pf_qsa_cos_buf, &e->pf_qsa_cos_vaddr, size_t(g_bn) * kRopeDim * 4, /*cached=*/false);
-      ok &= e->alloc_mapped(&e->pf_qsa_sin_buf, &e->pf_qsa_sin_vaddr, size_t(g_bn) * kRopeDim * 4, /*cached=*/false);
+      for (int bk = 0; bk < 2; ++bk) {
+        ok &= e->alloc_mapped(&e->pf_qsa_h_buf[bk], &e->pf_qsa_h_vaddr[bk], size_t(g_bn) * kHidden * 4, /*cached=*/false);
+        ok &= e->alloc_mapped(&e->pf_qsa_cos_buf[bk], &e->pf_qsa_cos_vaddr[bk], size_t(g_bn) * kRopeDim * 4, /*cached=*/false);
+        ok &= e->alloc_mapped(&e->pf_qsa_sin_buf[bk], &e->pf_qsa_sin_vaddr[bk], size_t(g_bn) * kRopeDim * 4, /*cached=*/false);
+        ok &= e->alloc_mapped(&e->pf_qsa_k_buf[bk], &e->pf_qsa_k_vaddr[bk], size_t(g_bn / kQsaGroup) * 128 * 4, /*cached=*/true);
+      }
       ok &= e->alloc(&e->pf_qsa_q_buf, size_t(g_bn) * 4 * 128 * 4);
-      ok &= e->alloc_mapped(&e->pf_qsa_k_buf, &e->pf_qsa_k_vaddr, size_t(g_bn / kQsaGroup) * 128 * 4, /*cached=*/true);
       ok &= e->alloc_mapped(&e->pf_qsa_scores_buf, &e->pf_qsa_scores_vaddr, size_t(e->qsa_score_max_gpad) * 4, /*cached=*/true);
     }
   }
@@ -7093,6 +9134,8 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
   ok &= e->alloc_mapped(&e->qsa_sel_idx_dev, &e->qsa_sel_idx_vaddr, kQsaSelectOut * 4, /*cached=*/true);
 
   if (!ok || !e->reset()) return nullptr;
+  // Initialize shared 8-core FastPool unconditionally (used by O1 MoE, O2 QSA decode, O3 QSA prefill, O4 snapshots)
+  e->pool4.init();
   // Warm up TPU instruction/kernel caches once at load time so the first user request has zero cold-kernel penalty.
   {
     int dummy_tok = 0;

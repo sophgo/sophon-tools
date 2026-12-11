@@ -580,7 +580,7 @@ class PleRowCache {
     // Note: advise sequential read for maximum ~250 MB/s eMMC throughput!
     ::posix_fadvise(fd, 0, st.st_size, POSIX_FADV_SEQUENTIAL);
 
-    constexpr size_t kChunkRecords = 2048u;  // 2048 * 70B = 143,360B (~0.55 ms per chunk at 250 MB/s)
+    constexpr size_t kChunkRecords = 8192u;  // 8192 * 70B = 573,440B (~2.2 ms per chunk at 260 MB/s)
     std::vector<uint8_t> buf(kChunkRecords * kPleHotRecordBytes);
     uint64_t done = 0;
     uint64_t checksum = 14695981039346656037ULL;

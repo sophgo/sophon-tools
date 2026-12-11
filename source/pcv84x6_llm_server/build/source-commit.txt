@@ -1,1 +1,1 @@
-e2535c3dea75420669ad567f7d6becf77d9187c8 sophgo/sophon-tools source/pcv84x6_llm_server/native
+d58e0712e42956f40fa2769389a6db130b36b5bb sophgo/sophon-tools source/pcv84x6_llm_server/native
