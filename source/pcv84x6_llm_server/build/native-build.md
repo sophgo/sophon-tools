@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.54 Qwen4 P1 ION-KV 稳定性加固（5671c3e4，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`5671c3e4e463c4e24ffd5a75a4fbb117a47d7c98` 的完整 `native/` 目录，
+子树为 `3e3b7751d50689c0e657f624508668f68a9f74f4`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `cffb7c709ec6286ceb3ca12a51d838f76a4689ba6e2a8c2cdd8936a2505179da`（1638720 字节）。
+
+修复 MYS-3441 EVB 测试发现的 3 项 P1 Blocker（未清零 ION KV 尾行 NaN、`fast_top_k_sorted` NaN 堆破坏、`ion_qsa_keys` 非对称 `g_pad` 越界与非硬件错误全局锁死）及 `Qwen4Backend.snapshot_points()` 双系统块边界；保留全部既有 C 导出入口（115 个 `cv_/llm_/aux_/vl_` 符号与 v0.6.53 零差异）；宿主机 5 套原生 C++ 单测（`test_qwen4_fast_engine` 588/588 + ASan/UBSan 全通过）、Python `pytest` 与 10160 384 MiB NaN 投毒真机 C-API/HTTP E2E 全通过。
+
 ## Qwen4 二期 P1 优化（O6-O10：ION 常驻 1-Pass QSA / 18-IO 4x MoE / GDN L=1024 / O10 多槽并发）同步（cce2b629，未发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

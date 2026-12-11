@@ -791,6 +791,12 @@ async def test_qwen4_snapshot_points_reuses_long_system_prompt_across_queries():
     prompt_b = sys_prefix + [IM_START, 77, NL, 21, 22, 23, 24, IM_END, NL, IM_START, 99, NL]
     assert be.snapshot_points(prompt_a) == [len(sys_prefix)]
 
+    # 2b. Dual leading system blocks (Qwen4ChatEncoder reasoning-effort header + caller system prompt)
+    hdr_sys = [IM_START, SYS_ID, NL, 1, 2, 3, 4, 5, 6, 7, 8, IM_END, NL]
+    dual_sys_prefix = hdr_sys + sys_prefix
+    dual_prompt = dual_sys_prefix + [IM_START, 77, NL, 11, 12, 13, IM_END, NL, IM_START, 99, NL]
+    assert be.snapshot_points(dual_prompt) == [len(dual_sys_prefix)]
+
     async def _noop(_t):
         return None
 

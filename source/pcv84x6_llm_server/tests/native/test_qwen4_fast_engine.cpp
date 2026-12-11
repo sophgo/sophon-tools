@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -3667,6 +3668,339 @@ void test_engine_p1_o10_multislot_isolation_and_zero_leak() {
   ::rmdir(dir.c_str());
 }
 
+void test_engine_p1_blocker1_dirty_ion_kv_zero_init() {
+  char tmpl[] = "/tmp/q4f_p1b1_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 Blocker1 dirty-ION KV test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_b1.bmodel";
+
+  fake_bm::reset();
+  // Simulate CV84X6 recycled ION containing BF16 NaN (0x7FC0) + async D2D/memset visibility!
+  fake_bm::poison_alloc_u16 = 0x7FC0u;
+  fake_bm::defer_device_writes = true;
+  FakeNetHolder nets;
+  populate_141_p1_shift_nets(nets, 2304, 16384);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "Blocker1 dirty-ION open succeeds");
+  if (!h) return;
+
+  int nan_rows_seen = 0;
+  int kvg_checks = 0;
+  unsigned long long last_hk0_addr = 0;
+  unsigned long long last_hv0_addr = 0;
+  fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    if (!net_name) return;
+    const std::string s(net_name);
+    if (s == "qwen4_shift_head" || s.rfind("qwen4_shift_stage_", 0) == 0) {
+      // Simulate TPU writing finite non-zero BF16 (0x3F80 = 1.0f) to current K/V row output
+      // via fake_bm::device_write so it retires in order after fake_bm's default token marker.
+      if (out_num >= 5) {
+        std::vector<unsigned char> finite_row(1024);
+        for (size_t i = 0; i < 1024; i += 2) {
+          finite_row[i] = 0x80u;
+          finite_row[i + 1] = 0x3Fu;
+        }
+        fake_bm::device_write(outs[3].device_mem.u.device.device_addr, finite_row.data(), 1024);
+        fake_bm::device_write(outs[4].device_mem.u.device.device_addr, finite_row.data(), 1024);
+      }
+    } else if (s.rfind("qwen4_pf_attn_pre_", 0) == 0 && out_num >= 3) {
+      // Simulate batched prefill writing finite BF16 (0x3F80) to K/V outputs
+      const size_t kb = outs[1].device_mem.size;
+      std::vector<unsigned char> finite_kv(kb);
+      for (size_t i = 0; i + 1 < kb; i += 2) {
+        finite_kv[i] = 0x80u;
+        finite_kv[i + 1] = 0x3Fu;
+      }
+      fake_bm::device_write(outs[1].device_mem.u.device.device_addr, finite_kv.data(), kb);
+      fake_bm::device_write(outs[2].device_mem.u.device.device_addr, finite_kv.data(), kb);
+    } else if (s == "qwen4_qsa_score" && out_num >= 1) {
+      const int g_pad = outs[0].shape.dims[0];
+      auto* sp = static_cast<float*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+      if (sp) {
+        for (int g = 0; g < g_pad; ++g) sp[g] = 0.01f * float((g % 31) + 1);
+      }
+    } else if (s == "qwen4_qsa_kv_gather" && in_num >= 3) {
+      const int N = ins[2].shape.dims[0];
+      const unsigned long long hk_base = ins[0].device_mem.u.device.device_addr;
+      const unsigned long long hv_base = ins[1].device_mem.u.device.device_addr;
+      if (last_hk0_addr == 0) {
+        last_hk0_addr = hk_base;
+        last_hv0_addr = hv_base;
+      }
+      const auto* idx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+      if (idx) {
+        std::vector<unsigned char> blk(4096);
+        // Check last group (which holds partial tail rows during N=513 decode!) plus sample head groups
+        const int check_slots[3] = {0, N / 2, N - 1};
+        for (int cs : check_slots) {
+          const int g = idx[cs];
+          for (unsigned long long base : {hk_base, hv_base}) {
+            fake_bm::committed_read(base + size_t(g) * 4096u, blk.data(), 4096u);
+            for (size_t b = 0; b + 1 < 4096u; b += 2) {
+              const uint16_t v = uint16_t(blk[b]) | (uint16_t(blk[b + 1]) << 8);
+              if ((v & 0x7FFFu) > 0x7F80u) {
+                ++nan_rows_seen;
+                break;
+              }
+            }
+          }
+        }
+        ++kvg_checks;
+      }
+    }
+  };
+
+  // 1) Prefill 4096 -> Decode 4 steps covering all 4 pos%4 phases (0, 1, 2, 3)
+  std::vector<int32_t> p4096(4096, 17);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr) &&
+            cv_q4f_length(h) == 4096,
+        "Blocker1 dirty-ION 4096 prefill succeeds");
+  for (int step = 0; step < 4; ++step) {
+    int32_t dt = 50 + step;
+    CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "Blocker1 dirty-ION QSA decode succeeds across all pos%4 phases");
+  }
+  CHECK(kvg_checks > 0 && nan_rows_seen == 0,
+        "Blocker1 0 BF16 NaN tail rows observed in qsa_kv_gather under 0x7FC0 poisoned ION");
+  CHECK(fake_bm::stale_device_reads == 0,
+        "Blocker1 0 stale async device reads (zero_ion_kv_range properly synced before gather)");
+
+  // 2) Snapshot at 4097 (pos%4 == 1), advance to 4105 (dirtying rows 4097..4104), restore to 4097 -> tail [4097..4105) MUST be zeroed!
+  CHECK(cv_q4f_reset(h), "Blocker1 reset zeroes previously dirty ION KV archive");
+  CHECK(last_hk0_addr != 0 && fake_bm::bytes_are(last_hk0_addr, 4100u * 1024u, 0) &&
+            fake_bm::bytes_are(last_hv0_addr, 4100u * 1024u, 0),
+        "Blocker1 reset leaves [0..4100) of ion_hk_arch/ion_hv_arch strictly zeroed");
+
+  CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Blocker1 re-prefill 4096 after reset succeeds");
+  int32_t dt1 = 61;
+  CHECK(cv_q4f_append(h, &dt1, 1, nullptr, nullptr, 0, &next_tok, nullptr) && cv_q4f_length(h) == 4097,
+        "Blocker1 decode to 4097 before snapshot");
+  const size_t snap_sz = cv_q4f_snapshot_size(h);
+  std::vector<uint8_t> snap4097(snap_sz);
+  size_t out_sz = 0;
+  CHECK(cv_q4f_snapshot_save(h, snap4097.data(), snap4097.size(), &out_sz) && out_sz == snap_sz,
+        "Blocker1 snapshot_save at 4097 succeeds");
+  // Advance 8 more steps so rows [4097..4105) hold non-zero 0x3F80 data in ION
+  for (int i = 0; i < 8; ++i) {
+    int32_t dt = 70 + i;
+    CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "Blocker1 advance past 4097 succeeds");
+  }
+  CHECK(cv_q4f_snapshot_restore(h, snap4097.data(), snap4097.size()) && cv_q4f_length(h) == 4097,
+        "Blocker1 snapshot_restore back to shorter 4097 succeeds");
+  CHECK(fake_bm::bytes_are(last_hk0_addr + 4097u * 1024u, 8u * 1024u, 0) &&
+            fake_bm::bytes_are(last_hv0_addr + 4097u * 1024u, 8u * 1024u, 0),
+        "Blocker1 snapshot_restore zeroes stale tail rows [4097..4105) in reused ION KV archive");
+  int32_t dt2 = 88;
+  CHECK(cv_q4f_append(h, &dt2, 1, nullptr, nullptr, 0, &next_tok, nullptr) && cv_q4f_length(h) == 4098,
+        "Blocker1 decode after shorter snapshot_restore succeeds cleanly");
+  CHECK(nan_rows_seen == 0 && fake_bm::stale_device_reads == 0,
+        "Blocker1 0 NaN and 0 stale reads across reset + shorter snapshot_restore");
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+        "Blocker1 close cleans all ION buffers");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_p1_blocker2_fast_topk_nan_safe() {
+  char tmpl[] = "/tmp/q4f_p1b2_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 Blocker2 NaN-safe top-K test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_b2.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_141_p1_shift_nets(nets, 2304, 16384);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "Blocker2 open succeeds");
+  if (!h) return;
+
+  int mode = 0;  // 0=normal, 1=all +qNaN, 2=513 +qNaN + finite, 3=mixed +qNaN/-qNaN/+Inf/-Inf/-0.0f/finite
+  bool indices_valid = true;
+  bool inf_selected_in_mode3 = false;
+  int kvg_seen = 0;
+
+  fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    if (!net_name) return;
+    const std::string s(net_name);
+    if (s == "qwen4_qsa_score" && out_num >= 1) {
+      const int g_pad = outs[0].shape.dims[0];
+      auto* sp = static_cast<float*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+      if (!sp) return;
+      const uint32_t pos_qnan_bits = 0x7FC00000u;
+      const uint32_t neg_qnan_bits = 0xFFC00000u;
+      float pos_qnan = 0.0f, neg_qnan = 0.0f;
+      std::memcpy(&pos_qnan, &pos_qnan_bits, 4);
+      std::memcpy(&neg_qnan, &neg_qnan_bits, 4);
+      if (mode == 0) {
+        for (int g = 0; g < g_pad; ++g) sp[g] = 0.01f * float(g % 17);
+      } else if (mode == 1) {
+        for (int g = 0; g < g_pad; ++g) sp[g] = pos_qnan;
+      } else if (mode == 2) {
+        for (int g = 0; g < g_pad; ++g) sp[g] = (g < 520) ? pos_qnan : (0.5f + 0.001f * float(g));
+      } else if (mode == 3) {
+        for (int g = 0; g < g_pad; ++g) {
+          if (g == 77) sp[g] = std::numeric_limits<float>::infinity();
+          else if (g == 88) sp[g] = -std::numeric_limits<float>::infinity();
+          else if (g % 3 == 0) sp[g] = pos_qnan;
+          else if (g % 5 == 0) sp[g] = neg_qnan;
+          else if (g % 7 == 0) sp[g] = -0.0f;
+          else sp[g] = 1.0e-6f * float(g);
+        }
+      }
+    } else if (s == "qwen4_qsa_kv_gather" && in_num >= 3 && mode > 0) {
+      const int N = ins[2].shape.dims[0];
+      const auto* idx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+      if (idx && N == 513) {
+        ++kvg_seen;
+        for (int k = 0; k < 512; ++k) {
+          if (idx[k] < 0 || idx[k] >= 2048) indices_valid = false;
+          if (k > 0 && idx[k] <= idx[k - 1]) indices_valid = false;
+          if (mode == 3 && idx[k] == 77) inf_selected_in_mode3 = true;
+        }
+      }
+    }
+  };
+
+  std::vector<int32_t> p4096(4096, 13);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, p4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Blocker2 4096 prefill succeeds");
+  for (int m = 1; m <= 3; ++m) {
+    mode = m;
+    int32_t dt = 90 + m;
+    CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "Blocker2 adversarial NaN/Inf fast_top_k_sorted decode succeeds without heap corruption");
+  }
+  CHECK(kvg_seen == 30 && indices_valid && inf_selected_in_mode3,
+        "Blocker2 all 30 NaN/Inf top-512 outputs strictly ascending, in-bounds, and rank +Inf ahead of NaN");
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_p1_blocker3_asym_qsa_score_and_nonfatal_recovery() {
+  char tmpl[] = "/tmp/q4f_p1b3_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for P1 Blocker3 asymmetric qsa_score & recovery test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/p1_b3.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  // Asymmetric qsa_score stages: mq={4,16,64} only has {1024, 4096, 32768}, while mq={1,256} has {1024..32768}
+  populate_141_p1_shift_nets(nets, 2304, 32768);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 32768);
+  CHECK(h != nullptr, "Blocker3 open succeeds");
+  if (!h) return;
+
+  // 1) Exact MYS-3441 crash lengths where tail slice picks mq in {4,16,64} with g_pad > ion_kv_groups_cap:
+  //    4107 (g=1026), 4360 (g_hist=1088 -> g_pad=4096 > 2048), 16650 (g_hist=4160 -> g_pad=32768 > 8192)
+  const int crash_lens[3] = {4107, 4360, 16650};
+  int next_tok = -1;
+  for (int pt : crash_lens) {
+    CHECK(cv_q4f_reset(h), "Blocker3 reset before asymmetric-length prefill");
+    fake_bm::launches.clear();
+    std::vector<int32_t> prompt(size_t(pt), 21);
+    CHECK(cv_q4f_append(h, prompt.data(), pt, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == pt,
+          "Blocker3 asymmetric g_pad prompt succeeds on ION_KV=1 without line-6830 failure");
+    int kvg_cnt = 0;
+    for (const auto& l : fake_bm::launches) {
+      if (l.net == "qwen4_qsa_kv_gather") ++kvg_cnt;
+    }
+    CHECK(kvg_cnt > 0, "Blocker3 asymmetric g_pad prompt stays on ION_KV fast path (uses qsa_kv_gather)");
+    for (int step = 0; step < 3; ++step) {
+      int32_t dt = 100 + step;
+      CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+            "Blocker3 post-prefill QSA decode succeeds");
+    }
+  }
+
+  // 2) Non-hardware software/validation error MUST NOT brick engine-wide `failed` flag!
+  CHECK(cv_q4f_reset(h), "Blocker3 reset before non-fatal error isolation test");
+  const int slot_a = cv_q4f_session_create(h);
+  CHECK(slot_a > 0 && cv_q4f_session_select(h, slot_a), "Blocker3 create & select slot_a");
+  int32_t bad_tok = -7;
+  CHECK(!cv_q4f_append(h, &bad_tok, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Blocker3 invalid token returns false");
+  // Missing image_embeds on a patch >= 0 token also returns false without bricking engine
+  std::vector<int32_t> img_toks(2060, 15);
+  std::vector<int32_t> bad_patches(2060, -1);
+  bad_patches[2050] = 0;
+  CHECK(!cv_q4f_append(h, img_toks.data(), 2060, bad_patches.data(), nullptr, 0, &next_tok, nullptr),
+        "Blocker3 missing image_embeds returns false");
+  // Engine MUST still allow create_session, select_session, reset, and valid append!
+  const int slot_b = cv_q4f_session_create(h);
+  CHECK(slot_b > 0 && cv_q4f_session_select(h, slot_b),
+        "Blocker3 non-hardware append failure does NOT brick create_session / select_session");
+  int32_t good_tok = 42;
+  CHECK(cv_q4f_append(h, &good_tok, 1, nullptr, nullptr, 0, &next_tok, nullptr) && cv_q4f_length(h) == 1,
+        "Blocker3 valid append on sibling slot succeeds after non-hardware error");
+  CHECK(cv_q4f_session_select(h, slot_a) && cv_q4f_reset(h) &&
+            cv_q4f_append(h, &good_tok, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Blocker3 reset + valid append on errored slot recovers cleanly");
+  CHECK(cv_q4f_session_destroy(h, slot_b) && cv_q4f_session_destroy(h, slot_a),
+        "Blocker3 destroy both test slots succeeds");
+
+  // 3) Genuine hardware fault (bmrt_launch_tensor_ex failure) DOES still latch engine-wide `failed`
+  fake_bm::fail_launch = true;
+  CHECK(!cv_q4f_append(h, &good_tok, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "Blocker3 hardware launch failure returns false");
+  CHECK(cv_q4f_session_create(h) == -1 && !cv_q4f_reset(h),
+        "Blocker3 genuine hardware launch fault latches engine-wide failed state");
+
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+        "Blocker3 close cleans all ION buffers");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -3694,6 +4028,9 @@ int main() {
   test_engine_p1_o7_packed_scales_4x_moe_and_row_gather();
   test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot();
   test_engine_p1_o10_multislot_isolation_and_zero_leak();
+  test_engine_p1_blocker1_dirty_ion_kv_zero_init();
+  test_engine_p1_blocker2_fast_topk_nan_safe();
+  test_engine_p1_blocker3_asym_qsa_score_and_nonfatal_recovery();
   std::printf("test_qwen4_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

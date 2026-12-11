@@ -124,11 +124,13 @@ class Qwen4Backend(EngineBackend):
                       (h // merge) * (w // merge))
 
     def snapshot_points(self, tokens):
-        """Snapshot after a substantial leading system message (>=128 tokens).
+        """Snapshot after all consecutive leading system messages (>=128 tokens total).
 
-        Enables single-turn prefix cache hits when different user questions share
-        a long system prompt, while avoiding split overhead on short default
-        system headers (<128 tokens) or user-only prompts.
+        Qwen4ChatEncoder may emit a leading reasoning-effort system header block
+        followed by the caller's system message block. Walking all consecutive
+        leading `<|im_start|>system ... <|im_end|>` blocks enables single-turn
+        prefix cache hits when different user questions share a long system prompt,
+        while avoiding split overhead on short default headers (<128 tokens).
         """
         if not getattr(tokens, "cacheable", True):
             return []
@@ -141,21 +143,26 @@ class Qwen4Backend(EngineBackend):
             im_end = self.tokenizer.encode_single_token("<|im_end|>")
         except KeyError:
             return []
-        if toks[0] != im_start:
-            return []
         sys_toks = self.tokenizer.encode_ordinary("system")
-        if not sys_toks or toks[1 : 1 + len(sys_toks)] != sys_toks:
+        if not sys_toks:
             return []
-        try:
-            end_idx = toks.index(im_end)
-        except ValueError:
-            return []
-        # Include "<|im_end|>" and trailing newline token if present before next turn.
-        cut = end_idx + 1
-        if cut < n and toks[cut] != im_start:
-            cut += 1
-        if 128 <= cut < n and im_start in toks[cut:]:
-            return [cut]
+        pos = 0
+        sys_end = 0
+        while pos < n and toks[pos] == im_start:
+            role_start = pos + 1
+            if toks[role_start : role_start + len(sys_toks)] != sys_toks:
+                break
+            try:
+                end_idx = toks.index(im_end, role_start + len(sys_toks))
+            except ValueError:
+                return []
+            cut = end_idx + 1
+            if cut < n and toks[cut] != im_start:
+                cut += 1
+            sys_end = cut
+            pos = cut
+        if 128 <= sys_end < n and im_start in toks[sys_end:]:
+            return [sys_end]
         return []
 
     async def new_session(self):
