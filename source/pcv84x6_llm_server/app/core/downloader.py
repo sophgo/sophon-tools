@@ -292,6 +292,31 @@ QWEN35_4B_128K_ARTIFACTS = (
      19_989_343, "8439b77c1caca73b57280e363c83b334"),
 )
 
+MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
+MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
+MINICPMV47_128K_ARTIFACTS = (
+    ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
+     19_104_636_928, "acbcbc718739415aa0834c7ca7b9fb08"),
+    ("embed_w8.bin",
+     516_139_584, "a0c3d4daa9853a0f2d3f4f6c56fd65ba"),
+    ("model-manifest.json",
+     2_361, "933aa0f36ad4fa32d5f441753f9c2991"),
+    ("config/config.json",
+     42_143, "f97865c3534a1eae6885aaeab9214f31"),
+    ("config/generation_config.json",
+     188, "cc0d71558e77e376c4f21daef7a9f701"),
+    ("config/preprocessor_config.json",
+     149, "f8a5f5a2cc1ef5a79c4773f6983cee85"),
+    ("config/processor_config.json",
+     3, "8a80554c91d9fca8acb82f023de02f11"),
+    ("config/chat_template.jinja",
+     7_249, "4435cfb08cbd098461e731d0b5ef708d"),
+    ("config/tokenizer_config.json",
+     1_623, "bbd531d0ace5ce96749540d3ec07b5e8"),
+    ("config/tokenizer.json",
+     20_001_935, "515fd7c1505d6f483ef4a313476a8918"),
+)
+
 
 #: What a catalogue entry needs on disk before it counts as installed, beyond
 #: the bmodel the scanner already requires. Keyed by catalogue id; a path is
@@ -310,6 +335,7 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
     QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
     QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
+    MINICPMV47_128K_ID: tuple(path for path, _, _ in MINICPMV47_128K_ARTIFACTS),
     FIRERED_ASR2_ID: ("cmvn.ark", "dict.txt"),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
@@ -437,6 +463,26 @@ CATALOG: list[dict] = [
         ],
         "required_files": list(REQUIRED_FILES[QWEN35_4B_128K_ID]),
         "size_bytes": sum(size for _, size, _ in QWEN35_4B_128K_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 131072,
+        "prefix_cache": True,
+    },
+    {
+        "id": MINICPMV47_128K_ID,
+        "kind": "chat",
+        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, 4x/16x 视觉)",
+        # 35B-A3B MoE VLM (40L = 30 GDN + 10 FA, 256 experts top-8, SigLIP 4x/16x
+        # static ViT, zero-torch frontend, MYS-3460): 19.75 GiB load ION, 47.3 tok/s
+        # short decode (3.64x vs dynamic baseline), 787 tok/s 4K prefill, 64K NIAH 5/5.
+        "dfss": MINICPMV47_128K_PREFIX + MINICPMV47_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": MINICPMV47_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in MINICPMV47_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[MINICPMV47_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in MINICPMV47_128K_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,

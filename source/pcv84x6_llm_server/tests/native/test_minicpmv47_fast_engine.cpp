@@ -1,0 +1,550 @@
+// Host-side unit tests for MiniCPM-V-4.7-35B-A3B 4-core static fused engine (cv_mc47_*).
+// Verifies 101-net discovery, single-burst 12-launch zero-mid-sync decode, batched static
+// prefill (GDN + causal FA + 18-IO 4x MoE + row gather + res add), static multi-bucket
+// 16x/4x ViT row-by-row padding & masks, lazy KV growth + NaN immunity, multi-slot
+// concurrent sessions, Host-RAM snapshot/restore, and zero ION leaks.
+
+#include "fake_bm.h"
+#include "minicpmv47_fast_engine.h"
+#include "qwen4_cpu_ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace cv84x6::q4cpu;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define CHECK(cond, msg)                                                           \
+  do {                                                                             \
+    if (cond) {                                                                    \
+      ++g_pass;                                                                    \
+    } else {                                                                       \
+      ++g_fail;                                                                    \
+      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg);         \
+    }                                                                              \
+  } while (0)
+
+struct FakeNetHolder {
+  struct MultiStageBuf {
+    std::vector<bm_stage_info_t> stages;
+    std::vector<std::vector<bm_shape_t>> in_shapes;
+    std::vector<std::vector<bm_shape_t>> out_shapes;
+  };
+  std::vector<std::unique_ptr<fake_bm::FakeNet>> owned;
+  std::vector<std::unique_ptr<MultiStageBuf>> ms_owned;
+  std::vector<std::string> coeff_paths;
+
+  void add(const std::string& name,
+           const std::vector<std::vector<int>>& in_shapes,
+           const std::vector<bm_data_type_t>& in_dtypes,
+           const std::vector<std::vector<int>>& out_shapes,
+           const std::vector<bm_data_type_t>& out_dtypes) {
+    add_multi(name, {in_shapes}, in_dtypes, {out_shapes}, out_dtypes);
+  }
+
+  void add_multi(const std::string& name,
+                 const std::vector<std::vector<std::vector<int>>>& stage_in_shapes,
+                 const std::vector<bm_data_type_t>& in_dtypes,
+                 const std::vector<std::vector<std::vector<int>>>& stage_out_shapes,
+                 const std::vector<bm_data_type_t>& out_dtypes) {
+    auto n = std::make_unique<fake_bm::FakeNet>();
+    auto ms = std::make_unique<MultiStageBuf>();
+    n->name = name;
+    n->in_dt = in_dtypes;
+    n->out_dt = out_dtypes;
+    const size_t nst = stage_in_shapes.size();
+    ms->stages.resize(nst);
+    ms->in_shapes.resize(nst);
+    ms->out_shapes.resize(nst);
+    for (size_t s = 0; s < nst; ++s) {
+      ms->in_shapes[s].resize(stage_in_shapes[s].size());
+      for (size_t i = 0; i < stage_in_shapes[s].size(); ++i) {
+        ms->in_shapes[s][i].num_dims = static_cast<int>(stage_in_shapes[s][i].size());
+        for (size_t d = 0; d < stage_in_shapes[s][i].size(); ++d)
+          ms->in_shapes[s][i].dims[d] = stage_in_shapes[s][i][d];
+      }
+      ms->out_shapes[s].resize(stage_out_shapes[s].size());
+      for (size_t i = 0; i < stage_out_shapes[s].size(); ++i) {
+        ms->out_shapes[s][i].num_dims = static_cast<int>(stage_out_shapes[s][i].size());
+        for (size_t d = 0; d < stage_out_shapes[s][i].size(); ++d)
+          ms->out_shapes[s][i].dims[d] = stage_out_shapes[s][i][d];
+      }
+      ms->stages[s].input_shapes = ms->in_shapes[s].data();
+      ms->stages[s].output_shapes = ms->out_shapes[s].data();
+    }
+    n->info.name = n->name.c_str();
+    n->info.input_num = static_cast<int>(in_dtypes.size());
+    n->info.output_num = static_cast<int>(out_dtypes.size());
+    n->info.stage_num = static_cast<int>(nst);
+    n->info.input_dtypes = n->in_dt.data();
+    n->info.output_dtypes = n->out_dt.data();
+    n->info.stages = ms->stages.data();
+    fake_bm::nets.push_back(n.get());
+    owned.push_back(std::move(n));
+    ms_owned.push_back(std::move(ms));
+  }
+
+  ~FakeNetHolder() {
+    fake_bm::nets.clear();
+    fake_bm::coeff_infos.clear();
+  }
+};
+
+void write_synthetic_embed_w8(const std::string& path, uint32_t vocab_size) {
+  EmbedW8Header hdr{};
+  hdr.magic = kEmbedW8Magic;
+  hdr.version = kEmbedW8Version;
+  hdr.vocab_size = vocab_size;
+  hdr.hidden_size = 2048;
+  hdr.group_size = 128;
+  hdr.row_stride = 2048 + 32;
+  hdr.data_offset = kEmbedW8HeaderBytes;
+  std::ofstream f(path, std::ios::binary);
+  f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+  std::vector<uint8_t> row(hdr.row_stride, 0);
+  // Set fp16 scale=1.0 (0x3C00) for all 16 groups
+  const uint16_t one_f16 = 0x3C00u;
+  for (int g = 0; g < 16; ++g) std::memcpy(row.data() + 2048 + g * 2, &one_f16, 2);
+  for (uint32_t v = 0; v < vocab_size; ++v) {
+    row[0] = static_cast<uint8_t>(static_cast<int8_t>((v % 120) + 1));
+    f.write(reinterpret_cast<const char*>(row.data()), static_cast<std::streamsize>(row.size()));
+  }
+}
+
+void populate_101_minicpmv47_nets(FakeNetHolder& h, std::vector<bm_device_mem_t>& coeff_mems) {
+  const std::vector<int> wins = {64, 256, 1024, 4096};
+  const std::vector<int> pf_lens = {4, 16, 64};
+  const std::vector<int> gdn_lens = {4, 16, 64};
+  const std::vector<std::pair<int, int>> fa_cfgs = {{4, 256}, {16, 256}, {64, 256}, {64, 4096}};
+  const std::vector<int> exp_lens = {16, 32, 64};
+  const std::vector<int> rg_lens = {512, 1024};
+  const std::vector<int> vit_buckets = {512, 256};
+
+  // Shift head (7 in, 5 out)
+  h.add("minicpmv47_shift_head",
+        {{1, 1, 2048}, {3, 4, 8192}, {1, 32, 128, 128}, {1, 32, 128, 128}, {1, 32, 128, 128},
+         {1, 1, 1, 64}, {1, 1, 1, 64}},
+        std::vector<bm_data_type_t>(7, BM_BFLOAT16),
+        {{1, 1, 2048}, {3, 4, 8192}, {1, 1, 8192}, {1, 1, 2, 256}, {1, 1, 2, 256}},
+        std::vector<bm_data_type_t>(5, BM_BFLOAT16));
+
+  // Shift stages 0..8 (11 in, 5 out, multi-window)
+  for (int s = 0; s < 9; ++s) {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (int w : wins) {
+      sins.push_back({{1, 1, 2048}, {1, 1, 8192}, {1, w, 2, 256}, {1, w, 2, 256}, {1, 1, 1, w},
+                      {3, 4, 8192}, {1, 32, 128, 128}, {1, 32, 128, 128}, {1, 32, 128, 128},
+                      {1, 1, 1, 64}, {1, 1, 1, 64}});
+      souts.push_back({{1, 1, 2048}, {3, 4, 8192}, {1, 1, 8192}, {1, 1, 2, 256}, {1, 1, 2, 256}});
+    }
+    h.add_multi("minicpmv47_shift_stage_" + std::to_string(s), sins,
+                std::vector<bm_data_type_t>(11, BM_BFLOAT16), souts,
+                std::vector<bm_data_type_t>(5, BM_BFLOAT16));
+  }
+
+  // Shift tail (5 in, 1 out, multi-window)
+  {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (int w : wins) {
+      sins.push_back({{1, 1, 2048}, {1, 1, 8192}, {1, w, 2, 256}, {1, w, 2, 256}, {1, 1, 1, w}});
+      souts.push_back({{1, 1, 2048}});
+    }
+    h.add_multi("minicpmv47_shift_tail", sins, std::vector<bm_data_type_t>(5, BM_BFLOAT16),
+                souts, {BM_BFLOAT16});
+  }
+
+  // LM head (4x62080 + am_val f32 + am_idx i32)
+  h.add("minicpmv47_lm_head", {{1, 1, 2048}}, {BM_BFLOAT16},
+        {{1, 62080}, {1, 62080}, {1, 62080}, {1, 62080}, {1, 4}, {1, 4}},
+        {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
+
+  // 80 Prefill per-layer nets (`pf_L{0..39}_{pre,mid}`)
+  for (int lid = 0; lid < 40; ++lid) {
+    const bool is_fa = ((lid % 4) == 3);
+    std::vector<std::vector<std::vector<int>>> pin, pout, min, mout;
+    for (int L : pf_lens) {
+      if (is_fa) {
+        pin.push_back({{1, L, 2048}, {1, L, 1, 64}, {1, L, 1, 64}});
+        pout.push_back({{1, L, 16, 256}, {1, L, 2, 256}, {1, L, 2, 256}, {1, L, 4096}});
+        min.push_back({{1, L, 2048}, {1, L, 4096}, {1, L, 4096}});
+      } else {
+        pin.push_back({{1, L, 2048}, {1, 4, 8192}});
+        pout.push_back({{1, L, 16, 128}, {1, L, 16, 128}, {1, L, 32, 128}, {1, L, 32},
+                        {1, L, 32}, {1, L, 4096}, {1, 4, 8192}});
+        min.push_back({{1, L, 2048}, {1, L, 32, 128}, {1, L, 4096}});
+      }
+      mout.push_back({{1, L, 2048}, {1, L, 2048}, {1, L, 8}, {1, L, 8}});
+    }
+    h.add_multi("minicpmv47_pf_L" + std::to_string(lid) + "_pre", pin,
+                std::vector<bm_data_type_t>(is_fa ? 3 : 2, BM_BFLOAT16), pout,
+                std::vector<bm_data_type_t>(is_fa ? 4 : 7, BM_BFLOAT16));
+    h.add_multi("minicpmv47_pf_L" + std::to_string(lid) + "_mid", min,
+                std::vector<bm_data_type_t>(3, BM_BFLOAT16), mout,
+                {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32});
+  }
+
+  // Shared weight-free helpers
+  {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (int L : gdn_lens) {
+      const int C = (L <= 16) ? L : 64;
+      const int steps = (C == 4) ? 2 : (C == 16 ? 4 : 6);
+      sins.push_back({{1, L, 16, 128}, {1, L, 16, 128}, {1, L, 32, 128}, {1, L, 32}, {1, L, 32},
+                      {1, 32, 128, 128}, {C, C}, {C, C}, {steps, C, C}, {C, C}});
+      souts.push_back({{1, L, 32, 128}, {1, 32, 128, 128}});
+    }
+    h.add_multi("minicpmv47_pf_gdn", sins, std::vector<bm_data_type_t>(10, BM_BFLOAT16),
+                souts, {BM_BFLOAT16, BM_BFLOAT16});
+  }
+  {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (int L : pf_lens) {
+      sins.push_back({{1, L, 2048}, {1, L, 2048}});
+      souts.push_back({{1, L, 2048}});
+    }
+    h.add_multi("minicpmv47_pf_res_add", sins, {BM_BFLOAT16, BM_BFLOAT16}, souts, {BM_BFLOAT16});
+  }
+  {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (auto cfg : fa_cfgs) {
+      sins.push_back({{1, cfg.first, 16, 256}, {1, cfg.second, 2, 256}, {1, cfg.second, 2, 256},
+                      {1, 1, cfg.first, cfg.second}});
+      souts.push_back({{1, cfg.first, 4096}});
+    }
+    h.add_multi("minicpmv47_pf_fa", sins, std::vector<bm_data_type_t>(4, BM_BFLOAT16),
+                souts, {BM_BFLOAT16});
+  }
+  for (int cnt : {1, 2, 4}) {
+    std::string suffix = (cnt == 1) ? "" : ("_" + std::to_string(cnt) + "x");
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    std::vector<bm_data_type_t> idt = {BM_BFLOAT16};
+    for (int k = 0; k < cnt; ++k) {
+      idt.push_back(BM_UINT8);
+      idt.push_back(BM_UINT8);
+      idt.push_back(BM_UINT8);
+      idt.push_back(BM_BFLOAT16);
+    }
+    for (int M : exp_lens) {
+      std::vector<std::vector<int>> st_in = {{cnt, M, 2048}};
+      for (int k = 0; k < cnt; ++k) {
+        st_in.push_back({512, 1024});
+        st_in.push_back({512, 1024});
+        st_in.push_back({2048, 256});
+        st_in.push_back({3, 16384});
+      }
+      sins.push_back(st_in);
+      souts.push_back({{cnt, M, 2048}});
+    }
+    h.add_multi("minicpmv47_pf_expert_mlp" + suffix, sins, idt, souts, {BM_BFLOAT16});
+  }
+  {
+    std::vector<std::vector<std::vector<int>>> sins, souts;
+    for (int R : rg_lens) {
+      sins.push_back({{64, 2048}, {R}});
+      souts.push_back({{R, 2048}});
+    }
+    h.add_multi("minicpmv47_pf_row_gather", sins, {BM_BFLOAT16, BM_INT32}, souts, {BM_BFLOAT16});
+  }
+
+  // ViT 16x & 4x
+  {
+    std::vector<std::vector<std::vector<int>>> sins16, souts16, sins4, souts4;
+    for (int N : vit_buckets) {
+      sins16.push_back({{1, 3, 14, N * 14}, {N}, {N / 4}, {1, 1, 1, N}, {N}, {1, 1, 1, N / 4}});
+      souts16.push_back({{N / 16, 2048}});
+      sins4.push_back({{1, 3, 14, N * 14}, {N}, {N}, {1, 1, 1, N}});
+      souts4.push_back({{N / 4, 2048}});
+    }
+    h.add_multi("minicpmv47_vit_16x", sins16,
+                {BM_BFLOAT16, BM_INT32, BM_INT32, BM_FLOAT32, BM_INT32, BM_FLOAT32},
+                souts16, {BM_BFLOAT16});
+    h.add_multi("minicpmv47_vit_4x", sins4,
+                {BM_BFLOAT16, BM_INT32, BM_INT32, BM_FLOAT32},
+                souts4, {BM_BFLOAT16});
+  }
+
+  // Register shared dummy expert coeff buffers (256 experts: scales are 4 MiB each)
+  bm_handle_t dummy_dev = nullptr;
+  bm_dev_request(&dummy_dev, 0);
+  bm_device_mem_t dummy_scale{};
+  bm_malloc_device_byte(dummy_dev, &dummy_scale, 256u * 8192u * 2u);
+  coeff_mems.push_back(dummy_scale);
+  bm_dev_free(dummy_dev);
+
+  auto add_coeffs = [&](const std::string& net_name, int n_layers) {
+    std::vector<bm_coeff_info_t>& vec = fake_bm::coeff_infos[net_name];
+    const uint64_t dummy_w_addr = 0x100000000ULL;
+    auto push_c = [&](const char* p, bm_device_mem_t mem) {
+      bm_coeff_info_t c{};
+      std::strncpy(c.path, p, sizeof(c.path) - 1);
+      c.device_mem = mem;
+      vec.push_back(c);
+    };
+    for (int l = 0; l < n_layers; ++l) {
+      push_c("tpu.Mlp.1", bm_mem_from_device(dummy_w_addr, 256u * 512u * 1024u));
+      push_c("tpu.Mlp.2", dummy_scale);
+      push_c("tpu.Mlp.5", bm_mem_from_device(dummy_w_addr, 256u * 512u * 1024u));
+      push_c("tpu.Mlp.6", dummy_scale);
+      push_c("tpu.Mlp.9", bm_mem_from_device(dummy_w_addr, 256u * 2048u * 256u));
+      push_c("tpu.Mlp.10", dummy_scale);
+    }
+  };
+  add_coeffs("minicpmv47_shift_head", 3);
+  for (int s = 0; s < 9; ++s) add_coeffs("minicpmv47_shift_stage_" + std::to_string(s), 4);
+  add_coeffs("minicpmv47_shift_tail", 1);
+}
+
+void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
+  char tmpl[] = "/tmp/mc47_ut_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for mc47 test");
+  if (!tdir) return;
+  const std::string dir(tdir);
+  const std::string emb_path = dir + "/embed_w8.bin";
+  const std::string bm_path = dir + "/minicpm.bmodel";
+  write_synthetic_embed_w8(emb_path, 4096);
+  {
+    std::ofstream f(bm_path);
+    f << "stub";
+  }
+
+  ::setenv("CV_MC47_PACKED_SCALES", "host", 1);
+  fake_bm::reset();
+  FakeNetHolder nets;
+  std::vector<bm_device_mem_t> coeff_mems;
+  populate_101_minicpmv47_nets(nets, coeff_mems);
+
+  // Hook launches to verify exact decode burst, ViT row-by-row padding, and deterministic ArgMax
+  int decode_burst_launches = 0;
+  bool vit16_checked = false;
+  bool vit4_checked = false;
+  bool kv_nan_free_checked = false;
+  auto dev_write_any = [](unsigned long long addr, const void* src, size_t len) {
+    fake_bm::device_write(addr, static_cast<const unsigned char*>(src), len);
+  };
+  auto dev_read_any = [](unsigned long long addr, void* dst, size_t len) {
+    void* p = fake_bm::host_ptr(addr);
+    if (p) std::memcpy(dst, p, len);
+  };
+  fake_bm::on_launch = [&](const char* name, const bm_tensor_t* ins, int in_n,
+                           const bm_tensor_t* outs, int out_n) {
+    (void)in_n;
+    (void)out_n;
+    if (std::strcmp(name, "minicpmv47_lm_head") == 0) {
+      // Return deterministic argmax: chunk 0 index 123 (token 123)
+      float vals[4] = {9.5f, 1.0f, 2.0f, -1.0f};
+      int32_t idxs[4] = {123, 5, 6, 7};
+      dev_write_any(outs[4].device_mem.u.device.device_addr, vals, sizeof(vals));
+      dev_write_any(outs[5].device_mem.u.device.device_addr, idxs, sizeof(idxs));
+      // Also write logit[77] = 15.0 in chunk 0 for full-logits path verification
+      uint16_t high = f32_to_bf16(15.0f);
+      dev_write_any(outs[0].device_mem.u.device.device_addr + 77u * 2u, &high, 2);
+    } else if (std::strcmp(name, "minicpmv47_pf_L0_mid") == 0 ||
+               std::strncmp(name, "minicpmv47_pf_L", 15) == 0) {
+      if (std::strstr(name, "_mid") != nullptr) {
+        const int L = outs[2].shape.dims[1];
+        std::vector<uint16_t> idxs(static_cast<size_t>(L) * 8u, f32_to_bf16(0.0f));
+        std::vector<float> ws(static_cast<size_t>(L) * 8u, 0.125f);
+        for (int t = 0; t < L; ++t) {
+          for (int k = 0; k < 8; ++k) idxs[static_cast<size_t>(t) * 8u + k] = f32_to_bf16(float(k));
+        }
+        dev_write_any(outs[2].device_mem.u.device.device_addr, idxs.data(), idxs.size() * 2u);
+        dev_write_any(outs[3].device_mem.u.device.device_addr, ws.data(), ws.size() * 4u);
+      }
+    } else if (std::strcmp(name, "minicpmv47_vit_16x") == 0) {
+      // Verify bucket=256 selected for valid_patches=160 and row-by-row pixel padding!
+      const int N = ins[1].shape.dims[0];
+      CHECK(N == 256, "vit_16x selects bucket N=256 for valid_patches=160");
+      std::vector<uint16_t> pix(static_cast<size_t>(3 * 14) * static_cast<size_t>(N * 14));
+      dev_read_any(ins[0].device_mem.u.device.device_addr, pix.data(), pix.size() * 2u);
+      CHECK(pix[0] == f32_to_bf16(1.0f), "vit_16x ch0 valid pixel preserved");
+      CHECK(pix[160 * 14] == 0u, "vit_16x ch0 pad column zeroed");
+      CHECK(pix[static_cast<size_t>(14) * static_cast<size_t>(N * 14)] == f32_to_bf16(2.0f),
+            "vit_16x ch1 aligned without bleed");
+      CHECK(pix[static_cast<size_t>(28) * static_cast<size_t>(N * 14)] == f32_to_bf16(3.0f),
+            "vit_16x ch2 aligned without bleed");
+      std::vector<float> mpre(static_cast<size_t>(N));
+      std::vector<float> mpost(static_cast<size_t>(N / 4));
+      dev_read_any(ins[3].device_mem.u.device.device_addr, mpre.data(), mpre.size() * 4u);
+      dev_read_any(ins[5].device_mem.u.device.device_addr, mpost.data(), mpost.size() * 4u);
+      CHECK(mpre[0] == 0.0f && mpre[159] == 0.0f && mpre[160] == -10000.0f && mpre[255] == -10000.0f,
+            "vit_16x mask_pre valid/pad boundary exact");
+      CHECK(mpost[0] == 0.0f && mpost[39] == 0.0f && mpost[40] == -10000.0f && mpost[63] == -10000.0f,
+            "vit_16x mask_post valid/pad boundary exact");
+      std::vector<uint16_t> out_bf(static_cast<size_t>(N / 16) * 2048u, f32_to_bf16(4.5f));
+      dev_write_any(outs[0].device_mem.u.device.device_addr, out_bf.data(), out_bf.size() * 2u);
+      vit16_checked = true;
+    } else if (std::strcmp(name, "minicpmv47_vit_4x") == 0) {
+      const int N = ins[1].shape.dims[0];
+      CHECK(N == 256, "vit_4x selects bucket N=256 for valid_patches=64");
+      std::vector<uint16_t> out_bf(static_cast<size_t>(N / 4) * 2048u, f32_to_bf16(7.25f));
+      dev_write_any(outs[0].device_mem.u.device.device_addr, out_bf.data(), out_bf.size() * 2u);
+      vit4_checked = true;
+    } else if (std::strcmp(name, "minicpmv47_shift_tail") == 0) {
+      const int win = ins[2].shape.dims[1];
+      if (win >= 64) {
+        uint16_t tail_word = 0x7FC0u;
+        dev_read_any(ins[2].device_mem.u.device.device_addr + static_cast<size_t>(win - 1) * 1024u,
+                     &tail_word, 2);
+        CHECK(tail_word == 0u, "shift_tail unpopulated KV tail is strictly zeroed (NaN-proof)");
+        kv_nan_free_checked = true;
+      }
+    }
+    ++decode_burst_launches;
+  };
+
+  void* h = cv_mc47_open(bm_path.c_str(), 0, 248044, 4096);
+  CHECK(h != nullptr, "cv_mc47_open succeeds on 101-net fixture");
+  if (!h) return;
+  CHECK(cv_mc47_net_count(h) == 101, "101 networks loaded");
+  CHECK(cv_mc47_vit_max_patches(h) == 512, "vit_max_patches discovered = 512");
+  CHECK(cv_mc47_length(h) == 0 && cv_mc47_max_pos(h) == -1, "post-warmup state cleanly reset");
+
+  // 1) Single-burst Decode test: exactly 12 launches & 1 sync!
+  fake_bm::launches.clear();
+  const int syncs_before = fake_bm::syncs;
+  decode_burst_launches = 0;
+  int32_t tok0 = 10;
+  int next_tok = -1;
+  CHECK(cv_mc47_append(h, &tok0, 1, nullptr, nullptr, nullptr, 0, &next_tok, nullptr),
+        "single-token decode succeeds");
+  CHECK(next_tok == 123, "single-token decode returns TPU ArgMax token 123");
+  CHECK(decode_burst_launches == 12, "single-token decode executes exact 12-launch burst");
+  CHECK(fake_bm::syncs - syncs_before == 1, "single-token decode has ZERO mid-token syncs (1 sync total)");
+  CHECK(cv_mc47_length(h) == 1 && cv_mc47_max_pos(h) == 0, "length=1, max_pos=0 after 1st decode");
+  CHECK(kv_nan_free_checked, "KV NaN-free tail check executed");
+
+  // 2) Full logits path returns vocab_size logits and ignores padded tail
+  std::vector<float> logits(4096, 0.0f);
+  CHECK(cv_mc47_append(h, &tok0, 1, nullptr, nullptr, nullptr, 0, &next_tok, logits.data()),
+        "decode with full logits output succeeds");
+  CHECK(next_tok == 77 && std::fabs(logits[77] - 15.0f) < 0.1f, "full logits argmax finds token 77");
+
+  // 3) Static multi-bucket ViT 16x & 4x tests
+  {
+    const int vp16 = 160;
+    std::vector<float> pix(size_t(3 * 14) * size_t(vp16 * 14), 0.0f);
+    for (int r = 0; r < 14; ++r) {
+      std::fill(&pix[size_t(0 * 14 + r) * (vp16 * 14)], &pix[size_t(0 * 14 + r + 1) * (vp16 * 14)], 1.0f);
+      std::fill(&pix[size_t(1 * 14 + r) * (vp16 * 14)], &pix[size_t(1 * 14 + r + 1) * (vp16 * 14)], 2.0f);
+      std::fill(&pix[size_t(2 * 14 + r) * (vp16 * 14)], &pix[size_t(2 * 14 + r + 1) * (vp16 * 14)], 3.0f);
+    }
+    std::vector<int32_t> pos(vp16, 0), reo(vp16 / 4, 0), win(vp16, 0);
+    for (int i = 0; i < vp16; ++i) win[i] = i;
+    for (int i = 0; i < vp16 / 4; ++i) reo[i] = i;
+    std::vector<float> out16(size_t(vp16 / 16) * 2048, 0.0f);
+    CHECK(cv_mc47_vit_forward(h, 16, vp16, pix.data(), pos.data(), reo.data(), win.data(), out16.data()),
+          "cv_mc47_vit_forward 16x succeeds");
+    CHECK(vit16_checked && std::fabs(out16[0] - 4.5f) < 1e-3f, "vit_16x output unpacked accurately");
+
+    const int vp4 = 64;
+    std::vector<float> pix4(size_t(3 * 14) * size_t(vp4 * 14), 1.0f);
+    std::vector<int32_t> pos4(vp4, 0), reo4(vp4, 0);
+    for (int i = 0; i < vp4; ++i) reo4[i] = i;
+    std::vector<float> out4(size_t(vp4 / 4) * 2048, 0.0f);
+    CHECK(cv_mc47_vit_forward(h, 4, vp4, pix4.data(), pos4.data(), reo4.data(), nullptr, out4.data()),
+          "cv_mc47_vit_forward 4x succeeds");
+    CHECK(vit4_checked && std::fabs(out4[0] - 7.25f) < 1e-3f, "vit_4x output unpacked accurately");
+  }
+
+  // 4) Multimodal batched prefill (21 tokens -> 16 batched + 4 batched + 1 decode) with 3D pos3 & image splice
+  CHECK(cv_mc47_reset(h), "reset succeeds");
+  {
+    const int n = 21;
+    std::vector<int32_t> ids(n, 42);
+    std::vector<int32_t> pos3(3 * n);
+    std::vector<int32_t> img_idx(n, -1);
+    for (int i = 0; i < n; ++i) {
+      pos3[0 * n + i] = i;
+      pos3[1 * n + i] = i + (i >= 5 && i < 15 ? 3 : 0);
+      pos3[2 * n + i] = i + (i >= 5 && i < 15 ? 4 : 0);
+      if (i >= 5 && i < 15) img_idx[i] = i - 5;
+    }
+    pos3[0 * n + n - 1] = 30;
+    pos3[1 * n + n - 1] = 30;
+    pos3[2 * n + n - 1] = 30;
+    std::vector<float> img_embs(10 * 2048, 0.5f);
+    CHECK(cv_mc47_append(h, ids.data(), n, pos3.data(), img_idx.data(), img_embs.data(), 10, &next_tok, nullptr),
+          "multimodal 21-token prefill with 3D pos3 + image splice succeeds");
+    CHECK(cv_mc47_length(h) == 21 && cv_mc47_max_pos(h) == 30, "length=21, max_pos=30 after multimodal prefill");
+    // Next decode token without pos3 must resume at max_pos + 1 = 31!
+    CHECK(cv_mc47_append(h, &tok0, 1, nullptr, nullptr, nullptr, 0, &next_tok, nullptr),
+          "post-multimodal decode succeeds");
+    CHECK(cv_mc47_length(h) == 22 && cv_mc47_max_pos(h) == 31, "post-multimodal decode advances max_pos to 31");
+  }
+
+  // 5) Host-RAM prefix-cache snapshot & restore
+  {
+    const size_t sz = cv_mc47_snapshot_size(h);
+    CHECK(sz > 30u * 1024u * 1024u, "snapshot size covers conv + 30 rec + 10 FA KV caches");
+    std::vector<uint8_t> snap(sz);
+    size_t written = 0;
+    CHECK(cv_mc47_snapshot_save(h, snap.data(), snap.size(), &written) && written == sz,
+          "snapshot save succeeds");
+    CHECK(cv_mc47_reset(h) && cv_mc47_length(h) == 0 && cv_mc47_max_pos(h) == -1, "reset clears length/max_pos");
+    CHECK(cv_mc47_snapshot_restore(h, snap.data(), written), "snapshot restore succeeds");
+    CHECK(cv_mc47_length(h) == 22 && cv_mc47_max_pos(h) == 31, "snapshot restore recovers exact length & max_pos");
+  }
+
+  // 6) Multi-slot concurrent zero-copy ION sessions (4 slots, zero crosstalk)
+  {
+    int slots[4]{};
+    for (int i = 0; i < 4; ++i) {
+      slots[i] = cv_mc47_session_create(h);
+      CHECK(slots[i] > 0, "cv_mc47_session_create allocates positive slot id");
+    }
+    for (int i = 0; i < 4; ++i) {
+      CHECK(cv_mc47_session_select(h, slots[i]), "select slot");
+      std::vector<int32_t> ids(size_t(4 + i), 10 + i);
+      CHECK(cv_mc47_append(h, ids.data(), static_cast<int>(ids.size()), nullptr, nullptr, nullptr, 0, &next_tok, nullptr),
+            "prefill in concurrent slot");
+    }
+    for (int i = 0; i < 4; ++i) {
+      CHECK(cv_mc47_session_select(h, slots[i]), "re-select slot");
+      CHECK(cv_mc47_length(h) == 4 + i && cv_mc47_max_pos(h) == 3 + i,
+            "concurrent slot retains independent length & max_pos (zero crosstalk)");
+    }
+    for (int i = 0; i < 4; ++i) {
+      CHECK(cv_mc47_session_destroy(h, slots[i]), "destroy concurrent slot");
+    }
+    CHECK(cv_mc47_session_select(h, 0), "slot 0 still intact");
+    CHECK(cv_mc47_length(h) == 22, "slot 0 preserved across multi-slot ops");
+  }
+
+  fake_bm::on_launch = nullptr;
+  cv_mc47_close(h);
+
+  // Free test-owned dummy coeff mem
+  {
+    bm_handle_t dummy_dev = nullptr;
+    bm_dev_request(&dummy_dev, 0);
+    for (auto& m : coeff_mems) bm_free_device(dummy_dev, m);
+    bm_dev_free(dummy_dev);
+  }
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+        "cv_mc47_close releases 100% of ION allocations and mmaps");
+
+  ::unlink(emb_path.c_str());
+  ::unlink(bm_path.c_str());
+  ::rmdir(dir.c_str());
+}
+
+}  // namespace
+
+int main() {
+  test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot();
+  std::printf("test_minicpmv47_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
+  return g_fail == 0 ? 0 : 1;
+}

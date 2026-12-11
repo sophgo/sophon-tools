@@ -139,6 +139,10 @@ def build_backend(
                 lib_path=lib_path,
                 dev_id=dev_id,
             )
+        from .minicpmv47.layout import volume_manifest as minicpmv47_manifest
+        if minicpmv47_manifest(model_path):
+            from .minicpmv47.backend import MiniCPMV47Backend
+            return MiniCPMV47Backend(model_path, model_id, lib_path, dev_id)
         from .qwen4.layout import volume_manifest
         if volume_manifest(model_path):
             # Only this worker imports the optional ARM64 CPU runtime.
