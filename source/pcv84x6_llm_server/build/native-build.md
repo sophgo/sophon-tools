@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## Qwen4 长文 QSA 解码第一+二档优化与 HTTP(SSE) 差异修复同步（4b83bfd6，未发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`4b83bfd6389b27b2b0795ec54b70d2d6ca137631` 的完整 `native/` 目录，
+子树为 `e91c2579995d8d812839a51790df4c33ca71df5f`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `0fc79cbee0df97a085f6158183b638ca1a537dde7e5715ef7eb846ed204c6416`（1693280 字节）。
+
+同步 MYS-3447 优化（修复 `worker.py` `decode_tps` `N/(N-1)` 虚高口径、HTTP(SSE) 发送与下一步推理流水重叠、`invalidate_qsa_slot_cache` 早退、Prefill `+256` headroom 与滑窗 256 行清零根除整 2 的幂 Step-0 ION 扩容毛刺、NEON BF16 双阈值 `fast_top_k_sorted_bf16`、适配 Tier-2 4 核 BF16 `qsa_score` 与 `N=1` `qsa_group` 且向后兼容 P1 141 网与 32 GB Host-RAM 回退）；保留全部既有 C 导出入口（115 个 `cv_/llm_/aux_/vl_` 符号与 v0.6.54 零差异）；宿主机 5 套原生 C++ 单测（`test_qwen4_fast_engine` 659/659 + ASan/UBSan 全通过）、Python `pytest`（含 `test_sophon_tools_build.py`）与 10160 四层实测 / 384 MiB NaN 投毒 9/9 NIAH / 7/7 25 步位级对拍全通过。
+
 ## v0.6.54 Qwen4 P1 ION-KV 稳定性加固（5671c3e4，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
