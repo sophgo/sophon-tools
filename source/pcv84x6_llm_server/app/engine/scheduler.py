@@ -155,6 +155,20 @@ def clamp_decode_quantum(value: object) -> int:
     return max(1, min(MAX_DECODE_QUANTUM, n))
 
 
+def is_host_prefix_cache(backend) -> bool:
+    """True when prefix-cache snapshots live in Host RAM rather than NPU ION.
+
+    Qwen4 backends serialize snapshots into host buffers bounded by
+    ``backend.host_cache_cap`` (computed from Linux ``MemAvailable``) and hold
+    0 bytes of NPU ION memory. NPU-backed engines (Qwen3.5/3.6) leave
+    ``host_cache_cap`` unset and share the model's NPU ``mem_limit`` budget.
+    """
+    return (
+        getattr(backend, "host_cache_cap", None) is not None
+        and getattr(backend, "snapshot_store", None) is None
+    )
+
+
 class Scheduler:
     """Drives many sessions over one set of weights."""
 
@@ -368,12 +382,18 @@ class Scheduler:
         self._make_cache_room(need)
         return True
 
+    @property
+    def _host_prefix_cache(self) -> bool:
+        return is_host_prefix_cache(self.backend)
+
     def _make_cache_room(self, need: int) -> None:
         """Evict cache entries until ``need`` bytes of reservations fit.
 
         One spelling of the invariant, used by both the admission path and the
         cache-insertion path -- they were two, and only one of them existed.
         """
+        if self._host_prefix_cache:
+            return
         budget = self.kv_budget_bytes
         if budget is None:
             return
@@ -422,6 +442,8 @@ class Scheduler:
         """
         if not self.prefix_cache.max_entries or not self.prefix_cache.max_bytes:
             return False
+        if self._host_prefix_cache:
+            return True
         budget = self.kv_budget_bytes
         if budget is None or not self._active:
             return True
@@ -435,6 +457,8 @@ class Scheduler:
 
     def _relieve(self, keep: object = None) -> bool:
         """An engine call ran out of NPU memory: drop one cache entry."""
+        if self._host_prefix_cache:
+            return False
         return self.prefix_cache.evict_one(exclude=keep)
 
     def used_bytes(self) -> int:
@@ -464,7 +488,7 @@ class Scheduler:
                 # that has not built its session yet: the fixed figure is the
                 # honest answer for what this session costs.
                 total += int(getattr(self.backend, "session_state_bytes", 0) or 0)
-        return total + int(self.prefix_cache.nbytes)
+        return total if self._host_prefix_cache else total + int(self.prefix_cache.nbytes)
 
     def stats(self) -> dict:
         avg_decode = (
@@ -513,7 +537,11 @@ class Scheduler:
             "avg_decode_tps": (1.0 / avg_decode) if avg_decode else 0.0,
             "cache": {
                 "entries": len(self.prefix_cache),
-                "location": getattr(getattr(self.backend, "snapshot_store", None), "kind", "n/a"),
+                "location": (
+                    "host"
+                    if self._host_prefix_cache
+                    else getattr(getattr(self.backend, "snapshot_store", None), "kind", "n/a")
+                ),
                 "enabled": bool(getattr(self.backend, "kv_snapshots_verified", True)),
                 "bytes": self.prefix_cache.nbytes,
                 "max_bytes": self.prefix_cache.max_bytes,
@@ -620,7 +648,12 @@ class Scheduler:
                 hit = None
             elif planner is not None:
                 req.snap_points = [p for p in planner(req.prompt_tokens) if p < req.prompt_len]
-                hit = self.prefix_cache.lookup(req.prompt_tokens[:-1])
+                if getattr(self.backend, "cache_prompt_logits", False):
+                    if req.prompt_len >= 8:
+                        req.snap_points.append(req.prompt_len)
+                    hit = self.prefix_cache.lookup(req.prompt_tokens)
+                else:
+                    hit = self.prefix_cache.lookup(req.prompt_tokens[:-1])
             else:
                 # A snapshot carrying the next token can resume an identical prompt
                 # immediately. Keep the later consumed-prefix snapshot for follow-ups.
@@ -780,7 +813,7 @@ class Scheduler:
             cacheable = getattr(self.backend, "kv_snapshots_verified", True)
             # Backends that snapshot during prefill have already done so; at
             # this point their state covers the generated tokens too.
-            if hasattr(self.backend, "snapshot_points"):
+            if hasattr(self.backend, "snapshot_points") and not getattr(self.backend, "cache_prompt_logits", False):
                 cacheable = False
             key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
             cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)
