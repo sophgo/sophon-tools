@@ -1,0 +1,2036 @@
+// Standalone Qwen3.5 Dense (9B / 4B) 128K 4-core static fused inference engine.
+//
+// Features:
+//  - Auto-discovers hidden_size (4096 for 9B, 2560 for 4B), vocab_size (248320),
+//    num_layers (32), static KV window ladder (256..131072 with +256 headroom),
+//    prefill buckets (4..2048), GDN Schur-Apply buckets (4..1024, C=32),
+//    causal & explicit-mask FA buckets, and optional dynamic 4-core BF16 ViT.
+//  - Half-layer shifted 4-core static Decode (`qwen35_shift_head`,
+//    `qwen35_shift_stage_{0..6}`, `qwen35_shift_tail`) + 4-core W4BF16
+//    `qwen35_lm_head` with 24-byte TPU ArgMax readback (and optional full logits).
+//  - CPU W8 grouped embedding (`embed_w8.bin`) with 32 GB board RAM safety
+//    (`CV_Q35F_EMBED_MEM=auto|mmap|ion|host`, default `auto` -> file-backed
+//    MAP_SHARED mmap on low-RAM boards so anonymous RSS = 0 B and ION = 0 B).
+//  - Zero-copy ION mmap I/O (WC + dsb for CPU->TPU inputs, Cached + invalidate
+//    for TPU->CPU outputs) & pure device ping-pong buffers between stages.
+//  - Lazy-growing ION-resident KV buckets with sliding hardware tail-row zeroing
+//    (`bm_memset_device_ext`), immune to 384 MiB 0x7FC0 ION NaN poisoning.
+//  - O10 multi-slot ION SessionSlots (<0.05 ms pointer swap, 0 B leak on destroy)
+//    and Host-RAM binary Snapshot/Restore for Prefix Cache.
+
+#include "qwen35_fast_engine.h"
+
+#include <bmruntime_interface.h>
+#include <bmlib_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace cv84x6 {
+namespace q35 {
+namespace {
+
+thread_local std::string g_last_err;
+
+void set_err(const std::string& msg) { g_last_err = msg; }
+
+inline void cpu_wc_barrier() {
+#if defined(__aarch64__)
+  asm volatile("dsb sy" ::: "memory");
+#else
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+}
+
+inline unsigned int align_4k(size_t n) {
+  if (n == 0) return 4096u;
+  return static_cast<unsigned int>((n + 4095u) & ~size_t(4095u));
+}
+
+inline bm_device_mem_t sub_mem(const bm_device_mem_t& base, size_t byte_off, size_t byte_len) {
+  return bm_mem_from_device(bm_mem_get_device_addr(base) + byte_off,
+                            static_cast<unsigned int>(byte_len));
+}
+
+inline size_t dtype_bytes(bm_data_type_t dt) {
+  switch (dt) {
+    case BM_FLOAT32:
+    case BM_INT32:
+    case BM_UINT32:
+      return 4;
+    case BM_FLOAT16:
+    case BM_BFLOAT16:
+    case BM_INT16:
+    case BM_UINT16:
+      return 2;
+    case BM_INT8:
+    case BM_UINT8:
+      return 1;
+    default:
+      return 2;
+  }
+}
+
+bool device_zero(bm_handle_t bm, const bm_device_mem_t& mem) {
+  if (mem.size == 0) return true;
+  uint32_t zero = 0;
+  return bm_memset_device_ext(bm, &zero, 1, mem) == BM_SUCCESS;
+}
+
+uint64_t proc_mem_available_bytes() {
+  std::ifstream ifs("/proc/meminfo");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("MemAvailable:", 0) == 0) {
+      unsigned long long kb = 0;
+      if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) {
+        return static_cast<uint64_t>(kb) * 1024ULL;
+      }
+    }
+  }
+  return 0;
+}
+
+std::string dirname_of(const std::string& path) {
+  auto pos = path.find_last_of('/');
+  return (pos == std::string::npos) ? "." : path.substr(0, pos);
+}
+
+// Page-aligned ION buffer with optional WC (no-cache) or Cached mmap.
+struct IonBuf {
+  bm_handle_t bm = nullptr;
+  bm_device_mem_t mem{};
+  size_t logical_bytes = 0;
+  void* mapped = nullptr;
+  bool cached = false;
+  bool allocated = false;
+
+  bool alloc(bm_handle_t handle, size_t bytes, bool do_mmap = false, bool map_cached = false) {
+    free();
+    bm = handle;
+    logical_bytes = bytes;
+    const unsigned int alloc_sz = do_mmap ? align_4k(bytes) : static_cast<unsigned int>(std::max<size_t>(bytes, 64));
+    if (bm_malloc_device_byte(bm, &mem, alloc_sz) != BM_SUCCESS) {
+      set_err("bm_malloc_device_byte failed for " + std::to_string(alloc_sz) + " bytes");
+      return false;
+    }
+    allocated = true;
+    if (do_mmap) {
+      unsigned long long vaddr = 0;
+      bm_status_t st = map_cached ? bm_mem_mmap_device_mem(bm, &mem, &vaddr)
+                                  : bm_mem_mmap_device_mem_no_cache(bm, &mem, &vaddr);
+      if (st != BM_SUCCESS) {
+        bm_free_device(bm, mem);
+        allocated = false;
+        set_err("bm_mem_mmap_device_mem failed");
+        return false;
+      }
+      mapped = reinterpret_cast<void*>(vaddr);
+      cached = map_cached;
+    }
+    return true;
+  }
+
+  void free() {
+    if (allocated && bm) {
+      if (mapped) {
+        bm_mem_unmap_device_mem(bm, mapped, static_cast<int>(mem.size));
+        mapped = nullptr;
+      }
+      bm_free_device(bm, mem);
+    }
+    allocated = false;
+    logical_bytes = 0;
+    cached = false;
+    bm = nullptr;
+    mem = bm_device_mem_t{};
+  }
+
+  bm_device_mem_t view(size_t byte_off = 0, size_t byte_len = 0) const {
+    const size_t len = (byte_len == 0) ? (logical_bytes - byte_off) : byte_len;
+    return sub_mem(mem, byte_off, len);
+  }
+
+  ~IonBuf() { free(); }
+  IonBuf() = default;
+  IonBuf(const IonBuf&) = delete;
+  IonBuf& operator=(const IonBuf&) = delete;
+  IonBuf(IonBuf&& o) noexcept
+      : bm(o.bm),
+        mem(o.mem),
+        logical_bytes(o.logical_bytes),
+        mapped(o.mapped),
+        cached(o.cached),
+        allocated(o.allocated) {
+    o.bm = nullptr;
+    o.mem = bm_device_mem_t{};
+    o.logical_bytes = 0;
+    o.mapped = nullptr;
+    o.cached = false;
+    o.allocated = false;
+  }
+  IonBuf& operator=(IonBuf&& o) noexcept {
+    if (this != &o) {
+      free();
+      bm = o.bm;
+      mem = o.mem;
+      logical_bytes = o.logical_bytes;
+      mapped = o.mapped;
+      cached = o.cached;
+      allocated = o.allocated;
+      o.bm = nullptr;
+      o.mem = bm_device_mem_t{};
+      o.logical_bytes = 0;
+      o.mapped = nullptr;
+      o.cached = false;
+      o.allocated = false;
+    }
+    return *this;
+  }
+};
+
+// CPU W8 Embedding table supporting mmap (0 anonymous RSS, 0 ION), ion, and host modes.
+struct EmbedTable {
+  enum class Mode { kNone, kMmap, kHost, kIon };
+  Mode mode = Mode::kNone;
+  EmbedW8Header hdr{};
+  int fd = -1;
+  void* mmap_base = nullptr;
+  size_t mmap_len = 0;
+  std::vector<uint8_t> host_buf;
+  IonBuf ion_buf;
+  const uint8_t* data_ptr = nullptr;
+
+  bool load(const std::string& path, bm_handle_t bm, uint32_t exp_vocab, uint32_t exp_hidden) {
+    close();
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || st.st_size < static_cast<off_t>(kEmbedW8HeaderBytes)) {
+      set_err("Missing or truncated embed_w8.bin: " + path);
+      return false;
+    }
+    const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
+    int f = ::open(path.c_str(), O_RDONLY);
+    if (f < 0) {
+      set_err("Cannot open embed_w8.bin: " + path);
+      return false;
+    }
+    EmbedW8Header h{};
+    if (::pread(f, &h, sizeof(h), 0) != static_cast<ssize_t>(sizeof(h)) ||
+        !validate_embed_header(h, fbytes, exp_vocab, exp_hidden)) {
+      ::close(f);
+      set_err("Invalid embed_w8.bin header: " + path);
+      return false;
+    }
+    hdr = h;
+
+    std::string env = "auto";
+    if (const char* e = std::getenv("CV_Q35F_EMBED_MEM")) {
+      if (*e) env = e;
+    }
+    Mode chosen = Mode::kMmap;
+    if (env == "host") {
+      chosen = Mode::kHost;
+    } else if (env == "ion") {
+      chosen = Mode::kIon;
+    } else if (env == "mmap") {
+      chosen = Mode::kMmap;
+    } else {
+      // auto: use host RAM only when >= file_size + 2 GiB is available; else MAP_SHARED mmap
+      const uint64_t avail = proc_mem_available_bytes();
+      if (avail > fbytes + (2ULL << 30)) {
+        chosen = Mode::kHost;
+      } else {
+        chosen = Mode::kMmap;
+      }
+    }
+
+    if (chosen == Mode::kMmap) {
+      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_SHARED, f, 0);
+      if (p == MAP_FAILED) {
+        ::close(f);
+        set_err("mmap failed for embed_w8.bin");
+        return false;
+      }
+      fd = f;
+      mmap_base = p;
+      mmap_len = static_cast<size_t>(fbytes);
+      data_ptr = static_cast<const uint8_t*>(p) + hdr.data_offset;
+      mode = Mode::kMmap;
+      return true;
+    }
+
+    const size_t payload = static_cast<size_t>(fbytes - hdr.data_offset);
+    if (chosen == Mode::kHost) {
+      host_buf.resize(payload);
+      size_t done = 0;
+      while (done < payload) {
+        ssize_t n = ::pread(f, host_buf.data() + done, payload - done,
+                            static_cast<off_t>(hdr.data_offset + done));
+        if (n <= 0) {
+          ::close(f);
+          host_buf.clear();
+          set_err("Failed reading embed_w8.bin into host RAM");
+          return false;
+        }
+        done += static_cast<size_t>(n);
+      }
+      ::close(f);
+      data_ptr = host_buf.data();
+      mode = Mode::kHost;
+      return true;
+    }
+
+    // Mode::kIon: place embed_w8 payload in cached-mapped ION memory (0 Host RAM, 0 page faults)
+    if (!ion_buf.alloc(bm, payload, /*do_mmap=*/true, /*map_cached=*/true)) {
+      ::close(f);
+      return false;
+    }
+    auto* dst = static_cast<uint8_t*>(ion_buf.mapped);
+    size_t done = 0;
+    while (done < payload) {
+      ssize_t n = ::pread(f, dst + done, payload - done,
+                          static_cast<off_t>(hdr.data_offset + done));
+      if (n <= 0) {
+        ::close(f);
+        ion_buf.free();
+        set_err("Failed reading embed_w8.bin into ION");
+        return false;
+      }
+      done += static_cast<size_t>(n);
+    }
+    ::close(f);
+    data_ptr = dst;
+    mode = Mode::kIon;
+    return true;
+  }
+
+  inline void lookup_bf16(int32_t token_id, uint16_t* dst_bf16) const {
+    const uint32_t tid = (token_id >= 0 && static_cast<uint32_t>(token_id) < hdr.vocab_size)
+                             ? static_cast<uint32_t>(token_id)
+                             : 0u;
+    const uint8_t* row = data_ptr + static_cast<size_t>(tid) * hdr.row_stride;
+    embed_unpack_row_bf16(row, static_cast<int>(hdr.hidden_size), dst_bf16);
+  }
+
+  void close() {
+    if (mmap_base) {
+      ::munmap(mmap_base, mmap_len);
+      mmap_base = nullptr;
+      mmap_len = 0;
+    }
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+    host_buf.clear();
+    host_buf.shrink_to_fit();
+    ion_buf.free();
+    data_ptr = nullptr;
+    mode = Mode::kNone;
+  }
+
+  ~EmbedTable() { close(); }
+};
+
+struct NetRef {
+  std::string name;
+  const bm_net_info_t* info = nullptr;
+};
+
+struct SessionSlot {
+  int id = 0;
+  int token_len = 0;
+  int next_rope_pos = 0;
+  int kv_cap = 0;
+  int last_next_token = -1;
+  bool conv_parity = false;  // flips each decode step between conv_a and conv_b
+
+  std::vector<IonBuf> rec;     // [num_lin_layers] each [1, vh, hd, hd] bf16
+  std::vector<IonBuf> conv_a;  // [num_stages] each [3, ck, cdim] bf16
+  std::vector<IonBuf> conv_b;  // [num_stages] ping-pong target for decode
+  std::vector<IonBuf> hk;      // [num_fa_layers] each [1, kv_cap, kvh, ahd] bf16
+  std::vector<IonBuf> hv;      // [num_fa_layers] each [1, kv_cap, kvh, ahd] bf16
+};
+
+struct SnapHeader {
+  uint32_t magic;
+  uint32_t version;
+  int32_t token_len;
+  int32_t next_token;
+  int32_t num_stages;
+  int32_t num_lin;
+  int32_t num_fa;
+  int32_t next_rope_pos;
+  uint64_t conv_stage_bytes;
+  uint64_t rec_layer_bytes;
+  uint64_t kv_row_bytes;
+};
+
+class Qwen35FastEngine {
+ public:
+  bool open(const std::string& bmodel_path, int dev_id, int eos_id, int capacity) {
+    eos_id_ = eos_id;
+    dev_id_ = dev_id;
+    if (bm_dev_request(&bm_, dev_id) != BM_SUCCESS) {
+      set_err("bm_dev_request failed on dev " + std::to_string(dev_id));
+      return false;
+    }
+    bmrt_ = bmrt_create(bm_);
+    if (!bmrt_) {
+      set_err("bmrt_create failed");
+      close();
+      return false;
+    }
+    bmrt_set_flags(bmrt_, BM_RUNTIME_SHARE_MEM);
+    if (!bmrt_load_bmodel(bmrt_, bmodel_path.c_str())) {
+      set_err("bmrt_load_bmodel failed: " + bmodel_path);
+      close();
+      return false;
+    }
+
+    const char** names = nullptr;
+    int n_nets = bmrt_get_network_number(bmrt_);
+    bmrt_get_network_names(bmrt_, &names);
+    for (int i = 0; i < n_nets; ++i) {
+      net_names_.emplace_back(names[i]);
+      net_map_[names[i]] = bmrt_get_network_info(bmrt_, names[i]);
+    }
+    std::free(names);
+
+    if (!discover_architecture(capacity)) {
+      close();
+      return false;
+    }
+
+    const std::string embed_path = dirname_of(bmodel_path) + "/embed_w8.bin";
+    if (!embed_.load(embed_path, bm_, static_cast<uint32_t>(vocab_size_),
+                     static_cast<uint32_t>(hidden_size_))) {
+      close();
+      return false;
+    }
+
+    mrope_.init(rot_dim_, 10000000.0, {11, 11, 10});
+
+    if (!alloc_shared_scratch()) {
+      close();
+      return false;
+    }
+
+    // Create default slot 0
+    if (create_slot_locked() != 0) {
+      close();
+      return false;
+    }
+    active_slot_ = slots_[0].get();
+    return true;
+  }
+
+  void close() {
+    std::lock_guard<std::mutex> lk(mu_);
+    slots_.clear();
+    active_slot_ = nullptr;
+    free_shared_scratch();
+    embed_.close();
+    if (bmrt_) {
+      try {
+        bmrt_destroy(bmrt_);
+      } catch (...) {
+      }
+      bmrt_ = nullptr;
+    }
+    if (bm_) {
+      bm_dev_free(bm_);
+      bm_ = nullptr;
+    }
+  }
+
+  ~Qwen35FastEngine() { close(); }
+
+  int net_count() const { return static_cast<int>(net_names_.size()); }
+  const char* net_name(int i) const {
+    return (i >= 0 && i < static_cast<int>(net_names_.size())) ? net_names_[i].c_str() : nullptr;
+  }
+  int hidden_size() const { return hidden_size_; }
+  int vocab_size() const { return vocab_size_; }
+  int capacity() const { return capacity_; }
+  bool has_vision() const { return vit_net_.info != nullptr; }
+  int vit_max_patches() const { return vit_max_patches_; }
+
+  size_t kv_bytes_per_token() const {
+    return static_cast<size_t>(num_fa_) * 2u * kv_row_bytes_;
+  }
+  size_t linear_state_bytes() const {
+    return static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
+           static_cast<size_t>(num_stages_) * 2u * conv_stage_bytes_;
+  }
+  size_t session_state_bytes() const {
+    return linear_state_bytes() + static_cast<size_t>(windows_.front()) * kv_bytes_per_token();
+  }
+
+  int create_slot() {
+    std::lock_guard<std::mutex> lk(mu_);
+    return create_slot_locked();
+  }
+
+  bool destroy_slot(int slot_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (slot_id <= 0) return false;  // slot 0 lives until close()
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) return false;
+    if (active_slot_ == it->second.get()) {
+      active_slot_ = slots_.count(0) ? slots_[0].get() : nullptr;
+      dec_mask_slot_id_ = -1;
+    }
+    if (dec_mask_slot_id_ == slot_id) dec_mask_slot_id_ = -1;
+    if (bm_) (void)bm_thread_sync(bm_);
+    slots_.erase(it);
+    return true;
+  }
+
+  bool select_slot(int slot_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = slots_.find(slot_id);
+    if (it == slots_.end()) {
+      set_err("Unknown session slot id " + std::to_string(slot_id));
+      return false;
+    }
+    if (active_slot_ != it->second.get()) {
+      active_slot_ = it->second.get();
+    }
+    return true;
+  }
+
+  bool reset_active() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_slot_) return false;
+    active_slot_->token_len = 0;
+    active_slot_->next_rope_pos = 0;
+    active_slot_->last_next_token = -1;
+    active_slot_->conv_parity = false;
+    dec_mask_slot_id_ = -1;
+    return zero_slot_states(active_slot_, /*zero_kv_all=*/true);
+  }
+
+  int active_length() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return active_slot_ ? active_slot_->token_len : 0;
+  }
+
+  bool run_vit(int num_patches, const float* pixels, const int32_t* pos_ids,
+               const int32_t* pos_idx, const float* pos_weight, uint16_t* out_bf16) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!vit_net_.info) {
+      set_err("This BModel does not contain a vit network");
+      return false;
+    }
+    if (num_patches <= 0 || num_patches > vit_max_patches_ || (num_patches % 4) != 0) {
+      set_err("Invalid vit num_patches=" + std::to_string(num_patches));
+      return false;
+    }
+    const int merged = num_patches / 4;
+    const size_t px_b = static_cast<size_t>(num_patches) * vit_patch_dim_ * sizeof(float);
+    const size_t pid_b = static_cast<size_t>(num_patches) * 2u * sizeof(int32_t);
+    const size_t pidx_b = static_cast<size_t>(num_patches) * 4u * sizeof(int32_t);
+    const size_t pw_b = static_cast<size_t>(num_patches) * 4u * sizeof(float);
+    const size_t out_b = static_cast<size_t>(merged) * hidden_size_ * sizeof(uint16_t);
+
+    // Stage caller buffers in C++ heap memory (CV84X6 bmlib s2d/d2s rejects some Python/ctypes pages).
+    std::vector<float> st_px(static_cast<size_t>(num_patches) * vit_patch_dim_);
+    std::vector<int32_t> st_pid(static_cast<size_t>(num_patches) * 2u);
+    std::vector<int32_t> st_pidx(static_cast<size_t>(num_patches) * 4u);
+    std::vector<float> st_pw(static_cast<size_t>(num_patches) * 4u);
+    std::memcpy(st_px.data(), pixels, px_b);
+    std::memcpy(st_pid.data(), pos_ids, pid_b);
+    std::memcpy(st_pidx.data(), pos_idx, pidx_b);
+    std::memcpy(st_pw.data(), pos_weight, pw_b);
+
+    if (bm_memcpy_s2d_partial(bm_, vit_in_px_.mem, st_px.data(), static_cast<unsigned int>(px_b)) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(bm_, vit_in_pid_.mem, st_pid.data(), static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(bm_, vit_in_pidx_.mem, st_pidx.data(), static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS) {
+      set_err("vit s2d copy failed");
+      return false;
+    }
+
+    bm_tensor_t ins[4]{};
+    bm_tensor_t outs[1]{};
+    auto set_t = [](bm_tensor_t& t, bm_data_type_t dt, const bm_device_mem_t& m, std::initializer_list<int> dims) {
+      t.dtype = dt;
+      t.st_mode = BM_STORE_1N;
+      t.device_mem = m;
+      t.shape.num_dims = static_cast<int>(dims.size());
+      int i = 0;
+      for (int d : dims) t.shape.dims[i++] = d;
+    };
+    set_t(ins[0], vit_net_.info->input_dtypes[0], vit_in_px_.mem, {num_patches, vit_patch_dim_});
+    set_t(ins[1], vit_net_.info->input_dtypes[1], vit_in_pid_.mem, {num_patches, 2});
+    set_t(ins[2], vit_net_.info->input_dtypes[2], vit_in_pidx_.mem, {num_patches, 4});
+    set_t(ins[3], vit_net_.info->input_dtypes[3], vit_in_pw_.mem, {num_patches, 4, 1});
+    // Dynamic vit requires full max-shape output device_mem (same contract as llm_engine.cpp).
+    outs[0].dtype = vit_net_.info->output_dtypes[0];
+    outs[0].st_mode = BM_STORE_1N;
+    outs[0].device_mem = vit_out_.mem;
+    outs[0].shape = vit_net_.info->stages[0].output_shapes[0];
+
+    if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      set_err("bm_thread_sync failed before vit");
+      return false;
+    }
+    if (!bmrt_launch_tensor_ex(bmrt_, vit_net_.name.c_str(), ins, 4, outs, 1, true, false)) {
+      set_err("bmrt_launch_tensor_ex failed for vit");
+      return false;
+    }
+    if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      set_err("bm_thread_sync failed after vit");
+      return false;
+    }
+    std::vector<uint16_t> st_out(static_cast<size_t>(merged) * hidden_size_);
+    if (bm_memcpy_d2s_partial(bm_, st_out.data(), vit_out_.mem, static_cast<unsigned int>(out_b)) != BM_SUCCESS) {
+      set_err("vit d2s copy failed");
+      return false;
+    }
+    std::memcpy(out_bf16, st_out.data(), out_b);
+    return true;
+  }
+
+  bool append(const int32_t* token_ids, int count, const int32_t* pos3_opt,
+              int num_images, const int32_t* img_offsets, const int32_t* img_counts,
+              const uint16_t* img_embeds_bf16, int* out_next_token, float* out_logits_opt) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_slot_ || !token_ids || count <= 0) {
+      set_err("Invalid append arguments");
+      return false;
+    }
+    if (active_slot_->token_len + count > capacity_) {
+      set_err("Context capacity exceeded (" + std::to_string(active_slot_->token_len + count) +
+              " > " + std::to_string(capacity_) + ")");
+      return false;
+    }
+
+    // Single-token pure text fast decode path (zero vector allocation!)
+    if (count == 1 && num_images == 0 && pos3_opt == nullptr) {
+      const int32_t rp = active_slot_->next_rope_pos;
+      if (!decode_one_fast(active_slot_, token_ids[0], rp, rp, rp,
+                           nullptr, out_next_token, out_logits_opt)) {
+        return false;
+      }
+      active_slot_->next_rope_pos = rp + 1;
+      return true;
+    }
+
+    // Build image span map: token index in [0, count) -> pointer to BF16 image row
+    struct ImgSpan {
+      int start;
+      int end;
+      const uint16_t* base;
+    };
+    std::vector<ImgSpan> spans;
+    spans.reserve(static_cast<size_t>(std::max(0, num_images)));
+    size_t img_row_cursor = 0;
+    for (int i = 0; i < num_images; ++i) {
+      int off = img_offsets[i];
+      int cnt = img_counts[i];
+      if (off < 0 || cnt < 0 || off + cnt > count) {
+        set_err("Image span out of token bounds");
+        return false;
+      }
+      spans.push_back({off, off + cnt, img_embeds_bf16 + img_row_cursor * hidden_size_});
+      img_row_cursor += static_cast<size_t>(cnt);
+    }
+    auto img_row_for = [&](int tok_idx) -> const uint16_t* {
+      for (const auto& sp : spans) {
+        if (tok_idx >= sp.start && tok_idx < sp.end) {
+          return sp.base + static_cast<size_t>(tok_idx - sp.start) * hidden_size_;
+        }
+      }
+      return nullptr;
+    };
+    auto get_pos3 = [&](int tok_idx, int32_t& pt, int32_t& ph, int32_t& pw) {
+      if (pos3_opt) {
+        pt = pos3_opt[0 * count + tok_idx];
+        ph = pos3_opt[1 * count + tok_idx];
+        pw = pos3_opt[2 * count + tok_idx];
+      } else {
+        int32_t p = active_slot_->token_len + tok_idx;
+        pt = ph = pw = p;
+      }
+    };
+
+    // Plan batched prefill chunks via 1D DP
+    std::vector<int> chunks = plan_prefill_chunks_dp(count, pf_lens_);
+    int consumed = 0;
+    const int base_rope_pos = active_slot_->next_rope_pos;
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+      const int L = chunks[ci];
+      const bool is_last_overall = (consumed + L == count);
+      if (!prefill_chunk(active_slot_, token_ids + consumed, L, consumed, count,
+                         pos3_opt, base_rope_pos + consumed, img_row_for,
+                         is_last_overall ? out_next_token : nullptr,
+                         is_last_overall ? out_logits_opt : nullptr)) {
+        return false;
+      }
+      consumed += L;
+    }
+
+    // Remaining 0..3 exact tokens via fast L=1 decode steps
+    while (consumed < count) {
+      const bool is_last = (consumed + 1 == count);
+      int32_t pt = 0, ph = 0, pw = 0;
+      if (pos3_opt) {
+        get_pos3(consumed, pt, ph, pw);
+      } else {
+        pt = ph = pw = base_rope_pos + consumed;
+      }
+      const uint16_t* img_row = img_row_for(consumed);
+      int dummy_tok = -1;
+      if (!decode_one_fast(active_slot_, token_ids[consumed], pt, ph, pw, img_row,
+                           is_last ? out_next_token : &dummy_tok,
+                           is_last ? out_logits_opt : nullptr,
+                           /*run_lm_head=*/is_last)) {
+        return false;
+      }
+      consumed += 1;
+    }
+    if (pos3_opt) {
+      int32_t max_p = active_slot_->next_rope_pos - 1;
+      for (int i = 0; i < 3 * count; ++i) {
+        if (pos3_opt[i] > max_p) max_p = pos3_opt[i];
+      }
+      active_slot_->next_rope_pos = max_p + 1;
+    } else {
+      active_slot_->next_rope_pos = base_rope_pos + count;
+    }
+    return true;
+  }
+
+  size_t snapshot_size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_slot_) return 0;
+    const size_t tlen = static_cast<size_t>(active_slot_->token_len);
+    return sizeof(SnapHeader) +
+           static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
+           static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
+           static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
+  }
+
+  bool snapshot_save(uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_slot_ || !dst || !out_bytes) return false;
+    const size_t tlen = static_cast<size_t>(active_slot_->token_len);
+    const size_t need = sizeof(SnapHeader) +
+                        static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
+                        static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
+                        static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
+    if (max_bytes < need) {
+      set_err("snapshot_save buffer too small");
+      return false;
+    }
+    if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      set_err("bm_thread_sync failed before snapshot_save");
+      return false;
+    }
+    SnapHeader hdr{};
+    hdr.magic = kSnapMagic;
+    hdr.version = kSnapVersion;
+    hdr.token_len = active_slot_->token_len;
+    hdr.next_token = active_slot_->last_next_token;
+    hdr.num_stages = num_stages_;
+    hdr.num_lin = num_lin_;
+    hdr.num_fa = num_fa_;
+    hdr.next_rope_pos = active_slot_->next_rope_pos;
+    hdr.conv_stage_bytes = conv_stage_bytes_;
+    hdr.rec_layer_bytes = rec_layer_bytes_;
+    hdr.kv_row_bytes = kv_row_bytes_;
+
+    size_t off = 0;
+    std::memcpy(dst + off, &hdr, sizeof(hdr));
+    off += sizeof(hdr);
+
+    auto& conv_cur = active_slot_->conv_parity ? active_slot_->conv_b : active_slot_->conv_a;
+    for (int s = 0; s < num_stages_; ++s) {
+      if (bm_memcpy_d2s_partial(bm_, dst + off, conv_cur[s].mem,
+                                static_cast<unsigned int>(conv_stage_bytes_)) != BM_SUCCESS) {
+        set_err("snapshot_save conv d2s failed");
+        return false;
+      }
+      off += conv_stage_bytes_;
+    }
+    for (int i = 0; i < num_lin_; ++i) {
+      if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->rec[i].mem,
+                                static_cast<unsigned int>(rec_layer_bytes_)) != BM_SUCCESS) {
+        set_err("snapshot_save rec d2s failed");
+        return false;
+      }
+      off += rec_layer_bytes_;
+    }
+    if (tlen > 0) {
+      const unsigned int kv_bytes = static_cast<unsigned int>(tlen * kv_row_bytes_);
+      for (int f = 0; f < num_fa_; ++f) {
+        if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->hk[f].mem, kv_bytes) != BM_SUCCESS) {
+          set_err("snapshot_save hk d2s failed");
+          return false;
+        }
+        off += kv_bytes;
+        if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->hv[f].mem, kv_bytes) != BM_SUCCESS) {
+          set_err("snapshot_save hv d2s failed");
+          return false;
+        }
+        off += kv_bytes;
+      }
+    }
+    *out_bytes = off;
+    return true;
+  }
+
+  bool snapshot_restore(const uint8_t* src, size_t bytes) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!active_slot_ || !src || bytes < sizeof(SnapHeader)) {
+      set_err("Invalid snapshot blob");
+      return false;
+    }
+    SnapHeader hdr{};
+    std::memcpy(&hdr, src, sizeof(hdr));
+    if (hdr.magic != kSnapMagic || hdr.version != kSnapVersion ||
+        hdr.num_stages != num_stages_ || hdr.num_lin != num_lin_ || hdr.num_fa != num_fa_ ||
+        hdr.conv_stage_bytes != conv_stage_bytes_ || hdr.rec_layer_bytes != rec_layer_bytes_ ||
+        hdr.kv_row_bytes != kv_row_bytes_ || hdr.token_len < 0 || hdr.token_len > capacity_) {
+      set_err("Incompatible snapshot header");
+      return false;
+    }
+    const size_t tlen = static_cast<size_t>(hdr.token_len);
+    const size_t expect = sizeof(SnapHeader) +
+                          static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
+                          static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
+                          static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
+    if (bytes < expect) {
+      set_err("Truncated snapshot payload");
+      return false;
+    }
+
+    int want_win = pick_window(std::max(1, hdr.token_len), windows_);
+    if (want_win < 0) {
+      set_err("Snapshot length exceeds compiled KV windows");
+      return false;
+    }
+    if (active_slot_->kv_cap < want_win) {
+      // Drop old KV len first so grow doesn't waste time copying stale rows.
+      active_slot_->token_len = 0;
+      if (!grow_slot_kv(active_slot_, want_win)) return false;
+    }
+
+    active_slot_->conv_parity = false;
+    size_t off = sizeof(hdr);
+    for (int s = 0; s < num_stages_; ++s) {
+      if (bm_memcpy_s2d_partial(bm_, active_slot_->conv_a[s].mem,
+                                const_cast<uint8_t*>(src + off),
+                                static_cast<unsigned int>(conv_stage_bytes_)) != BM_SUCCESS) {
+        set_err("snapshot_restore conv s2d failed");
+        return false;
+      }
+      off += conv_stage_bytes_;
+    }
+    for (int i = 0; i < num_lin_; ++i) {
+      if (bm_memcpy_s2d_partial(bm_, active_slot_->rec[i].mem,
+                                const_cast<uint8_t*>(src + off),
+                                static_cast<unsigned int>(rec_layer_bytes_)) != BM_SUCCESS) {
+        set_err("snapshot_restore rec s2d failed");
+        return false;
+      }
+      off += rec_layer_bytes_;
+    }
+    if (tlen > 0) {
+      const unsigned int kv_bytes = static_cast<unsigned int>(tlen * kv_row_bytes_);
+      for (int f = 0; f < num_fa_; ++f) {
+        if (bm_memcpy_s2d_partial(bm_, active_slot_->hk[f].mem,
+                                  const_cast<uint8_t*>(src + off), kv_bytes) != BM_SUCCESS) {
+          set_err("snapshot_restore hk s2d failed");
+          return false;
+        }
+        off += kv_bytes;
+        if (bm_memcpy_s2d_partial(bm_, active_slot_->hv[f].mem,
+                                  const_cast<uint8_t*>(src + off), kv_bytes) != BM_SUCCESS) {
+          set_err("snapshot_restore hv s2d failed");
+          return false;
+        }
+        off += kv_bytes;
+      }
+    }
+    // Zero KV tail [tlen .. kv_cap) so masked padding is strictly 0.0 (NaN-safe).
+    if (!zero_kv_tail(active_slot_, hdr.token_len, active_slot_->kv_cap)) return false;
+
+    active_slot_->token_len = hdr.token_len;
+    active_slot_->next_rope_pos = hdr.next_rope_pos;
+    active_slot_->last_next_token = hdr.next_token;
+    dec_mask_slot_id_ = -1;
+    return true;
+  }
+
+ private:
+  int create_slot_locked() {
+    auto slot = std::make_unique<SessionSlot>();
+    slot->id = next_slot_id_++;
+    slot->rec.resize(num_lin_);
+    slot->conv_a.resize(num_stages_);
+    slot->conv_b.resize(num_stages_);
+    slot->hk.resize(num_fa_);
+    slot->hv.resize(num_fa_);
+
+    for (int i = 0; i < num_lin_; ++i) {
+      if (!slot->rec[i].alloc(bm_, rec_layer_bytes_)) return -1;
+    }
+    for (int s = 0; s < num_stages_; ++s) {
+      if (!slot->conv_a[s].alloc(bm_, conv_stage_bytes_) ||
+          !slot->conv_b[s].alloc(bm_, conv_stage_bytes_)) {
+        return -1;
+      }
+    }
+    if (!grow_slot_kv(slot.get(), windows_.front())) return -1;
+    if (!zero_slot_states(slot.get(), /*zero_kv_all=*/false)) return -1;
+
+    int id = slot->id;
+    slots_[id] = std::move(slot);
+    return id;
+  }
+
+  bool discover_architecture(int req_capacity) {
+    auto find_req = [&](const std::string& name, NetRef& out) -> bool {
+      auto it = net_map_.find(name);
+      if (it == net_map_.end() || !it->second) {
+        set_err("Missing required network: " + name);
+        return false;
+      }
+      out = {name, it->second};
+      return true;
+    };
+
+    if (!find_req("qwen35_shift_head", shift_head_) ||
+        !find_req("qwen35_shift_tail", shift_tail_) ||
+        !find_req("qwen35_lm_head", lm_head_) ||
+        !find_req("qwen35_pf_gdn", pf_gdn_) ||
+        !find_req("qwen35_pf_fa", pf_fa_)) {
+      return false;
+    }
+    auto it_fac = net_map_.find("qwen35_pf_fa_causal");
+    if (it_fac != net_map_.end() && it_fac->second) {
+      pf_fa_causal_ = {"qwen35_pf_fa_causal", it_fac->second};
+    }
+    auto it_vit = net_map_.find("vit");
+    if (it_vit != net_map_.end() && it_vit->second) {
+      vit_net_ = {"vit", it_vit->second};
+      const auto& st = vit_net_.info->stages[0];
+      vit_max_patches_ = st.input_shapes[0].dims[0];
+      vit_patch_dim_ = st.input_shapes[0].dims[1];
+    }
+
+    // Discover shift_stage_{0..S-2}
+    shift_stages_.clear();
+    for (int s = 0; ; ++s) {
+      std::string nm = "qwen35_shift_stage_" + std::to_string(s);
+      auto it = net_map_.find(nm);
+      if (it == net_map_.end() || !it->second) break;
+      shift_stages_.push_back({nm, it->second});
+    }
+    num_stages_ = static_cast<int>(shift_stages_.size()) + 1;
+    num_layers_ = num_stages_ * 4;
+    num_fa_ = num_stages_;
+    num_lin_ = num_stages_ * 3;
+
+    // Extract dimensions directly from qwen35_shift_head stage 0
+    const auto& hst = shift_head_.info->stages[0];
+    hidden_size_ = hst.input_shapes[0].dims[2];
+    conv_kernel_ = hst.input_shapes[1].dims[1];
+    conv_dim_ = hst.input_shapes[1].dims[2];
+    num_v_heads_ = hst.input_shapes[2].dims[1];
+    head_v_dim_ = hst.input_shapes[2].dims[2];
+    rot_dim_ = hst.input_shapes[5].dims[3];
+    qdim_ = hst.output_shapes[2].dims[2] / 2;
+    num_kv_heads_ = hst.output_shapes[3].dims[2];
+    attn_head_dim_ = hst.output_shapes[3].dims[3];
+    num_q_heads_ = qdim_ / attn_head_dim_;
+    num_k_heads_ = (conv_dim_ - num_v_heads_ * head_v_dim_) / (2 * head_v_dim_);
+
+    // Extract vocab_size and ArgMax output dtypes from qwen35_lm_head
+    const auto& lst = lm_head_.info->stages[0];
+    logits_chunk_ = lst.output_shapes[0].dims[1];
+    vocab_size_ = logits_chunk_ * 4;
+    lm_am_val_dtype_ = lm_head_.info->output_dtypes[4];
+    lm_am_idx_dtype_ = lm_head_.info->output_dtypes[5];
+
+    // Extract KV windows from qwen35_shift_tail stages
+    windows_.clear();
+    for (int i = 0; i < shift_tail_.info->stage_num; ++i) {
+      int w = shift_tail_.info->stages[i].input_shapes[2].dims[1];
+      windows_.push_back(w);
+    }
+    std::sort(windows_.begin(), windows_.end());
+    windows_.erase(std::unique(windows_.begin(), windows_.end()), windows_.end());
+    if (windows_.empty()) {
+      set_err("No KV windows found in qwen35_shift_tail");
+      return false;
+    }
+    capacity_ = (req_capacity > 0) ? std::min(req_capacity, windows_.back()) : windows_.back();
+
+    // Per-layer prefill nets & bucket lengths
+    pf_pre_.resize(num_layers_);
+    pf_post_.resize(num_layers_);
+    for (int lid = 0; lid < num_layers_; ++lid) {
+      if (!find_req("qwen35_pf_L" + std::to_string(lid) + "_pre", pf_pre_[lid]) ||
+          !find_req("qwen35_pf_L" + std::to_string(lid) + "_post", pf_post_[lid])) {
+        return false;
+      }
+    }
+    pf_lens_.clear();
+    for (int i = 0; i < pf_pre_[0].info->stage_num; ++i) {
+      pf_lens_.push_back(pf_pre_[0].info->stages[i].input_shapes[0].dims[1]);
+    }
+    std::sort(pf_lens_.begin(), pf_lens_.end());
+    pf_lens_.erase(std::unique(pf_lens_.begin(), pf_lens_.end()), pf_lens_.end());
+    max_pf_len_ = pf_lens_.empty() ? 0 : pf_lens_.back();
+
+    // GDN prefill buckets & chunk sizes
+    gdn_lens_.clear();
+    gdn_chunk_by_len_.clear();
+    for (int i = 0; i < pf_gdn_.info->stage_num; ++i) {
+      int L = pf_gdn_.info->stages[i].input_shapes[0].dims[1];
+      int C = pf_gdn_.info->stages[i].input_shapes[6].dims[0];
+      gdn_lens_.push_back(L);
+      gdn_chunk_by_len_[L] = C;
+    }
+    std::sort(gdn_lens_.begin(), gdn_lens_.end());
+    gdn_lens_.erase(std::unique(gdn_lens_.begin(), gdn_lens_.end()), gdn_lens_.end());
+
+    // Causal FA configs (mq, mk)
+    fa_causal_set_.clear();
+    if (pf_fa_causal_.info) {
+      for (int i = 0; i < pf_fa_causal_.info->stage_num; ++i) {
+        int mq = pf_fa_causal_.info->stages[i].input_shapes[0].dims[1];
+        int mk = pf_fa_causal_.info->stages[i].input_shapes[1].dims[1];
+        fa_causal_set_[{mq, mk}] = i;
+      }
+    }
+
+    // Explicit-mask FA configs grouped by mk
+    fa_mask_mqs_by_mk_.clear();
+    max_pf_mask_bytes_ = 0;
+    for (int i = 0; i < pf_fa_.info->stage_num; ++i) {
+      int mq = pf_fa_.info->stages[i].input_shapes[0].dims[1];
+      int mk = pf_fa_.info->stages[i].input_shapes[1].dims[1];
+      fa_mask_mqs_by_mk_[mk].push_back(mq);
+      size_t mb = static_cast<size_t>(mq) * static_cast<size_t>(mk) * sizeof(uint16_t);
+      if (mb > max_pf_mask_bytes_) max_pf_mask_bytes_ = mb;
+    }
+    for (auto& kv : fa_mask_mqs_by_mk_) {
+      std::sort(kv.second.begin(), kv.second.end(), std::greater<int>());
+    }
+
+    // Compute exact per-unit byte sizes
+    rec_layer_bytes_ = static_cast<size_t>(num_v_heads_) * head_v_dim_ * head_v_dim_ * sizeof(uint16_t);
+    conv_stage_bytes_ = 3u * static_cast<size_t>(conv_kernel_) * conv_dim_ * sizeof(uint16_t);
+    kv_row_bytes_ = static_cast<size_t>(num_kv_heads_) * attn_head_dim_ * sizeof(uint16_t);
+    return true;
+  }
+
+  bool alloc_shared_scratch() {
+    const size_t h_b = static_cast<size_t>(hidden_size_) * sizeof(uint16_t);
+    const size_t max_l = static_cast<size_t>(std::max(1, max_pf_len_));
+    const size_t rot_b = static_cast<size_t>(rot_dim_) * sizeof(uint16_t);
+
+    // Decode / shared CPU->TPU WC-mapped inputs
+    if (!dec_x_a_.alloc(bm_, h_b, true, false) ||
+        !dec_x_b_.alloc(bm_, h_b, false, false) ||
+        !dec_qg_.alloc(bm_, static_cast<size_t>(2 * qdim_) * sizeof(uint16_t), false, false) ||
+        !dec_cos_.alloc(bm_, rot_b, true, false) ||
+        !dec_sin_.alloc(bm_, rot_b, true, false) ||
+        !dec_mask_.alloc(bm_, static_cast<size_t>(windows_.back()) * sizeof(uint16_t), true, false)) {
+      return false;
+    }
+
+    // lm_head cached-mapped outputs (4 logit slabs + 4-elem ArgMax vals & idxs)
+    for (int i = 0; i < 4; ++i) {
+      if (!lm_logits_[i].alloc(bm_, static_cast<size_t>(logits_chunk_) * sizeof(uint16_t), true, true)) {
+        return false;
+      }
+    }
+    if (!lm_am_vals_.alloc(bm_, 4u * dtype_bytes(lm_am_val_dtype_), true, true) ||
+        !lm_am_idxs_.alloc(bm_, 4u * dtype_bytes(lm_am_idx_dtype_), true, true)) {
+      return false;
+    }
+
+    // Batched Prefill scratch (reused across all layers & sessions)
+    if (max_pf_len_ > 0) {
+      const size_t kdim = static_cast<size_t>(num_k_heads_) * head_v_dim_;
+      const size_t vdim = static_cast<size_t>(num_v_heads_) * head_v_dim_;
+      if (!pf_x_a_.alloc(bm_, max_l * h_b, true, false) ||
+          !pf_x_b_.alloc(bm_, max_l * h_b, false, false) ||
+          !pf_cos_.alloc(bm_, max_l * rot_b, true, false) ||
+          !pf_sin_.alloc(bm_, max_l * rot_b, true, false) ||
+          !pf_gdn_q_.alloc(bm_, max_l * kdim * sizeof(uint16_t), false, false) ||
+          !pf_gdn_k_.alloc(bm_, max_l * kdim * sizeof(uint16_t), false, false) ||
+          !pf_gdn_v_.alloc(bm_, max_l * vdim * sizeof(uint16_t), false, false) ||
+          !pf_gdn_g_.alloc(bm_, max_l * num_v_heads_ * sizeof(uint16_t), false, false) ||
+          !pf_gdn_beta_.alloc(bm_, max_l * num_v_heads_ * sizeof(uint16_t), false, false) ||
+          !pf_gdn_z_.alloc(bm_, max_l * vdim * sizeof(uint16_t), false, false) ||
+          !pf_gdn_core_.alloc(bm_, max_l * vdim * sizeof(uint16_t), false, false) ||
+          !pf_rec_tmp_.alloc(bm_, rec_layer_bytes_, false, false) ||
+          !pf_fa_q_.alloc(bm_, max_l * qdim_ * sizeof(uint16_t), false, false) ||
+          !pf_fa_gate_.alloc(bm_, max_l * qdim_ * sizeof(uint16_t), false, false) ||
+          !pf_fa_out_.alloc(bm_, max_l * qdim_ * sizeof(uint16_t), false, false)) {
+        return false;
+      }
+      if (max_pf_mask_bytes_ > 0 && !pf_mask_.alloc(bm_, max_pf_mask_bytes_, true, false)) {
+        return false;
+      }
+      // Upload GDN static Schur-Apply constants per unique chunk size C
+      for (const auto& kv : gdn_chunk_by_len_) {
+        int C = kv.second;
+        if (gdn_dev_consts_.count(C)) continue;
+        GdnConstsBf16 gc;
+        gc.build(C);
+        auto dev_c = std::make_unique<GdnDevConsts>();
+        dev_c->C = C;
+        dev_c->stop_step = gc.stop_step;
+        auto upload = [&](IonBuf& buf, const std::vector<uint16_t>& vec) -> bool {
+          const size_t b = vec.size() * sizeof(uint16_t);
+          if (!buf.alloc(bm_, b, false, false)) return false;
+          return bm_memcpy_s2d_partial(bm_, buf.mem, const_cast<uint16_t*>(vec.data()),
+                                       static_cast<unsigned int>(b)) == BM_SUCCESS;
+        };
+        if (!upload(dev_c->tril_t, gc.tril_t) ||
+            !upload(dev_c->tril_inc, gc.tril_inc) ||
+            !upload(dev_c->block_masks, gc.block_masks) ||
+            !upload(dev_c->eye, gc.eye)) {
+          return false;
+        }
+        gdn_dev_consts_[C] = std::move(dev_c);
+      }
+    }
+
+    // Optional ViT scratch (zeroed on alloc so recycled 0x7FC0 ION pages never leak into dynamic Gather indices!)
+    if (vit_net_.info) {
+      const size_t mp = static_cast<size_t>(vit_max_patches_);
+      if (!vit_in_px_.alloc(bm_, mp * vit_patch_dim_ * sizeof(float), false, false) ||
+          !vit_in_pid_.alloc(bm_, mp * 2u * sizeof(int32_t), false, false) ||
+          !vit_in_pidx_.alloc(bm_, mp * 4u * sizeof(int32_t), false, false) ||
+          !vit_in_pw_.alloc(bm_, mp * 4u * sizeof(float), false, false) ||
+          !vit_out_.alloc(bm_, (mp / 4u) * hidden_size_ * sizeof(uint16_t), false, false)) {
+        return false;
+      }
+      if (!device_zero(bm_, vit_in_px_.mem) ||
+          !device_zero(bm_, vit_in_pid_.mem) ||
+          !device_zero(bm_, vit_in_pidx_.mem) ||
+          !device_zero(bm_, vit_in_pw_.mem) ||
+          !device_zero(bm_, vit_out_.mem) ||
+          bm_thread_sync(bm_) != BM_SUCCESS) {
+        set_err("Failed zeroing ViT scratch ION buffers");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void free_shared_scratch() {
+    dec_x_a_.free();
+    dec_x_b_.free();
+    dec_qg_.free();
+    dec_cos_.free();
+    dec_sin_.free();
+    dec_mask_.free();
+    for (int i = 0; i < 4; ++i) lm_logits_[i].free();
+    lm_am_vals_.free();
+    lm_am_idxs_.free();
+    pf_x_a_.free();
+    pf_x_b_.free();
+    pf_cos_.free();
+    pf_sin_.free();
+    pf_gdn_q_.free();
+    pf_gdn_k_.free();
+    pf_gdn_v_.free();
+    pf_gdn_g_.free();
+    pf_gdn_beta_.free();
+    pf_gdn_z_.free();
+    pf_gdn_core_.free();
+    pf_rec_tmp_.free();
+    pf_fa_q_.free();
+    pf_fa_gate_.free();
+    pf_fa_out_.free();
+    pf_mask_.free();
+    gdn_dev_consts_.clear();
+    vit_in_px_.free();
+    vit_in_pid_.free();
+    vit_in_pidx_.free();
+    vit_in_pw_.free();
+    vit_out_.free();
+  }
+
+  bool zero_kv_tail(SessionSlot* slot, int from_row, int to_row) {
+    if (from_row >= to_row) return true;
+    const size_t off_b = static_cast<size_t>(from_row) * kv_row_bytes_;
+    const size_t len_b = static_cast<size_t>(to_row - from_row) * kv_row_bytes_;
+    for (int f = 0; f < num_fa_; ++f) {
+      if (!device_zero(bm_, slot->hk[f].view(off_b, len_b)) ||
+          !device_zero(bm_, slot->hv[f].view(off_b, len_b))) {
+        set_err("bm_memset_device_ext failed zeroing KV tail");
+        return false;
+      }
+      if (((f + 1) % 4) == 0 || f + 1 == num_fa_) {
+        if (bm_thread_sync(bm_) != BM_SUCCESS) {
+          set_err("bm_thread_sync failed after KV tail zero");
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool zero_slot_states(SessionSlot* slot, bool zero_kv_all) {
+    int pending = 0;
+    for (int i = 0; i < num_lin_; ++i) {
+      if (!device_zero(bm_, slot->rec[i].view())) {
+        set_err("Zeroing rec state failed");
+        return false;
+      }
+      if (++pending >= 8) {
+        if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        pending = 0;
+      }
+    }
+    for (int s = 0; s < num_stages_; ++s) {
+      if (!device_zero(bm_, slot->conv_a[s].view()) ||
+          !device_zero(bm_, slot->conv_b[s].view())) {
+        set_err("Zeroing conv state failed");
+        return false;
+      }
+      pending += 2;
+      if (pending >= 8) {
+        if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        pending = 0;
+      }
+    }
+    if (pending > 0 && bm_thread_sync(bm_) != BM_SUCCESS) return false;
+    if (zero_kv_all && slot->kv_cap > 0) {
+      return zero_kv_tail(slot, 0, slot->kv_cap);
+    }
+    return true;
+  }
+
+  bool grow_slot_kv(SessionSlot* slot, int new_cap) {
+    if (new_cap <= slot->kv_cap) return true;
+    const size_t new_bytes = static_cast<size_t>(new_cap) * kv_row_bytes_;
+    const int keep_rows = slot->token_len;
+    const size_t keep_bytes = static_cast<size_t>(keep_rows) * kv_row_bytes_;
+
+    std::vector<IonBuf> new_hk(num_fa_), new_hv(num_fa_);
+    for (int f = 0; f < num_fa_; ++f) {
+      if (!new_hk[f].alloc(bm_, new_bytes) || !new_hv[f].alloc(bm_, new_bytes)) {
+        return false;
+      }
+    }
+    if (keep_rows > 0) {
+      if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+      for (int f = 0; f < num_fa_; ++f) {
+        if (bm_memcpy_d2d_byte(bm_, new_hk[f].mem, 0, slot->hk[f].mem, 0, keep_bytes) != BM_SUCCESS ||
+            bm_memcpy_d2d_byte(bm_, new_hv[f].mem, 0, slot->hv[f].mem, 0, keep_bytes) != BM_SUCCESS) {
+          set_err("bm_memcpy_d2d_byte failed growing KV");
+          return false;
+        }
+        if (((f + 1) % 4) == 0 || f + 1 == num_fa_) {
+          if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        }
+      }
+    }
+    // Zero newly allocated tail [keep_rows .. new_cap) so poisoned ION bytes never reach FA!
+    const size_t tail_off = keep_bytes;
+    const size_t tail_len = new_bytes - keep_bytes;
+    if (tail_len > 0) {
+      for (int f = 0; f < num_fa_; ++f) {
+        if (!device_zero(bm_, new_hk[f].view(tail_off, tail_len)) ||
+            !device_zero(bm_, new_hv[f].view(tail_off, tail_len))) {
+          set_err("Zeroing newly grown KV tail failed");
+          return false;
+        }
+        if (((f + 1) % 4) == 0 || f + 1 == num_fa_) {
+          if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        }
+      }
+    }
+    slot->hk = std::move(new_hk);
+    slot->hv = std::move(new_hv);
+    slot->kv_cap = new_cap;
+    return true;
+  }
+
+  static void set_bf16_tensor(bm_tensor_t& t, const bm_device_mem_t& m, std::initializer_list<int> dims) {
+    t.dtype = BM_BFLOAT16;
+    t.st_mode = BM_STORE_1N;
+    t.device_mem = m;
+    t.shape.num_dims = static_cast<int>(dims.size());
+    int i = 0;
+    for (int d : dims) t.shape.dims[i++] = d;
+  }
+
+  void prepare_decode_mask(int slot_id, int pos, int win) {
+    auto* m = static_cast<uint16_t*>(dec_mask_.mapped);
+    const uint16_t kZero = 0x0000u;
+    const uint16_t kNeg = f32_to_bf16(-10000.0f);
+    if (dec_mask_slot_id_ == slot_id && dec_mask_win_ == win && pos == dec_mask_valid_) {
+      // Incremental O(1) 2-byte flip!
+      m[pos] = kZero;
+      cpu_wc_barrier();
+      dec_mask_valid_ = pos + 1;
+      return;
+    }
+    for (int i = 0; i <= pos; ++i) m[i] = kZero;
+    for (int i = pos + 1; i < win; ++i) m[i] = kNeg;
+    cpu_wc_barrier();
+    dec_mask_slot_id_ = slot_id;
+    dec_mask_win_ = win;
+    dec_mask_valid_ = pos + 1;
+  }
+
+  bool run_lm_head(const bm_device_mem_t& hidden_1xH, int* out_next_token, float* out_logits_opt) {
+    bm_tensor_t in[1]{};
+    bm_tensor_t outs[6]{};
+    set_bf16_tensor(in[0], hidden_1xH, {1, 1, hidden_size_});
+    for (int i = 0; i < 4; ++i) {
+      set_bf16_tensor(outs[i], lm_logits_[i].view(), {1, logits_chunk_});
+    }
+    outs[4].dtype = lm_am_val_dtype_;
+    outs[4].st_mode = BM_STORE_1N;
+    outs[4].device_mem = lm_am_vals_.view();
+    outs[4].shape.num_dims = 2;
+    outs[4].shape.dims[0] = 1;
+    outs[4].shape.dims[1] = 4;
+    outs[5].dtype = lm_am_idx_dtype_;
+    outs[5].st_mode = BM_STORE_1N;
+    outs[5].device_mem = lm_am_idxs_.view();
+    outs[5].shape.num_dims = 2;
+    outs[5].shape.dims[0] = 1;
+    outs[5].shape.dims[1] = 4;
+
+    if (!bmrt_launch_tensor_ex(bmrt_, lm_head_.name.c_str(), in, 1, outs, 6, true, false)) {
+      set_err("bmrt_launch_tensor_ex failed for qwen35_lm_head");
+      return false;
+    }
+    if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      set_err("bm_thread_sync failed after qwen35_lm_head");
+      return false;
+    }
+
+    // 32-byte greedy readback (only invalidate 4 vals + 4 idxs!)
+    bm_mem_invalidate_partial_device_mem(bm_, &lm_am_vals_.mem, 0,
+                                         static_cast<unsigned int>(lm_am_vals_.logical_bytes));
+    bm_mem_invalidate_partial_device_mem(bm_, &lm_am_idxs_.mem, 0,
+                                         static_cast<unsigned int>(lm_am_idxs_.logical_bytes));
+    int best_tok = 0;
+    float best_val = -std::numeric_limits<float>::infinity();
+    for (int c = 0; c < 4; ++c) {
+      float v = 0.0f;
+      if (lm_am_val_dtype_ == BM_FLOAT32) {
+        v = static_cast<const float*>(lm_am_vals_.mapped)[c];
+      } else {
+        v = bf16_to_f32(static_cast<const uint16_t*>(lm_am_vals_.mapped)[c]);
+      }
+      int local_idx = 0;
+      if (lm_am_idx_dtype_ == BM_FLOAT32) {
+        const auto* idxf = static_cast<const float*>(lm_am_idxs_.mapped);
+        local_idx = static_cast<int>(idxf[c]);
+      } else {
+        const auto* idxi = static_cast<const int32_t*>(lm_am_idxs_.mapped);
+        local_idx = idxi[c];
+      }
+      if (v > best_val) {
+        best_val = v;
+        best_tok = c * logits_chunk_ + local_idx;
+      }
+    }
+    if (out_next_token) *out_next_token = best_tok;
+
+    if (out_logits_opt) {
+      for (int c = 0; c < 4; ++c) {
+        bm_mem_invalidate_partial_device_mem(bm_, &lm_logits_[c].mem, 0,
+                                             static_cast<unsigned int>(lm_logits_[c].logical_bytes));
+        const auto* src = static_cast<const uint16_t*>(lm_logits_[c].mapped);
+        float* dst = out_logits_opt + static_cast<size_t>(c) * logits_chunk_;
+        for (int j = 0; j < logits_chunk_; ++j) {
+          dst[j] = bf16_to_f32(src[j]);
+        }
+      }
+    }
+    return true;
+  }
+
+  bool decode_one_fast(SessionSlot* slot, int32_t token_id,
+                       int32_t pt, int32_t ph, int32_t pw,
+                       const uint16_t* img_row_bf16,
+                       int* out_next_token, float* out_logits_opt,
+                       bool run_lm = true) {
+    const int pos = slot->token_len;
+    const int win = pick_window(pos + 1, windows_);
+    if (win < 0) {
+      set_err("Decode position exceeds compiled KV windows");
+      return false;
+    }
+    if (slot->kv_cap < win) {
+      if (!grow_slot_kv(slot, win)) return false;
+      dec_mask_slot_id_ = -1;
+    }
+
+    // 1. CPU W8 embedding unpack (or splice image token) + CPU M-RoPE into WC-mapped ION
+    auto* x_dst = static_cast<uint16_t*>(dec_x_a_.mapped);
+    if (img_row_bf16) {
+      std::memcpy(x_dst, img_row_bf16, static_cast<size_t>(hidden_size_) * sizeof(uint16_t));
+    } else {
+      embed_.lookup_bf16(token_id, x_dst);
+    }
+    mrope_.compute_3d_bf16(pt, ph, pw, static_cast<uint16_t*>(dec_cos_.mapped),
+                           static_cast<uint16_t*>(dec_sin_.mapped));
+    prepare_decode_mask(slot->id, pos, win);
+    // prepare_decode_mask already executes cpu_wc_barrier()
+
+    auto& conv_in = slot->conv_parity ? slot->conv_b : slot->conv_a;
+    auto& conv_out = slot->conv_parity ? slot->conv_a : slot->conv_b;
+    const size_t kv_off = static_cast<size_t>(pos) * kv_row_bytes_;
+
+    // 2. Launch qwen35_shift_head (L0..L2 GDN + L3_PreFA -> writes k3/v3 directly into hk[0][pos])
+    {
+      bm_tensor_t ins[7]{};
+      bm_tensor_t outs[5]{};
+      set_bf16_tensor(ins[0], dec_x_a_.view(), {1, 1, hidden_size_});
+      set_bf16_tensor(ins[1], conv_in[0].view(), {3, conv_kernel_, conv_dim_});
+      set_bf16_tensor(ins[2], slot->rec[0].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[3], slot->rec[1].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[4], slot->rec[2].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[5], dec_cos_.view(), {1, 1, 1, rot_dim_});
+      set_bf16_tensor(ins[6], dec_sin_.view(), {1, 1, 1, rot_dim_});
+
+      set_bf16_tensor(outs[0], dec_x_b_.view(), {1, 1, hidden_size_});
+      set_bf16_tensor(outs[1], conv_out[0].view(), {3, conv_kernel_, conv_dim_});
+      set_bf16_tensor(outs[2], dec_qg_.view(), {1, 1, 2 * qdim_});
+      set_bf16_tensor(outs[3], slot->hk[0].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(outs[4], slot->hv[0].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
+
+      if (!bmrt_launch_tensor_ex(bmrt_, shift_head_.name.c_str(), ins, 7, outs, 5, true, false)) {
+        set_err("bmrt_launch_tensor_ex failed for qwen35_shift_head");
+        return false;
+      }
+    }
+
+    // 3. Launch qwen35_shift_stage_{0..S-2} (Zero-Concat FA mk=win + 3 GDN + next PreFA)
+    IonBuf* cur_x = &dec_x_b_;
+    IonBuf* nxt_x = &dec_x_a_;
+    const size_t win_kv_bytes = static_cast<size_t>(win) * kv_row_bytes_;
+    const size_t win_mask_bytes = static_cast<size_t>(win) * sizeof(uint16_t);
+    for (int s = 0; s < num_stages_ - 1; ++s) {
+      const int rec_base = (s + 1) * 3;
+      bm_tensor_t ins[11]{};
+      bm_tensor_t outs[5]{};
+      set_bf16_tensor(ins[0], cur_x->view(), {1, 1, hidden_size_});
+      set_bf16_tensor(ins[1], dec_qg_.view(), {1, 1, 2 * qdim_});
+      set_bf16_tensor(ins[2], slot->hk[s].view(0, win_kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(ins[3], slot->hv[s].view(0, win_kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(ins[4], dec_mask_.view(0, win_mask_bytes), {1, 1, 1, win});
+      set_bf16_tensor(ins[5], conv_in[s + 1].view(), {3, conv_kernel_, conv_dim_});
+      set_bf16_tensor(ins[6], slot->rec[rec_base + 0].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[7], slot->rec[rec_base + 1].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[8], slot->rec[rec_base + 2].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[9], dec_cos_.view(), {1, 1, 1, rot_dim_});
+      set_bf16_tensor(ins[10], dec_sin_.view(), {1, 1, 1, rot_dim_});
+
+      set_bf16_tensor(outs[0], nxt_x->view(), {1, 1, hidden_size_});
+      set_bf16_tensor(outs[1], conv_out[s + 1].view(), {3, conv_kernel_, conv_dim_});
+      set_bf16_tensor(outs[2], dec_qg_.view(), {1, 1, 2 * qdim_});
+      set_bf16_tensor(outs[3], slot->hk[s + 1].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(outs[4], slot->hv[s + 1].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
+
+      if (!bmrt_launch_tensor_ex(bmrt_, shift_stages_[s].name.c_str(), ins, 11, outs, 5, true, false)) {
+        set_err("bmrt_launch_tensor_ex failed for " + shift_stages_[s].name);
+        return false;
+      }
+      std::swap(cur_x, nxt_x);
+    }
+
+    // 4. Launch qwen35_shift_tail (L31_FA_Post, Zero-Concat mk=win)
+    {
+      bm_tensor_t ins[5]{};
+      bm_tensor_t outs[1]{};
+      set_bf16_tensor(ins[0], cur_x->view(), {1, 1, hidden_size_});
+      set_bf16_tensor(ins[1], dec_qg_.view(), {1, 1, 2 * qdim_});
+      set_bf16_tensor(ins[2], slot->hk[num_fa_ - 1].view(0, win_kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(ins[3], slot->hv[num_fa_ - 1].view(0, win_kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+      set_bf16_tensor(ins[4], dec_mask_.view(0, win_mask_bytes), {1, 1, 1, win});
+      set_bf16_tensor(outs[0], nxt_x->view(), {1, 1, hidden_size_});
+
+      if (!bmrt_launch_tensor_ex(bmrt_, shift_tail_.name.c_str(), ins, 5, outs, 1, true, false)) {
+        set_err("bmrt_launch_tensor_ex failed for qwen35_shift_tail");
+        return false;
+      }
+      std::swap(cur_x, nxt_x);
+    }
+
+    slot->token_len = pos + 1;
+    slot->conv_parity = !slot->conv_parity;
+
+    if (run_lm) {
+      int next_tok = 0;
+      if (!run_lm_head(cur_x->view(), &next_tok, out_logits_opt)) return false;
+      slot->last_next_token = next_tok;
+      if (out_next_token) *out_next_token = next_tok;
+    } else {
+      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+        set_err("bm_thread_sync failed after intermediate decode step");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  template <typename ImgRowFn>
+  bool prefill_chunk(SessionSlot* slot, const int32_t* chunk_ids, int L,
+                     int tok_base_in_call, int total_call_count,
+                     const int32_t* pos3_opt, int abs_pos_base,
+                     ImgRowFn&& img_row_for,
+                     int* out_next_token, float* out_logits_opt) {
+    const int kv_len = slot->token_len;
+    const int new_total = kv_len + L;
+    const int win = pick_window(new_total, windows_);
+    if (win < 0) {
+      set_err("Prefill chunk exceeds compiled KV windows");
+      return false;
+    }
+    if (slot->kv_cap < win) {
+      if (!grow_slot_kv(slot, win)) return false;
+    }
+
+    // 1. Fill embeddings [1, L, H] + M-RoPE cos/sin [1, L, 1, rot_dim] in WC-mapped ION
+    auto* x_dst = static_cast<uint16_t*>(pf_x_a_.mapped);
+    auto* cos_dst = static_cast<uint16_t*>(pf_cos_.mapped);
+    auto* sin_dst = static_cast<uint16_t*>(pf_sin_.mapped);
+    for (int i = 0; i < L; ++i) {
+      const uint16_t* img_r = img_row_for(tok_base_in_call + i);
+      if (img_r) {
+        std::memcpy(x_dst + static_cast<size_t>(i) * hidden_size_, img_r,
+                    static_cast<size_t>(hidden_size_) * sizeof(uint16_t));
+      } else {
+        embed_.lookup_bf16(chunk_ids[i], x_dst + static_cast<size_t>(i) * hidden_size_);
+      }
+      int32_t pt, ph, pw;
+      if (pos3_opt) {
+        pt = pos3_opt[0 * total_call_count + tok_base_in_call + i];
+        ph = pos3_opt[1 * total_call_count + tok_base_in_call + i];
+        pw = pos3_opt[2 * total_call_count + tok_base_in_call + i];
+      } else {
+        pt = ph = pw = abs_pos_base + i;
+      }
+      mrope_.compute_3d_bf16(pt, ph, pw,
+                             cos_dst + static_cast<size_t>(i) * rot_dim_,
+                             sin_dst + static_cast<size_t>(i) * rot_dim_);
+    }
+    cpu_wc_barrier();
+
+    // Determine FA strategy once for all 8 FA layers in this chunk:
+    // Fast path: exact causal (L, kv_len + L) in qwen35_pf_fa_causal (0 mask bandwidth!)
+    const bool use_fa_causal = (pf_fa_causal_.info != nullptr &&
+                                fa_causal_set_.count({L, new_total}) > 0);
+    int fa_tile_mq = L;
+    if (!use_fa_causal) {
+      auto it = fa_mask_mqs_by_mk_.find(win);
+      if (it == fa_mask_mqs_by_mk_.end()) {
+        set_err("No qwen35_pf_fa bucket for mk=" + std::to_string(win));
+        return false;
+      }
+      fa_tile_mq = -1;
+      for (int cand : it->second) {
+        if (cand <= L && (L % cand) == 0) {
+          fa_tile_mq = cand;
+          break;
+        }
+      }
+      if (fa_tile_mq <= 0) {
+        set_err("No qwen35_pf_fa mq tile divides L=" + std::to_string(L) + " for mk=" + std::to_string(win));
+        return false;
+      }
+      // If single tile (L == fa_tile_mq), fill mask ONCE for all 8 FA layers!
+      if (fa_tile_mq == L) {
+        fill_pf_causal_mask(kv_len, L, win);
+      }
+    }
+
+    auto& conv_in = slot->conv_parity ? slot->conv_b : slot->conv_a;
+    auto& conv_out = slot->conv_parity ? slot->conv_a : slot->conv_b;
+    const size_t single_conv_b = static_cast<size_t>(conv_kernel_) * conv_dim_ * sizeof(uint16_t);
+    const size_t x_chunk_b = static_cast<size_t>(L) * hidden_size_ * sizeof(uint16_t);
+    const size_t cos_chunk_b = static_cast<size_t>(L) * rot_dim_ * sizeof(uint16_t);
+    const size_t k_chunk_b = static_cast<size_t>(L) * num_k_heads_ * head_v_dim_ * sizeof(uint16_t);
+    const size_t v_chunk_b = static_cast<size_t>(L) * num_v_heads_ * head_v_dim_ * sizeof(uint16_t);
+    const size_t g_chunk_b = static_cast<size_t>(L) * num_v_heads_ * sizeof(uint16_t);
+    const size_t q_fa_chunk_b = static_cast<size_t>(L) * qdim_ * sizeof(uint16_t);
+    const size_t kv_chunk_b = static_cast<size_t>(L) * kv_row_bytes_;
+
+    IonBuf* cur_x = &pf_x_a_;
+    IonBuf* nxt_x = &pf_x_b_;
+
+    // 2. Run all 32 layers in static 4-core Batched Prefill
+    for (int lid = 0; lid < num_layers_; ++lid) {
+      const int stage_idx = lid / 4;
+      const int offset = lid % 4;
+      if (offset < 3) {
+        // --- Linear-Attention (GDN) Layer ---
+        const int lin_idx = stage_idx * 3 + offset;
+        const size_t conv_off = static_cast<size_t>(offset) * single_conv_b;
+        bm_device_mem_t c_in_view = conv_in[stage_idx].view(conv_off, single_conv_b);
+        bm_device_mem_t c_out_view = conv_out[stage_idx].view(conv_off, single_conv_b);
+
+        // 2a. pf_L{lid}_pre -> writes conv_out directly into ping-pong conv_out[stage_idx][offset]
+        {
+          bm_tensor_t ins[2]{};
+          bm_tensor_t outs[7]{};
+          set_bf16_tensor(ins[0], cur_x->view(0, x_chunk_b), {1, L, hidden_size_});
+          set_bf16_tensor(ins[1], c_in_view, {1, conv_kernel_, conv_dim_});
+
+          set_bf16_tensor(outs[0], pf_gdn_q_.view(0, k_chunk_b), {1, L, num_k_heads_, head_v_dim_});
+          set_bf16_tensor(outs[1], pf_gdn_k_.view(0, k_chunk_b), {1, L, num_k_heads_, head_v_dim_});
+          set_bf16_tensor(outs[2], pf_gdn_v_.view(0, v_chunk_b), {1, L, num_v_heads_, head_v_dim_});
+          set_bf16_tensor(outs[3], pf_gdn_g_.view(0, g_chunk_b), {1, L, num_v_heads_});
+          set_bf16_tensor(outs[4], pf_gdn_beta_.view(0, g_chunk_b), {1, L, num_v_heads_});
+          set_bf16_tensor(outs[5], pf_gdn_z_.view(0, v_chunk_b), {1, L, num_v_heads_ * head_v_dim_});
+          set_bf16_tensor(outs[6], c_out_view, {1, conv_kernel_, conv_dim_});
+
+          if (!bmrt_launch_tensor_ex(bmrt_, pf_pre_[lid].name.c_str(), ins, 2, outs, 7, true, false)) {
+            set_err("bmrt_launch_tensor_ex failed for " + pf_pre_[lid].name);
+            return false;
+          }
+        }
+
+        // 2b. Shared weight-free 4-core static qwen35_pf_gdn (supports L=2048 via 2 x L=1024)
+        {
+          const int gdn_max = gdn_lens_.back();
+          const int step_l = (gdn_chunk_by_len_.count(L) > 0) ? L : gdn_max;
+          if (L % step_l != 0 || gdn_chunk_by_len_.count(step_l) == 0) {
+            set_err("Unsupported GDN prefill L=" + std::to_string(L));
+            return false;
+          }
+          const int C = gdn_chunk_by_len_[step_l];
+          const auto& gc = *gdn_dev_consts_.at(C);
+          const int halves = L / step_l;
+          const size_t k_sb = static_cast<size_t>(step_l) * num_k_heads_ * head_v_dim_ * sizeof(uint16_t);
+          const size_t v_sb = static_cast<size_t>(step_l) * num_v_heads_ * head_v_dim_ * sizeof(uint16_t);
+          const size_t g_sb = static_cast<size_t>(step_l) * num_v_heads_ * sizeof(uint16_t);
+
+          for (int h = 0; h < halves; ++h) {
+            // Ping-pong rec between slot->rec[lin_idx] and pf_rec_tmp_ (avoid input==output aliasing!)
+            IonBuf* r_in = (h % 2 == 0) ? &slot->rec[lin_idx] : &pf_rec_tmp_;
+            IonBuf* r_out = (h % 2 == 0) ? &pf_rec_tmp_ : &slot->rec[lin_idx];
+            bm_tensor_t ins[10]{};
+            bm_tensor_t outs[2]{};
+            set_bf16_tensor(ins[0], pf_gdn_q_.view(h * k_sb, k_sb), {1, step_l, num_k_heads_, head_v_dim_});
+            set_bf16_tensor(ins[1], pf_gdn_k_.view(h * k_sb, k_sb), {1, step_l, num_k_heads_, head_v_dim_});
+            set_bf16_tensor(ins[2], pf_gdn_v_.view(h * v_sb, v_sb), {1, step_l, num_v_heads_, head_v_dim_});
+            set_bf16_tensor(ins[3], pf_gdn_g_.view(h * g_sb, g_sb), {1, step_l, num_v_heads_});
+            set_bf16_tensor(ins[4], pf_gdn_beta_.view(h * g_sb, g_sb), {1, step_l, num_v_heads_});
+            set_bf16_tensor(ins[5], r_in->view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+            set_bf16_tensor(ins[6], gc.tril_t.view(), {C, C});
+            set_bf16_tensor(ins[7], gc.tril_inc.view(), {1, 1, C, C});
+            set_bf16_tensor(ins[8], gc.block_masks.view(), {gc.stop_step, 1, C, C});
+            set_bf16_tensor(ins[9], gc.eye.view(), {1, 1, C, C});
+
+            set_bf16_tensor(outs[0], pf_gdn_core_.view(h * v_sb, v_sb), {1, step_l, num_v_heads_, head_v_dim_});
+            set_bf16_tensor(outs[1], r_out->view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+
+            if (!bmrt_launch_tensor_ex(bmrt_, pf_gdn_.name.c_str(), ins, 10, outs, 2, true, false)) {
+              set_err("bmrt_launch_tensor_ex failed for qwen35_pf_gdn");
+              return false;
+            }
+          }
+          if (halves % 2 == 1) {
+            // O(1) zero-copy ownership swap: pf_rec_tmp_ holds the updated state, old slot->rec
+            // becomes next layer's scratch (ordered strictly in TPU command FIFO, zero sync/d2d!).
+            std::swap(slot->rec[lin_idx], pf_rec_tmp_);
+          }
+        }
+
+        // 2c. pf_L{lid}_post (linear_norm * z_silu -> out_proj -> +res -> Dense SwiGLU MLP)
+        {
+          bm_tensor_t ins[3]{};
+          bm_tensor_t outs[1]{};
+          set_bf16_tensor(ins[0], cur_x->view(0, x_chunk_b), {1, L, hidden_size_});
+          set_bf16_tensor(ins[1], pf_gdn_core_.view(0, v_chunk_b), {1, L, num_v_heads_, head_v_dim_});
+          set_bf16_tensor(ins[2], pf_gdn_z_.view(0, v_chunk_b), {1, L, num_v_heads_ * head_v_dim_});
+          set_bf16_tensor(outs[0], nxt_x->view(0, x_chunk_b), {1, L, hidden_size_});
+
+          if (!bmrt_launch_tensor_ex(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
+            set_err("bmrt_launch_tensor_ex failed for " + pf_post_[lid].name);
+            return false;
+          }
+        }
+        std::swap(cur_x, nxt_x);
+      } else {
+        // --- Full-Attention (FA) Layer ---
+        const int fa_idx = stage_idx;
+        const size_t kv_write_off = static_cast<size_t>(kv_len) * kv_row_bytes_;
+
+        // 2a. pf_L{lid}_pre -> writes k_new, v_new directly into slot->hk/hv[fa_idx][kv_len..]
+        {
+          bm_tensor_t ins[3]{};
+          bm_tensor_t outs[4]{};
+          set_bf16_tensor(ins[0], cur_x->view(0, x_chunk_b), {1, L, hidden_size_});
+          set_bf16_tensor(ins[1], pf_cos_.view(0, cos_chunk_b), {1, L, 1, rot_dim_});
+          set_bf16_tensor(ins[2], pf_sin_.view(0, cos_chunk_b), {1, L, 1, rot_dim_});
+
+          set_bf16_tensor(outs[0], pf_fa_q_.view(0, q_fa_chunk_b), {1, L, num_q_heads_, attn_head_dim_});
+          set_bf16_tensor(outs[1], slot->hk[fa_idx].view(kv_write_off, kv_chunk_b), {1, L, num_kv_heads_, attn_head_dim_});
+          set_bf16_tensor(outs[2], slot->hv[fa_idx].view(kv_write_off, kv_chunk_b), {1, L, num_kv_heads_, attn_head_dim_});
+          set_bf16_tensor(outs[3], pf_fa_gate_.view(0, q_fa_chunk_b), {1, L, qdim_});
+
+          if (!bmrt_launch_tensor_ex(bmrt_, pf_pre_[lid].name.c_str(), ins, 3, outs, 4, true, false)) {
+            set_err("bmrt_launch_tensor_ex failed for " + pf_pre_[lid].name);
+            return false;
+          }
+        }
+
+        // 2b. Shared 4-core static FA (zero-mask causal fast path OR tiled explicit mask)
+        if (use_fa_causal) {
+          const size_t total_kv_b = static_cast<size_t>(new_total) * kv_row_bytes_;
+          bm_tensor_t ins[3]{};
+          bm_tensor_t outs[1]{};
+          set_bf16_tensor(ins[0], pf_fa_q_.view(0, q_fa_chunk_b), {1, L, num_q_heads_, attn_head_dim_});
+          set_bf16_tensor(ins[1], slot->hk[fa_idx].view(0, total_kv_b), {1, new_total, num_kv_heads_, attn_head_dim_});
+          set_bf16_tensor(ins[2], slot->hv[fa_idx].view(0, total_kv_b), {1, new_total, num_kv_heads_, attn_head_dim_});
+          set_bf16_tensor(outs[0], pf_fa_out_.view(0, q_fa_chunk_b), {1, L, qdim_});
+
+          if (!bmrt_launch_tensor_ex(bmrt_, pf_fa_causal_.name.c_str(), ins, 3, outs, 1, true, false)) {
+            set_err("bmrt_launch_tensor_ex failed for qwen35_pf_fa_causal");
+            return false;
+          }
+        } else {
+          const size_t win_kv_b = static_cast<size_t>(win) * kv_row_bytes_;
+          const size_t tile_q_b = static_cast<size_t>(fa_tile_mq) * qdim_ * sizeof(uint16_t);
+          const size_t tile_mask_b = static_cast<size_t>(fa_tile_mq) * static_cast<size_t>(win) * sizeof(uint16_t);
+          const int n_tiles = L / fa_tile_mq;
+          for (int t = 0; t < n_tiles; ++t) {
+            if (n_tiles > 1) {
+              // Sync before mutating shared pf_mask_ for the next tile
+              if (t > 0 && bm_thread_sync(bm_) != BM_SUCCESS) {
+                set_err("bm_thread_sync failed between FA mask tiles");
+                return false;
+              }
+              fill_pf_causal_mask(kv_len + t * fa_tile_mq, fa_tile_mq, win);
+            }
+            bm_tensor_t ins[4]{};
+            bm_tensor_t outs[1]{};
+            set_bf16_tensor(ins[0], pf_fa_q_.view(t * tile_q_b, tile_q_b), {1, fa_tile_mq, num_q_heads_, attn_head_dim_});
+            set_bf16_tensor(ins[1], slot->hk[fa_idx].view(0, win_kv_b), {1, win, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(ins[2], slot->hv[fa_idx].view(0, win_kv_b), {1, win, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(ins[3], pf_mask_.view(0, tile_mask_b), {1, 1, fa_tile_mq, win});
+            set_bf16_tensor(outs[0], pf_fa_out_.view(t * tile_q_b, tile_q_b), {1, fa_tile_mq, qdim_});
+
+            if (!bmrt_launch_tensor_ex(bmrt_, pf_fa_.name.c_str(), ins, 4, outs, 1, true, false)) {
+              set_err("bmrt_launch_tensor_ex failed for qwen35_pf_fa");
+              return false;
+            }
+          }
+          if (n_tiles > 1 && bm_thread_sync(bm_) != BM_SUCCESS) {
+            set_err("bm_thread_sync failed after tiled qwen35_pf_fa");
+            return false;
+          }
+        }
+
+        // 2c. pf_L{lid}_post (Sigmoid(gate) * fa -> o_proj -> +res -> Dense SwiGLU MLP)
+        {
+          bm_tensor_t ins[3]{};
+          bm_tensor_t outs[1]{};
+          set_bf16_tensor(ins[0], cur_x->view(0, x_chunk_b), {1, L, hidden_size_});
+          set_bf16_tensor(ins[1], pf_fa_out_.view(0, q_fa_chunk_b), {1, L, qdim_});
+          set_bf16_tensor(ins[2], pf_fa_gate_.view(0, q_fa_chunk_b), {1, L, qdim_});
+          set_bf16_tensor(outs[0], nxt_x->view(0, x_chunk_b), {1, L, hidden_size_});
+
+          if (!bmrt_launch_tensor_ex(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
+            set_err("bmrt_launch_tensor_ex failed for " + pf_post_[lid].name);
+            return false;
+          }
+        }
+        std::swap(cur_x, nxt_x);
+      }
+    }
+
+    slot->token_len = new_total;
+    slot->conv_parity = !slot->conv_parity;
+    dec_mask_slot_id_ = -1;
+
+    if (out_next_token || out_logits_opt) {
+      const size_t last_row_off = static_cast<size_t>(L - 1) * hidden_size_ * sizeof(uint16_t);
+      const size_t row_b = static_cast<size_t>(hidden_size_) * sizeof(uint16_t);
+      int next_tok = 0;
+      if (!run_lm_head(cur_x->view(last_row_off, row_b), &next_tok, out_logits_opt)) return false;
+      slot->last_next_token = next_tok;
+      if (out_next_token) *out_next_token = next_tok;
+    } else {
+      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+        set_err("bm_thread_sync failed after prefill chunk");
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void fill_pf_causal_mask(int history_len, int mq, int mk) {
+    auto* dst = static_cast<uint16_t*>(pf_mask_.mapped);
+    const uint16_t kNeg = f32_to_bf16(-10000.0f);
+    for (int i = 0; i < mq; ++i) {
+      uint16_t* row = dst + static_cast<size_t>(i) * mk;
+      const int valid = std::min(mk, history_len + i + 1);
+      if (valid > 0) std::memset(row, 0, static_cast<size_t>(valid) * sizeof(uint16_t));
+      for (int j = valid; j < mk; ++j) row[j] = kNeg;
+    }
+    cpu_wc_barrier();
+  }
+
+  struct GdnDevConsts {
+    int C = 0;
+    int stop_step = 0;
+    IonBuf tril_t;
+    IonBuf tril_inc;
+    IonBuf block_masks;
+    IonBuf eye;
+  };
+
+  mutable std::mutex mu_;
+  bm_handle_t bm_ = nullptr;
+  void* bmrt_ = nullptr;
+  int dev_id_ = 0;
+  int eos_id_ = 0;
+
+  std::vector<std::string> net_names_;
+  std::unordered_map<std::string, const bm_net_info_t*> net_map_;
+
+  NetRef shift_head_;
+  std::vector<NetRef> shift_stages_;
+  NetRef shift_tail_;
+  NetRef lm_head_;
+  NetRef pf_gdn_;
+  NetRef pf_fa_causal_;
+  NetRef pf_fa_;
+  NetRef vit_net_;
+  std::vector<NetRef> pf_pre_;
+  std::vector<NetRef> pf_post_;
+
+  int hidden_size_ = 0;
+  int vocab_size_ = 0;
+  int logits_chunk_ = 0;
+  bm_data_type_t lm_am_val_dtype_ = BM_FLOAT32;
+  bm_data_type_t lm_am_idx_dtype_ = BM_INT32;
+  int capacity_ = 0;
+  int num_stages_ = 0;
+  int num_layers_ = 0;
+  int num_fa_ = 0;
+  int num_lin_ = 0;
+  int conv_kernel_ = 4;
+  int conv_dim_ = 8192;
+  int num_k_heads_ = 16;
+  int num_v_heads_ = 32;
+  int head_v_dim_ = 128;
+  int num_q_heads_ = 16;
+  int num_kv_heads_ = 4;
+  int attn_head_dim_ = 256;
+  int qdim_ = 4096;
+  int rot_dim_ = 64;
+  int vit_max_patches_ = 0;
+  int vit_patch_dim_ = 1536;
+
+  size_t rec_layer_bytes_ = 0;
+  size_t conv_stage_bytes_ = 0;
+  size_t kv_row_bytes_ = 0;
+  size_t max_pf_mask_bytes_ = 0;
+  int max_pf_len_ = 0;
+
+  std::vector<int> windows_;
+  std::vector<int> pf_lens_;
+  std::vector<int> gdn_lens_;
+  std::unordered_map<int, int> gdn_chunk_by_len_;
+  std::map<std::pair<int, int>, int> fa_causal_set_;
+  std::unordered_map<int, std::vector<int>> fa_mask_mqs_by_mk_;
+
+  EmbedTable embed_;
+  MRopeTable mrope_;
+
+  // Shared Decode scratch
+  IonBuf dec_x_a_;
+  IonBuf dec_x_b_;
+  IonBuf dec_qg_;
+  IonBuf dec_cos_;
+  IonBuf dec_sin_;
+  IonBuf dec_mask_;
+  IonBuf lm_logits_[4];
+  IonBuf lm_am_vals_;
+  IonBuf lm_am_idxs_;
+  int dec_mask_slot_id_ = -1;
+  int dec_mask_win_ = 0;
+  int dec_mask_valid_ = 0;
+
+  // Shared Prefill scratch
+  IonBuf pf_x_a_;
+  IonBuf pf_x_b_;
+  IonBuf pf_cos_;
+  IonBuf pf_sin_;
+  IonBuf pf_gdn_q_;
+  IonBuf pf_gdn_k_;
+  IonBuf pf_gdn_v_;
+  IonBuf pf_gdn_g_;
+  IonBuf pf_gdn_beta_;
+  IonBuf pf_gdn_z_;
+  IonBuf pf_gdn_core_;
+  IonBuf pf_rec_tmp_;
+  IonBuf pf_fa_q_;
+  IonBuf pf_fa_gate_;
+  IonBuf pf_fa_out_;
+  IonBuf pf_mask_;
+  std::unordered_map<int, std::unique_ptr<GdnDevConsts>> gdn_dev_consts_;
+
+  // Shared ViT scratch
+  IonBuf vit_in_px_;
+  IonBuf vit_in_pid_;
+  IonBuf vit_in_pidx_;
+  IonBuf vit_in_pw_;
+  IonBuf vit_out_;
+
+  // Multi-slot ION sessions
+  int next_slot_id_ = 0;
+  std::unordered_map<int, std::unique_ptr<SessionSlot>> slots_;
+  SessionSlot* active_slot_ = nullptr;
+};
+
+}  // namespace
+}  // namespace q35
+}  // namespace cv84x6
+
+extern "C" {
+
+void* cv_q35f_open(const char* bmodel_path, int dev_id, int eos_id, int capacity) {
+  if (!bmodel_path || !*bmodel_path) {
+    cv84x6::q35::set_err("Empty bmodel_path");
+    return nullptr;
+  }
+  auto eng = std::make_unique<cv84x6::q35::Qwen35FastEngine>();
+  if (!eng->open(bmodel_path, dev_id, eos_id, capacity)) {
+    return nullptr;
+  }
+  return eng.release();
+}
+
+void cv_q35f_close(void* handle) {
+  delete static_cast<cv84x6::q35::Qwen35FastEngine*>(handle);
+}
+
+const char* cv_q35f_last_error(void) { return cv84x6::q35::g_last_err.c_str(); }
+
+int cv_q35f_net_count(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->net_count() : 0;
+}
+
+const char* cv_q35f_net_name(void* handle, int index) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->net_name(index) : nullptr;
+}
+
+int cv_q35f_hidden_size(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->hidden_size() : 0;
+}
+
+int cv_q35f_vocab_size(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->vocab_size() : 0;
+}
+
+int cv_q35f_capacity(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->capacity() : 0;
+}
+
+int cv_q35f_has_vision(void* handle) {
+  return (handle && static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->has_vision()) ? 1 : 0;
+}
+
+int cv_q35f_vit_max_patches(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->vit_max_patches() : 0;
+}
+
+int cv_q35f_session_create(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->create_slot() : -1;
+}
+
+bool cv_q35f_session_destroy(void* handle, int slot_id) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->destroy_slot(slot_id) : false;
+}
+
+bool cv_q35f_session_select(void* handle, int slot_id) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->select_slot(slot_id) : false;
+}
+
+bool cv_q35f_reset(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->reset_active() : false;
+}
+
+int cv_q35f_length(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->active_length() : 0;
+}
+
+size_t cv_q35f_session_state_bytes(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->session_state_bytes() : 0;
+}
+
+size_t cv_q35f_kv_bytes_per_token(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->kv_bytes_per_token() : 0;
+}
+
+size_t cv_q35f_linear_state_bytes(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->linear_state_bytes() : 0;
+}
+
+bool cv_q35f_vit(void* handle, int num_patches,
+                 const float* pixels, const int32_t* pos_ids,
+                 const int32_t* pos_idx, const float* pos_weight,
+                 uint16_t* out_bf16) {
+  if (!handle) return false;
+  return static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->run_vit(
+      num_patches, pixels, pos_ids, pos_idx, pos_weight, out_bf16);
+}
+
+bool cv_q35f_append(void* handle,
+                    const int32_t* token_ids, int count,
+                    const int32_t* pos3_opt,
+                    int num_images, const int32_t* img_offsets,
+                    const int32_t* img_counts, const uint16_t* img_embeds_bf16,
+                    int* out_next_token, float* out_logits_opt) {
+  if (!handle) return false;
+  return static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->append(
+      token_ids, count, pos3_opt, num_images, img_offsets, img_counts, img_embeds_bf16,
+      out_next_token, out_logits_opt);
+}
+
+size_t cv_q35f_snapshot_size(void* handle) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->snapshot_size() : 0;
+}
+
+bool cv_q35f_snapshot_save(void* handle, uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->snapshot_save(dst, max_bytes, out_bytes) : false;
+}
+
+bool cv_q35f_snapshot_restore(void* handle, const uint8_t* src, size_t bytes) {
+  return handle ? static_cast<cv84x6::q35::Qwen35FastEngine*>(handle)->snapshot_restore(src, bytes) : false;
+}
+
+}  // extern "C"

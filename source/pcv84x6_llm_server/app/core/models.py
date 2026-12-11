@@ -16,7 +16,15 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import huihui_memory, procs
-from .downloader import HUIHUI_ARTIFACTS, HUIHUI_ID, QWEN4_128K_ID, catalog_entry, missing_required
+from .downloader import (
+    HUIHUI_ARTIFACTS,
+    HUIHUI_ID,
+    QWEN35_4B_128K_ID,
+    QWEN35_9B_128K_ID,
+    QWEN4_128K_ID,
+    catalog_entry,
+    missing_required,
+)
 from .procs import PopenLike
 
 BASE = Path(__file__).resolve().parent.parent.parent
@@ -300,6 +308,7 @@ class ModelInfo:
     #: build serve one knowledge base (MYS-2706).
     vector_family: str = ""
     qwen4_volume: bool = False
+    qwen35_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
     # from the loaded worker, since it depends on the bmodel's lm_head.
     supports_sampling: bool = True
@@ -615,16 +624,33 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 if ocr_names:
                     primary = sorted(ocr_names)[0]
         from ..engine.qwen4.layout import volume_manifest
+        from ..engine.qwen35.layout import volume_manifest as qwen35_volume_manifest
         try:
             qwen4 = volume_manifest(primary)
         except (OSError, ValueError, AttributeError):
             qwen4 = None
+        try:
+            qwen35 = None if qwen4 else qwen35_volume_manifest(primary)
+        except (OSError, ValueError, AttributeError):
+            qwen35 = None
         meta = read_bmodel_meta(primary)
         if qwen4:
             from ..engine.qwen4.layout import external_weight_files
             ext_ok = all(p.is_file() for p in external_weight_files(qwen4, primary.parent))
             has_config = (primary.parent / "config/tiktoken.model").is_file() and ext_ok
             meta.update(context_length=qwen4["capacity"], supports_vision=bool(qwen4["grid"]))
+        elif qwen35:
+            from ..engine.qwen35.layout import external_weight_files as qwen35_external_weight_files
+            ext_ok = all(p.is_file() for p in qwen35_external_weight_files(qwen35, primary.parent))
+            has_config = (
+                (primary.parent / "config/tokenizer.json").is_file()
+                and (primary.parent / "config/config.json").is_file()
+                and ext_ok
+            )
+            meta.update(
+                context_length=int(qwen35["capacity"]),
+                supports_vision=bool(qwen35.get("has_vit")),
+            )
         # The primary build goes first: ``_worker_cmdline`` loads
         # ``bmodel_files[0]``, and for OCR that has to be the detector, not
         # whichever name sorts first.
@@ -641,7 +667,8 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 bmodel_files=[str(p.relative_to(entry)) for p in ordered],
                 has_config=has_config,
                 qwen4_volume=bool(qwen4),
-                supports_sampling=not bool(qwen4),
+                qwen35_volume=bool(qwen35),
+                supports_sampling=not (bool(qwen4) or bool(qwen35)),
                 context_length=meta["context_length"],
                 supports_vision=meta["supports_vision"],
                 # The catalogue says which builds share a vector space; any other
@@ -974,7 +1001,7 @@ class ModelManager:
         """
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
-        if info.qwen4_volume or (own / marker).exists():
+        if info.qwen4_volume or info.qwen35_volume or (own / marker).exists():
             return own
         if info.kind == "asr" and (
             is_firered_asr2(info.model_id)
@@ -1021,9 +1048,10 @@ class ModelManager:
             old.has_config = new.has_config
             if not old.loaded and old.pid is None and old.operation is None:
                 # Not running: capabilities still come from the file name.
-                if old.qwen4_volume != new.qwen4_volume and not old.loaded:
+                if (old.qwen4_volume != new.qwen4_volume or old.qwen35_volume != new.qwen35_volume) and not old.loaded:
                     old.supports_sampling = new.supports_sampling
                 old.qwen4_volume = new.qwen4_volume
+                old.qwen35_volume = new.qwen35_volume
                 old.kind = new.kind
                 old.context_length = new.context_length
                 old.supports_vision = new.supports_vision
@@ -3152,7 +3180,7 @@ class ModelManager:
         Caller holds the lock.
         """
         model_id = info.model_id
-        if model_id in (HUIHUI_ID, QWEN4_128K_ID):
+        if model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID):
             if self.check_catalog_bundle is None:
                 missing, invalid = missing_required(model_id, Path(info.path)), []
             else:
@@ -3182,6 +3210,20 @@ class ModelManager:
                         q4_plan["mode"],
                         self.static_bytes(info) / 2**20,
                         q4_plan["host_bytes"] / 2**20,
+                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
+                    )
+            elif info.qwen35_volume and info.bmodel_files:
+                from ..engine.qwen35.layout import qwen35_external_memory_plan
+                q35_plan = qwen35_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
+                if q35_plan is not None:
+                    host_need += int(q35_plan["host_bytes"])
+                    logger.info(
+                        "Qwen3.5 fused4 admission %s: embed_mem=%s est_ion=%.1f MiB "
+                        "host_weights=%.1f MiB avail_host=%s",
+                        model_id,
+                        q35_plan["mode"],
+                        self.static_bytes(info) / 2**20,
+                        q35_plan["host_bytes"] / 2**20,
                         f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
                     )
             if avail is not None and avail < host_need:

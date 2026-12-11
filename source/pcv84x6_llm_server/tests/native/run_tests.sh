@@ -101,3 +101,10 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
   -o "$out/test_firered_asr2_engine" -lpthread
 
 "$out/test_firered_asr2_engine"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/qwen35_fast_engine.cpp" "$here/fake_bm.cpp" "$here/test_qwen35_fast_engine.cpp" \
+  -o "$out/test_qwen35_fast_engine" -lpthread
+
+"$out/test_qwen35_fast_engine"

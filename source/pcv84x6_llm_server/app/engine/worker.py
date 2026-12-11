@@ -149,6 +149,16 @@ def build_backend(
                 sys.path.insert(0, str(companion))
             from .qwen4.backend import Qwen4Backend
             return Qwen4Backend(model_path, model_id, lib_path, dev_id)
+        from .qwen35.layout import volume_manifest as qwen35_volume_manifest
+        if qwen35_volume_manifest(model_path):
+            from .qwen35.backend import Qwen35Backend
+            return Qwen35Backend(
+                model_path,
+                model_id,
+                tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
+                lib_path=lib_path,
+                dev_id=dev_id,
+            )
         return NativeBackend(
             model_path,
             tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),

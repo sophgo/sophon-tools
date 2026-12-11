@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.57 Qwen3.5-9B / Qwen3.5-4B 128K 四核静态融合原生引擎接入（40d87598，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`40d8759861d31e0559fefe533d4a67bff091f29d` 的完整 `native/` 目录，
+子树为 `33111502fcb07bd5ca5251002da8f5de8739546e`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `dce229fba876510b4df81681b781509cb55c903c256dd8712f0f16cc2c32f0c8`（1866520 字节）。
+
+同步 MYS-3459 新增 Qwen3.5-9B / Qwen3.5-4B 128K 四核静态融合原生引擎（`native/src/qwen35_fast_engine.cpp`：8 段 Shift-Stage、多档静态 Prefill + GDN `L=512` 3D Schur-Apply、CPU W8 词嵌入 `embed_w8.bin` + 3D M-RoPE、ION `mmap` 零拷贝、O10 多槽并发、Host-RAM Prefix Cache 与动态 4 核 BF16 ViT），更新 DFSS `qwen3.5-9b-128k` 与 `qwen3.5-4b-128k` 8 文件目录与加载校验；完整保留全部既有 C API 导出符号（含 Valen / Qwen4 / FireRedASR2，零符号删除）并新增 23 个 `cv_q35f_*` 入口；宿主机 7 套原生 C++ 单测（`test_qwen35_fast_engine` 207/207 + ASan/UBSan、Qwen4 659/659、FireRedASR2 67/67、VL embedding 761/761）、Python `pytest` 及 10152（32 GB）全套实测（4B 39.47 tok/s / 4.34 GiB ION、9B 22.74 tok/s / 6.87 GiB ION、9B+4B 同板共存 11.21 GiB、NaN 投毒 2K–64K NIAH 5/5、ViT 与 HTTP/SSE 4 并发）全通过。
+
 ## v0.6.56 FireRedASR2-AED 四核静态多桶原生引擎接入（1fd440f0，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
