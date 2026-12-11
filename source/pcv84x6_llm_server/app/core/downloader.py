@@ -187,14 +187,14 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
 QWEN4_128K_ID = "qwen4-35b-a3b-128k"
 QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
 QWEN4_128K_ARTIFACTS = (
-    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_batched_pf_1024.bmodel",
-     19_067_863_040, "1bb559b1a6ead6f8df7f37791017380d"),
+    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_p1_shift.bmodel",
+     19_079_376_896, "574f708993949554a70fab4bf657367a"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_w8.bin",
      516_505_664, "479ee01feea20028d4b3e2e79209588d"),
     ("model-manifest.json",
-     1_608, "b9e49ce09f241234fee618d3f6b02452"),
+     2_451, "8f9ca63fd8a586c6a5b3c6afa52d4377"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
