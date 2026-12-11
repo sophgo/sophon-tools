@@ -123,6 +123,41 @@ class Qwen4Backend(EngineBackend):
         return encode(self.tokenizer, text, images, self.config["image_token_id"],
                       (h // merge) * (w // merge))
 
+    def snapshot_points(self, tokens):
+        """Snapshot after a substantial leading system message (>=128 tokens).
+
+        Enables single-turn prefix cache hits when different user questions share
+        a long system prompt, while avoiding split overhead on short default
+        system headers (<128 tokens) or user-only prompts.
+        """
+        if not getattr(tokens, "cacheable", True):
+            return []
+        toks = list(tokens)
+        n = len(toks)
+        if n < 136 or not hasattr(self.tokenizer, "encode_single_token"):
+            return []
+        try:
+            im_start = self.tokenizer.encode_single_token("<|im_start|>")
+            im_end = self.tokenizer.encode_single_token("<|im_end|>")
+        except KeyError:
+            return []
+        if toks[0] != im_start:
+            return []
+        sys_toks = self.tokenizer.encode_ordinary("system")
+        if not sys_toks or toks[1 : 1 + len(sys_toks)] != sys_toks:
+            return []
+        try:
+            end_idx = toks.index(im_end)
+        except ValueError:
+            return []
+        # Include "<|im_end|>" and trailing newline token if present before next turn.
+        cut = end_idx + 1
+        if cut < n and toks[cut] != im_start:
+            cut += 1
+        if 128 <= cut < n and im_start in toks[cut:]:
+            return [cut]
+        return []
+
     async def new_session(self):
         multi_slot = bool(
             getattr(self, "fused4", False)

@@ -625,3 +625,195 @@ async def test_fused4_multislot_scheduler_concurrent_streaming_and_zero_bleed():
         assert len(vol.destroyed) == 9
     finally:
         await sched.stop()
+
+
+def test_qwen4_host_prefix_cache_not_clamped_by_npu_mem_limit():
+    """MYS-3441 Bug #2: Qwen4 snapshots live in Host RAM (0 B NPU ION) and must
+    keep ``backend.host_cache_cap`` (e.g. 6 GiB on 64 GB board) even when the
+    model's default NPU ``mem_limit - static`` runtime budget is ~510 MiB.
+    """
+    from app.engine.base import GenerateParams
+    from app.engine.prefix_cache import PrefixCache
+    from app.engine.scheduler import Request, Scheduler
+    from app.engine.worker import apply_mem_limit, configure
+
+    MIB = 1 << 20
+    GIB = 1 << 30
+
+    class HostCacheQwen4Backend:
+        kind = "chat"
+        serial_only = False
+        context_length = 131072
+        kv_bytes_per_token = 20480
+        linear_state_bytes = 36_765_696
+        session_state_bytes = 183_730_176
+        host_cache_cap = 6 * GIB
+        snapshot_store = None
+        cache_prompt_logits = True
+
+    backend = HostCacheQwen4Backend()
+    sched = Scheduler(backend, prefix_cache=PrefixCache(max_entries=32), max_concurrent=4)
+    sched.device_budget_bytes = 8 * GIB
+    sched.kv_budget_bytes = sched.device_budget_bytes
+
+    static = 20_705 * MIB
+    default_limit = static + 510 * MIB  # reproduces MYS-3441 ~510 MiB NPU default budget
+    apply_mem_limit(sched, backend, default_limit, static)
+    applied = configure(sched, backend, {"cache_entries": 32, "cache_ttl_min": 120})
+
+    # Host-RAM prefix cache keeps full 6 GiB instead of being clamped to 510 MiB
+    assert applied["kv_budget_bytes"] == 510 * MIB
+    assert applied["cache_max_bytes"] == 6 * GIB
+    assert sched.prefix_cache.max_bytes == 6 * GIB
+    assert sched.stats()["cache"]["location"] == "host"
+
+    # Changing NPU mem_limit must NOT shrink the Host-RAM prefix cache ceiling
+    apply_mem_limit(sched, backend, static + 256 * MIB, static)
+    assert sched.kv_budget_bytes == 256 * MIB
+    assert sched.prefix_cache.max_bytes == 6 * GIB
+
+    # Active 64K session against a 256 MiB NPU budget must still allow caching
+    # 32K / 64K Host-RAM snapshots, and Host-RAM cache bytes must not inflate
+    # NPU ``used_bytes()`` or get evicted by NPU ``_make_cache_room``.
+    active_req = Request("r64k", [1] * 65536, GenerateParams(max_tokens=512))
+    sched._active.append(active_req)
+    assert sched._cache_room_for(32768) is True
+    assert sched._cache_room_for(65536) is True
+
+    snap64k = SimpleNamespace(nbytes=1500 * MIB)
+    sched.prefix_cache.put([1] * 65536, snap64k)
+    assert sched.prefix_cache.nbytes == 1500 * MIB
+    assert sched.used_bytes() < 1500 * MIB
+    sched._make_cache_room(250 * MIB)
+    assert sched.prefix_cache.nbytes == 1500 * MIB
+    assert sched._relieve() is False
+
+    # Explicit CLI ``--no-prefix-cache`` / ``--device-kv-budget-mb 0`` still turns cache OFF
+    sched.cache_cli_cap_bytes = 0
+    off = configure(sched, backend, {})
+    assert off["cache_max_bytes"] == 0
+    assert sched._cache_room_for(2048) is False
+
+
+@pytest.mark.asyncio
+async def test_qwen4_snapshot_points_reuses_long_system_prompt_across_queries():
+    """Verify Qwen4Backend.snapshot_points enables shared long system-prompt reuse
+    while preserving 100% identical replay, multi-turn continuation, and zero
+    split overhead for short system prompts or user-only prompts.
+    """
+    from app.engine.base import GenerateParams
+    from app.engine.qwen4.backend import Qwen4Backend
+    from app.engine.qwen4.tokenizer import Prompt
+    from app.engine.scheduler import Scheduler
+
+    IM_START, IM_END, SYS_ID, NL = 248045, 248046, 8678, 198
+
+    class FakeTok:
+        def encode_single_token(self, s):
+            return {"<|im_start|>": IM_START, "<|im_end|>": IM_END}[s]
+
+        def encode_ordinary(self, s):
+            return [SYS_ID] if s == "system" else [1]
+
+        def decode(self, ids):
+            return "".join(f"<{x}>" for x in ids)
+
+        def decode_bytes(self, ids):
+            return self.decode(ids).encode("utf-8")
+
+        def decode_single_token_bytes(self, i):
+            return f"<{i}>".encode("utf-8")
+
+    class FakeMultiSlotVolume:
+        supports_multi_slot = True
+        grid = (16, 16)
+        capacity = 131072
+        session_state_bytes = 183_730_176
+        kv_bytes_per_token = 20480
+        linear_state_bytes = 36_765_696
+
+        def __init__(self):
+            self._next = 1
+            self.slots = {}
+
+        def create_session(self):
+            sid = self._next
+            self._next += 1
+            self.slots[sid] = []
+            return sid
+
+        def destroy_session(self, sid):
+            self.slots.pop(sid, None)
+
+        def slot_length(self, sid):
+            return len(self.slots[sid])
+
+        def append_slot(self, sid, ids, images=()):
+            self.slots[sid].extend(int(x) for x in ids)
+            return 5000 + len(self.slots[sid])
+
+        def snapshot_slot(self, sid, limit):
+            blob = json.dumps(self.slots[sid]).encode()
+            return blob, len(blob)
+
+        def restore_slot(self, sid, blob):
+            self.slots[sid] = json.loads(blob.decode())
+
+    class StubQwen4(Qwen4Backend):
+        def __init__(self):
+            self._model_id = "qwen4-snap-test"
+            self.volume = FakeMultiSlotVolume()
+            self.fused4 = True
+            self.all_tpu = False
+            self.active = False
+            self.serial_only = False
+            self.cache_prompt_logits = True
+            self.host_cache_cap = 256 << 20
+            self.stops = {248044}
+            self.tokenizer = FakeTok()
+            self.kv_bytes_per_token = self.volume.kv_bytes_per_token
+            self.linear_state_bytes = self.volume.linear_state_bytes
+            self.session_state_bytes = self.volume.session_state_bytes
+
+    be = StubQwen4()
+
+    # 1. Short system prompt (<128 tok) and user-only prompt must NOT split
+    short_sys = [IM_START, SYS_ID, NL] + [10] * 20 + [IM_END, NL, IM_START, 77, NL, 88, IM_END, NL, IM_START, 99, NL]
+    assert be.snapshot_points(short_sys) == []
+    user_only = [IM_START, 77, NL] + [10] * 200 + [IM_END, NL, IM_START, 99, NL]
+    assert be.snapshot_points(user_only) == []
+    img_prompt = Prompt([IM_START, SYS_ID, NL] + [10] * 200 + [IM_END, NL, IM_START, 77, NL, 88, IM_END, NL], images=[b"img"])
+    assert be.snapshot_points(img_prompt) == []
+
+    # 2. Long system prompt (>=128 tok): returns exact system_end boundary
+    sys_prefix = [IM_START, SYS_ID, NL] + list(range(100, 260)) + [IM_END, NL]
+    prompt_a = sys_prefix + [IM_START, 77, NL, 11, 12, 13, IM_END, NL, IM_START, 99, NL]
+    prompt_b = sys_prefix + [IM_START, 77, NL, 21, 22, 23, 24, IM_END, NL, IM_START, 99, NL]
+    assert be.snapshot_points(prompt_a) == [len(sys_prefix)]
+
+    async def _noop(_t):
+        return None
+
+    sched = Scheduler(be, max_concurrent=4)
+    await sched.start()
+    try:
+        r1 = await sched.generate("q1", prompt_a, GenerateParams(max_tokens=4), _noop)
+        assert r1.cached_tokens == 0
+        assert sched.prefix_cache.has(sys_prefix)
+        assert sched.prefix_cache.has(prompt_a)
+        assert sched.prefix_cache.has(prompt_a + r1.generated[:-1])
+
+        # Different user query sharing the same long system prompt -> hits system_end!
+        r2 = await sched.generate("q2", prompt_b, GenerateParams(max_tokens=4), _noop)
+        assert r2.cached_tokens == len(sys_prefix)
+
+        # 100% identical prompt replay -> hits full prompt_a!
+        r3 = await sched.generate("q3", prompt_a, GenerateParams(max_tokens=4), _noop)
+        assert r3.cached_tokens == len(prompt_a)
+
+        # Multi-turn continuation -> hits prompt_a + consumed generated tokens!
+        turn2 = prompt_a + r1.generated + [IM_END, NL, IM_START, 77, NL, 31, 32, IM_END, NL, IM_START, 99, NL]
+        r4 = await sched.generate("q4", turn2, GenerateParams(max_tokens=4), _noop)
+        assert r4.cached_tokens == len(prompt_a) + len(r1.generated) - 1
+    finally:
+        await sched.stop()

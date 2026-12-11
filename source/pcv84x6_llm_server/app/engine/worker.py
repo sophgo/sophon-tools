@@ -70,6 +70,7 @@ from .scheduler import (
     MAX_DECODE_QUANTUM,
     Busy,
     Scheduler,
+    is_host_prefix_cache,
 )
 
 logger = logging.getLogger("worker")
@@ -1315,6 +1316,8 @@ def _trim_cache_to(sched: Scheduler) -> None:
     immediately in both directions -- a raised limit must hand the cache its room
     back, which a shrink-only rule would never do.
     """
+    if is_host_prefix_cache(sched.backend):
+        return
     budget = sched.kv_budget_bytes
     cache = sched.prefix_cache
     if budget is None or cache.max_bytes is None:
@@ -1367,15 +1370,24 @@ def configure(sched: Scheduler, backend, msg: dict) -> dict:
     #     8000 MiB instead. "Off" is a decision; a bm-smi reading is a guess.
     #   * a non-zero ``--device-kv-budget-mb``: a cap on top of the budget, never
     #     a way around it (``min``), so it cannot make the cache exceed the model.
-    cap = sched.kv_budget_bytes
-    if cap is None:
-        cap = npu_cache_cap(backend, sched.max_concurrent)
-    cli_cap = sched.cache_cli_cap_bytes
-    if cli_cap is not None:
-        cap = cli_cap if cap is None else min(cli_cap, cap)
-    host_cap = getattr(backend, "host_cache_cap", None)
-    if host_cap is not None:
-        cap = host_cap if cap is None else min(host_cap, cap)
+    if is_host_prefix_cache(backend):
+        # Host-RAM prefix cache (Qwen4): bounded by Linux MemAvailable
+        # (``backend.host_cache_cap``) and explicit CLI cap, never clamped by
+        # NPU ION ``mem_limit - static`` (MYS-3441 Bug #2).
+        cap = int(backend.host_cache_cap)
+        cli_cap = sched.cache_cli_cap_bytes
+        if cli_cap is not None:
+            cap = min(cli_cap, cap)
+    else:
+        cap = sched.kv_budget_bytes
+        if cap is None:
+            cap = npu_cache_cap(backend, sched.max_concurrent)
+        cli_cap = sched.cache_cli_cap_bytes
+        if cli_cap is not None:
+            cap = cli_cap if cap is None else min(cli_cap, cap)
+        host_cap = getattr(backend, "host_cache_cap", None)
+        if host_cap is not None:
+            cap = host_cap if cap is None else min(host_cap, cap)
     ttl = msg.get("cache_ttl_min")
     sched.prefix_cache.set_limits(
         max_entries=msg.get("cache_entries"),
