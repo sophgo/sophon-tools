@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.58 MiniCPM-V-4.7-35B-A3B 128K 四核静态融合原生多模态引擎接入（eab8c7b7，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`eab8c7b7aca4198742f1870c178a8c4e9e27aaae` 的完整 `native/` 目录，
+子树为 `32c0ef16418aeab6624e7da055ad9249a05bfbfd`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `0f054c04a3dfe11b52f9aeee052b1225d1f875f57e71c1ccd5f5823396a31139`（2011984 字节）。
+
+同步 MYS-3460 新增 MiniCPM-V-4.7-35B-A3B-AWQ 128K 四核静态融合原生引擎（`native/src/minicpmv47_fast_engine.cpp`：10 段 Shift-Stage、18-IO 4× 预交错打包 MoE、GDN `L=1024` 3D Schur-Apply、CPU W8 词嵌入 + Canvas 3D M-RoPE、ION `mmap` 零拷贝、O10 多槽并发与静态 `vit_16x`/`vit_4x` 零 Torch 视觉前端），并注册 DFSS `minicpm-v-4.7-35b-a3b` 10 文件目录与加载校验；完整保留全部 143 个既有 C API 导出符号（含 Valen / Qwen4 / FireRedASR2 / Qwen3.5，零符号删除）并新增 19 个 `cv_mc47_*` 入口（共 162 个）；宿主机 8 套原生 C++ 单测（`test_minicpmv47_fast_engine` 73/73 + ASan/UBSan、Qwen3.5 207/207、Qwen4 659/659、FireRedASR2 67/67、VL embedding 761/761）、Python `pytest` 及 10160（64 GB）同板 A/B 实测（短文 Decode 47.32 tok/s `3.64×`、4K Prefill 787.2 tok/s、`16x`/`4x` 图像 FTL 提速 `5.1–5.4×`、NaN 投毒 4K–64K NIAH 5/5、4 路并发 SSE 与卸载归 `0 B`）全通过。
+
 ## v0.6.57 Qwen3.5-9B / Qwen3.5-4B 128K 四核静态融合原生引擎接入（40d87598，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
