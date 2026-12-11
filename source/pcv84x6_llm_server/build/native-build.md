@@ -1,6 +1,6 @@
 # 原生引擎库的构建记录
 
-## Qwen4 长文 QSA 解码第一+二档优化与 HTTP(SSE) 差异修复同步（4b83bfd6，未发版）
+## v0.6.55 Qwen4 长文 QSA 解码第一+二档优化与 HTTP(SSE) 差异修复（4b83bfd6，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
 `4b83bfd6389b27b2b0795ec54b70d2d6ca137631` 的完整 `native/` 目录，
