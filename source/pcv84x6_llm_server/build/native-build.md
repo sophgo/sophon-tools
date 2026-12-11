@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.56 FireRedASR2-AED 四核静态多桶原生引擎接入（1fd440f0，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`1fd440f03cbeda0bce1c85fc7e4e47c0b72113df` 的完整 `native/` 目录，
+子树为 `b984cc7370385444e321999ab066cb366fb764c6`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `f9d53b352dcee70eb9d38f4c5179fea7b10482bd26d4cfad7a24ea664b1a04de`（1759632 字节）。
+
+同步 MYS-3461 新增 FireRedASR2-AED 四核静态多桶（5/10/20/30s）ION `mmap` 零拷贝原生引擎（`native/src/firered_asr2_engine.cpp`）与纯 NumPy 稀疏梅尔离线前端（零 torch/torchaudio/kaldiio 依赖），并注册 DFSS `fireredasr2-aed` 5 文件目录；保留全部 115 个既有 C API 导出符号（零符号删除）并新增 5 个 `cv_firered_asr2_*` 入口（共 120 个）；宿主机 6 套原生 C++ 单测（`test_firered_asr2_engine` 67/67 + ASan/UBSan、Qwen4 659/659、VL embedding 761/761）、Python `pytest`（含 `test_sophon_tools_build.py` 与 `test_docs_layout.py`）及 EVB 10.42.0.63 24/24 零损对拍（RTF 0.036–0.045、35B LLM 同板共存、HTTP/SSE/4 并发 E2E）全通过。
+
 ## v0.6.55 Qwen4 长文 QSA 解码第一+二档优化与 HTTP(SSE) 差异修复（4b83bfd6，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
