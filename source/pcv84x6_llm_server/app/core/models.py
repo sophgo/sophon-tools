@@ -48,6 +48,10 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
     ("bge_reranker", "rerank"),
     ("qwen3-asr", "asr"),
     ("qwen3_asr", "asr"),
+    ("fireredasr2", "asr"),
+    ("firered-asr2", "asr"),
+    ("firered_asr2", "asr"),
+    ("fireredasr", "asr"),
     # PP-OCRv6's builds are named ``ppocrv6-medium-det_…`` / ``-rec_…``. Both
     # spellings appear in the wild (our compiler emits the hyphenated one, the
     # vendor's demos use the underscore), and ``ppocr`` catches a future
@@ -510,6 +514,11 @@ def is_vl_embedding(name: str) -> bool:
                                               "wemm-embedding", "wemm_embedding"))
 
 
+def is_firered_asr2(name: str) -> bool:
+    return Path(name).name.lower().startswith(("fireredasr2", "firered-asr2",
+                                              "firered_asr2", "fireredasr"))
+
+
 #: The file that proves a config directory is usable, per kind. Every model so
 #: far needed a tokenizer; OCR needs its own transform parameters and dictionary
 #: instead, and has no tokenizer at all. Testing for the wrong one is not a
@@ -575,10 +584,16 @@ def discover_models(root: Path) -> list[ModelInfo]:
             if from_dir != "chat":
                 kind = from_dir
         marker = config_marker_for(kind)
-        has_config = ((entry / "config" / marker).exists()
-                      or (entry / marker).exists()
-                      or (entry / "config" / "config.json").exists()
-                      or (entry / "config.json").exists())
+        if kind == "asr" and (is_firered_asr2(primary.name) or is_firered_asr2(entry.name)):
+            has_config = (
+                ((entry / "config" / "dict.txt").is_file() and (entry / "config" / "cmvn.ark").is_file())
+                or ((entry / "dict.txt").is_file() and (entry / "cmvn.ark").is_file())
+            )
+        else:
+            has_config = ((entry / "config" / marker).exists()
+                          or (entry / marker).exists()
+                          or (entry / "config" / "config.json").exists()
+                          or (entry / "config.json").exists())
         if kind == "ocr":
             # An OCR model is a directory of bmodels whose worker loads the
             # **detector** and finds the recognisers and (since layout mode) the
@@ -960,6 +975,16 @@ class ModelManager:
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
         if info.qwen4_volume or (own / marker).exists():
+            return own
+        if info.kind == "asr" and (
+            is_firered_asr2(info.model_id)
+            or any(is_firered_asr2(p) for p in info.bmodel_files)
+        ):
+            if (own / "dict.txt").is_file() and (own / "cmvn.ark").is_file():
+                return own
+            root_dir = Path(info.path)
+            if (root_dir / "dict.txt").is_file() and (root_dir / "cmvn.ark").is_file():
+                return root_dir
             return own
         if info.kind == "embedding" and any(is_vl_embedding(p) for p in info.bmodel_files):
             # This is a different tokenizer/prompt contract from Qwen3-Embedding.

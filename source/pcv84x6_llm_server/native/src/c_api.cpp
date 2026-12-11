@@ -7,6 +7,7 @@
 
 #include "asr_engine.h"
 #include "aux_engine.h"
+#include "firered_asr2_engine.h"
 #include "llm_engine.h"
 #include "net_engine.h"
 #include "tokenizer.h"
@@ -786,6 +787,106 @@ void cv_vl_timings(void* h, double* vit_ms, double* embed_ms, double* prefill_ms
   if (prompt_tokens) *prompt_tokens = tm.prompt_tokens;
   if (image_tokens) *image_tokens = tm.image_tokens;
   if (decode_steps) *decode_steps = tm.decode_steps;
+}
+
+// -- FireRedASR2-AED (multi-bucket static Conformer + fused Transformer Decoder)
+
+void* cv_firered_asr2_create(const char* model_path, int dev_id, const char** err) {
+  auto* e = new (std::nothrow) cv84x6::FireRedAsr2Engine();
+  if (!e) {
+    set_error(err, "out of memory allocating FireRedAsr2Engine");
+    return nullptr;
+  }
+  if (!e->load(model_path ? model_path : "", dev_id)) {
+    set_error(err, e->last_error());
+    delete e;
+    return nullptr;
+  }
+  return e;
+}
+
+void cv_firered_asr2_destroy(void* h) {
+  delete static_cast<cv84x6::FireRedAsr2Engine*>(h);
+}
+
+int cv_firered_asr2_info(void* h, int* feat_dim, int* d_model, int* num_dec_layers,
+                         int* num_heads, int* max_dec_len, int* vocab_size,
+                         int* has_logits, int* using_ion_mmap, int* num_buckets,
+                         int* bucket_t_in, int* bucket_t_enc, int max_buckets) {
+  auto* e = static_cast<cv84x6::FireRedAsr2Engine*>(h);
+  if (!e || !e->loaded()) return -1;
+  if (feat_dim) *feat_dim = e->feat_dim();
+  if (d_model) *d_model = e->d_model();
+  if (num_dec_layers) *num_dec_layers = e->num_dec_layers();
+  if (num_heads) *num_heads = e->num_heads();
+  if (max_dec_len) *max_dec_len = e->max_dec_len();
+  if (vocab_size) *vocab_size = e->vocab_size();
+  if (has_logits) *has_logits = e->has_logits() ? 1 : 0;
+  if (using_ion_mmap) *using_ion_mmap = e->using_ion_mmap() ? 1 : 0;
+  const int nb = e->num_buckets();
+  if (num_buckets) *num_buckets = nb;
+  if (max_buckets > 0) {
+    const int n = std::min(nb, max_buckets);
+    const auto& tins = e->bucket_t_in();
+    const auto& tencs = e->bucket_t_enc();
+    for (int i = 0; i < n; ++i) {
+      if (bucket_t_in) bucket_t_in[i] = tins[static_cast<size_t>(i)];
+      if (bucket_t_enc) bucket_t_enc[i] = tencs[static_cast<size_t>(i)];
+    }
+  }
+  return 0;
+}
+
+int cv_firered_asr2_transcribe(void* h, const float* feats, int n_frames, int feat_dim,
+                               int sos_id, int eos_id, int max_dec_len, int beam_size,
+                               float softmax_smoothing, float length_penalty,
+                               float eos_penalty, int* out_tokens, int max_out_tokens,
+                               int* out_len, const char** err) {
+  auto* e = static_cast<cv84x6::FireRedAsr2Engine*>(h);
+  if (!e) {
+    set_error(err, "null firered_asr2 engine");
+    return -1;
+  }
+  cv84x6::FireRedAsr2DecodeOpts opts;
+  opts.sos_id = sos_id;
+  opts.eos_id = eos_id;
+  opts.max_dec_len = max_dec_len;
+  opts.beam_size = beam_size;
+  opts.softmax_smoothing = softmax_smoothing;
+  opts.length_penalty = length_penalty;
+  opts.eos_penalty = eos_penalty;
+
+  std::vector<int32_t> tokens;
+  if (!e->transcribe(feats, n_frames, feat_dim, opts, &tokens)) {
+    set_error(err, e->last_error());
+    return -1;
+  }
+  const int total = static_cast<int>(tokens.size());
+  if (out_len) *out_len = total;
+  if (out_tokens && max_out_tokens > 0) {
+    const int copy_n = std::min(total, max_out_tokens);
+    for (int i = 0; i < copy_n; ++i) out_tokens[i] = static_cast<int>(tokens[static_cast<size_t>(i)]);
+  }
+  return 0;
+}
+
+void cv_firered_asr2_timings(void* h, int* bucket_index, int* bucket_t_in, int* bucket_t_enc,
+                             int* valid_frames, int* enc_valid_len, int* decode_steps,
+                             double* encoder_ms, double* cross_kv_ms, double* decoder_ms,
+                             double* total_ms) {
+  auto* e = static_cast<cv84x6::FireRedAsr2Engine*>(h);
+  if (!e) return;
+  const cv84x6::FireRedAsr2Timings tm = e->last_timings();
+  if (bucket_index) *bucket_index = tm.bucket_index;
+  if (bucket_t_in) *bucket_t_in = tm.bucket_t_in;
+  if (bucket_t_enc) *bucket_t_enc = tm.bucket_t_enc;
+  if (valid_frames) *valid_frames = tm.valid_frames;
+  if (enc_valid_len) *enc_valid_len = tm.enc_valid_len;
+  if (decode_steps) *decode_steps = tm.decode_steps;
+  if (encoder_ms) *encoder_ms = tm.encoder_ms;
+  if (cross_kv_ms) *cross_kv_ms = tm.cross_kv_ms;
+  if (decoder_ms) *decoder_ms = tm.decoder_ms;
+  if (total_ms) *total_ms = tm.total_ms;
 }
 
 }  // extern "C"

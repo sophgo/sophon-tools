@@ -61,7 +61,7 @@ import time
 
 from .aux_backend import AuxBusy, AuxRequestError
 from .base import GenerateParams
-from ..core.models import KINDS, is_vl_embedding
+from ..core.models import KINDS, is_firered_asr2, is_vl_embedding
 from .kv_pool import UNBOUNDED
 from .mock import MockBackend
 from .prefix_cache import PrefixCache
@@ -255,6 +255,12 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
             return ValenBackend(model_path, config_path, model_id, lib_path=lib_path,
                                 dev_id=dev_id, max_queue=max_queue)
         if model_kind == "asr":
+            if is_firered_asr2(model_path) or is_firered_asr2(model_id):
+                from .firered_asr2 import FireRedAsr2Backend
+
+                return FireRedAsr2Backend(model_path, config_path, model_id,
+                                          lib_path=lib_path, dev_id=dev_id,
+                                          max_queue=max_queue)
             return AsrBackend(model_path, config_path, model_id, lib_path=lib_path,
                               dev_id=dev_id, max_queue=max_queue)
         if model_kind == "ocr":
