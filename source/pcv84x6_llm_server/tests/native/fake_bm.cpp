@@ -88,6 +88,18 @@ bm_status_t bm_malloc_device_byte_heap_mask(bm_handle_t handle, bm_device_mem_t*
   pmem->u.device.device_addr = fake_bm::alloc_addr(size);
   pmem->size = size;
   fake_bm::active_allocs[pmem->u.device.device_addr] = size;
+  if (fake_bm::poison_alloc_u16 != 0 && size > 0) {
+    auto* p = static_cast<unsigned char*>(fake_bm::host_ptr(pmem->u.device.device_addr));
+    if (p) {
+      const unsigned char lo = static_cast<unsigned char>(fake_bm::poison_alloc_u16 & 0xFFu);
+      const unsigned char hi = static_cast<unsigned char>((fake_bm::poison_alloc_u16 >> 8) & 0xFFu);
+      for (unsigned int i = 0; i + 1 < size; i += 2) {
+        p[i] = lo;
+        p[i + 1] = hi;
+      }
+      if (size & 1u) p[size - 1] = lo;
+    }
+  }
   return BM_SUCCESS;
 }
 

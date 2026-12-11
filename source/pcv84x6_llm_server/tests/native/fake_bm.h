@@ -161,6 +161,9 @@ inline int free_while_mapped_errors = 0;
 inline int unaligned_mmap_errors = 0;
 inline int missing_net_info_queries = 0;
 inline bool fail_next_mmap = false;
+// Optional 16-bit pattern (e.g. 0x7FC0 BF16 NaN) written into newly allocated
+// device memory to simulate uninitialized recycled CV84X6 ION pages. 0 = off.
+inline uint16_t poison_alloc_u16 = 0;
 
 inline void* host_ptr(unsigned long long addr) {
   if (!heap_base || addr < 0x10000000) return nullptr;
@@ -327,6 +330,7 @@ inline void reset() {
   free_while_mapped_errors = 0;
   unaligned_mmap_errors = 0;
   fail_next_mmap = false;
+  poison_alloc_u16 = 0;
   if (!heap_base) heap_base = static_cast<unsigned char*>(std::calloc(1, kHeapBytes));
 }
 

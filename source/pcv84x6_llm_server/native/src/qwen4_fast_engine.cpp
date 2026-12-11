@@ -123,6 +123,10 @@ inline constexpr size_t align_4k(size_t n) {
   return (n == 0) ? kPageSize : ((n + kPageSize - 1u) & ~(kPageSize - 1u));
 }
 
+inline constexpr size_t align_64(size_t n) {
+  return (n + 63u) & ~size_t(63u);
+}
+
 inline double now_us() {
   using clk = std::chrono::steady_clock;
   return std::chrono::duration<double, std::micro>(clk::now().time_since_epoch()).count();
@@ -756,6 +760,7 @@ struct FastEngine {
   int max_stage_win = 2304;
   int qsa_max_groups = 576;
   bool failed = false;
+  bool hw_fault = false;
   bool trace = false;
   bool sync_each = false;
   bool profile = false;
@@ -970,6 +975,7 @@ struct FastEngine {
   bool ion_kv_active = false;
   int ion_kv_groups_cap = 0;
   int ion_kv_archived_len = 0;
+  int ion_kv_dirty_rows = 0;
   bm_device_mem_t ion_hk_arch[kNumStages]{};
   bm_device_mem_t ion_hv_arch[kNumStages]{};
   bm_device_mem_t ion_qsa_keys[kNumStages]{};
@@ -1372,34 +1378,46 @@ struct FastEngine {
   std::vector<int> qsa_radix_strict;
   std::vector<int> qsa_radix_tie;
   void fast_top_k_sorted(const float* scores, int complete, int top_k, int32_t* out_sorted) {
+    if (top_k <= 0 || complete <= 0) return;
     if (complete <= top_k) {
       for (int g = 0; g < complete; ++g) out_sorted[g] = g;
       return;
     }
     constexpr int32_t kBaseI32 = 0x38000000;  // +3.0517578e-5f
     constexpr int32_t kMaxI32 = 0x47F80000;   // kBaseI32 + (511 << 19)
+    auto bucket_of = [](int32_t su) -> uint32_t {
+      // Map all IEEE-754 NaNs (+NaN/-NaN) to bucket 0 so Pass 1 never inflates `above`
+      // with elements that Pass 2's float comparisons reject (prevents tie-vector OOB).
+      if ((static_cast<uint32_t>(su) & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+      if (su <= kBaseI32) return 0u;
+      if (su >= kMaxI32) return 511u;
+      return static_cast<uint32_t>(su - kBaseI32) >> 19;
+    };
+    auto score_better = [scores](int a, int b) -> bool {
+      const float sa = scores[a];
+      const float sb = scores[b];
+      const bool na = std::isnan(sa);
+      const bool nb = std::isnan(sb);
+      if (na != nb) return !na;
+      if (!na && sa != sb) return sa > sb;
+      return a < b;
+    };
     const int32_t* raw_i32 = reinterpret_cast<const int32_t*>(scores);
     uint32_t hist[512]{};
-    // Pass 1: 4-way unrolled signed int32 bucket count (all negatives & [0..3.05e-5f] -> bucket 0).
+    // Pass 1: 4-way unrolled signed int32 bucket count (all NaNs, negatives & [0..3.05e-5f] -> bucket 0).
     int g0 = 0;
     for (; g0 + 4 <= complete; g0 += 4) {
-      const int32_t s0 = raw_i32[g0 + 0];
-      const int32_t s1 = raw_i32[g0 + 1];
-      const int32_t s2 = raw_i32[g0 + 2];
-      const int32_t s3 = raw_i32[g0 + 3];
-      const uint32_t b0 = (s0 <= kBaseI32) ? 0u : ((s0 >= kMaxI32) ? 511u : (uint32_t(s0 - kBaseI32) >> 19));
-      const uint32_t b1 = (s1 <= kBaseI32) ? 0u : ((s1 >= kMaxI32) ? 511u : (uint32_t(s1 - kBaseI32) >> 19));
-      const uint32_t b2 = (s2 <= kBaseI32) ? 0u : ((s2 >= kMaxI32) ? 511u : (uint32_t(s2 - kBaseI32) >> 19));
-      const uint32_t b3 = (s3 <= kBaseI32) ? 0u : ((s3 >= kMaxI32) ? 511u : (uint32_t(s3 - kBaseI32) >> 19));
+      const uint32_t b0 = bucket_of(raw_i32[g0 + 0]);
+      const uint32_t b1 = bucket_of(raw_i32[g0 + 1]);
+      const uint32_t b2 = bucket_of(raw_i32[g0 + 2]);
+      const uint32_t b3 = bucket_of(raw_i32[g0 + 3]);
       ++hist[b0];
       ++hist[b1];
       ++hist[b2];
       ++hist[b3];
     }
     for (; g0 < complete; ++g0) {
-      const int32_t su = raw_i32[g0];
-      const uint32_t b = (su <= kBaseI32) ? 0u : ((su >= kMaxI32) ? 511u : (uint32_t(su - kBaseI32) >> 19));
-      ++hist[b];
+      ++hist[bucket_of(raw_i32[g0])];
     }
     int above = 0;
     int b_cut = 511;
@@ -1451,14 +1469,24 @@ struct FastEngine {
     }
     const int n_strict = static_cast<int>(qsa_radix_strict.size());
     const int need = top_k - n_strict;
+    if (n_strict > top_k || need < 0 || need > static_cast<int>(qsa_radix_tie.size())) {
+      // Defensive fallback: mathematically unreachable with NaN-safe bucketing,
+      // but guarantees zero OOB heap corruption for any anomalous float input.
+      qsa_radix_tie.resize(size_t(complete));
+      for (int g = 0; g < complete; ++g) qsa_radix_tie[size_t(g)] = g;
+      std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + top_k, qsa_radix_tie.end(),
+                       score_better);
+      std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + top_k);
+      for (int g = 0; g < top_k; ++g) out_sorted[g] = qsa_radix_tie[size_t(g)];
+      return;
+    }
     if (static_cast<int>(qsa_radix_tie.size()) > need) {
       std::nth_element(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need, qsa_radix_tie.end(),
-                       [scores](int a, int b) {
-                         if (scores[a] != scores[b]) return scores[a] > scores[b];
-                         return a < b;
-                       });
+                       score_better);
     }
-    std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need);
+    if (need > 0) {
+      std::sort(qsa_radix_tie.begin(), qsa_radix_tie.begin() + need);
+    }
     // Linear merge of two sorted ascending arrays -> out_sorted[0..top_k)
     int i = 0, j = 0, out_i = 0;
     const int* sp = qsa_radix_strict.data();
@@ -1664,6 +1692,7 @@ struct FastEngine {
     bool ion_kv_active = false;
     int ion_kv_groups_cap = 0;
     int ion_kv_archived_len = 0;
+    int ion_kv_dirty_rows = 0;
     bm_device_mem_t ion_hk_arch[kNumStages]{};
     bm_device_mem_t ion_hv_arch[kNumStages]{};
     bm_device_mem_t ion_qsa_keys[kNumStages]{};
@@ -1767,7 +1796,7 @@ struct FastEngine {
     return sz;
   }
 
-  void free_slot_ion_kv_arrays(bool& active, int& g_cap, int& arch_len,
+  void free_slot_ion_kv_arrays(bool& active, int& g_cap, int& arch_len, int& dirty_rows,
                                bm_device_mem_t hk[kNumStages], bm_device_mem_t hv[kNumStages],
                                bm_device_mem_t qk[kNumStages], void* qk_va[kNumStages], int& qk_cap) {
     for (int s = 0; s < kNumStages; ++s) {
@@ -1791,17 +1820,18 @@ struct FastEngine {
     active = false;
     g_cap = 0;
     arch_len = 0;
+    dirty_rows = 0;
     qk_cap = 0;
   }
 
   void free_active_ion_kv() {
-    free_slot_ion_kv_arrays(ion_kv_active, ion_kv_groups_cap, ion_kv_archived_len,
+    free_slot_ion_kv_arrays(ion_kv_active, ion_kv_groups_cap, ion_kv_archived_len, ion_kv_dirty_rows,
                             ion_hk_arch, ion_hv_arch, ion_qsa_keys, ion_qsa_keys_vaddr, ion_qsa_keys_cap);
     ion_qsa_keys_synced = 0;
   }
 
   void free_slot(SessionSlot& sl) {
-    free_slot_ion_kv_arrays(sl.ion_kv_active, sl.ion_kv_groups_cap, sl.ion_kv_archived_len,
+    free_slot_ion_kv_arrays(sl.ion_kv_active, sl.ion_kv_groups_cap, sl.ion_kv_archived_len, sl.ion_kv_dirty_rows,
                             sl.ion_hk_arch, sl.ion_hv_arch, sl.ion_qsa_keys, sl.ion_qsa_keys_vaddr, sl.ion_qsa_keys_cap);
     for (auto it = sl.slot_mapped.rbegin(); it != sl.slot_mapped.rend(); ++it) {
       if (it->vaddr && dev) {
@@ -1943,6 +1973,7 @@ struct FastEngine {
     std::swap(ion_kv_active, sl.ion_kv_active);
     std::swap(ion_kv_groups_cap, sl.ion_kv_groups_cap);
     std::swap(ion_kv_archived_len, sl.ion_kv_archived_len);
+    std::swap(ion_kv_dirty_rows, sl.ion_kv_dirty_rows);
     std::swap(ion_qsa_keys_cap, sl.ion_qsa_keys_cap);
     std::swap(ion_qsa_keys_synced, sl.ion_qsa_keys_synced);
     std::swap(host_kv_len, sl.host_kv_len);
@@ -2087,8 +2118,54 @@ struct FastEngine {
     return true;
   }
 
+  // Compute the ion_qsa_keys group capacity required so that ANY qwen4_qsa_score
+  // stage selected for any valid g_hist <= target_g and any mq in {1,4,16,64,256}
+  // satisfies g_pad <= target_qk_g (avoids g_pad > ion_qsa_keys_cap when mq in
+  // {4,16,64} lacks intermediate G_pad buckets such as 2048, 8192, 16384).
+  int ion_qsa_keys_cap_for_arch(int target_g) const {
+    int qk_g = target_g;
+    if (!qsa_score_configs.empty()) {
+      static constexpr int kAllMqs[5] = {1, 4, 16, 64, 256};
+      for (int mq : kAllMqs) {
+        const int st = pick_qsa_score_stage(mq, target_g);
+        if (st >= 0) {
+          qk_g = std::max(qk_g, qsa_score_configs[size_t(st)].second);
+        }
+      }
+    }
+    return qk_g;
+  }
+
+  // Zero [off_b .. off_b + len_b) across all stages' ION KV archive buffers using
+  // hardware bm_memset_device_ext, syncing every 4 stages (<= 8 async ops in flight)
+  // to stay within CV84X6's 16-slot hardware command FIFO and ensure visibility before gather.
+  bool zero_ion_kv_range(bm_device_mem_t hk[kNumStages], bm_device_mem_t hv[kNumStages],
+                         size_t off_b, size_t len_b, bool latch_fault = true) {
+    if (len_b == 0) return true;
+    int z = 0;
+    for (int s = 0; s < kNumStages; ++s) {
+      if (bm_memset_device_ext(dev, &z, 1, view_mem(hk[s], off_b, len_b)) != BM_SUCCESS ||
+          bm_memset_device_ext(dev, &z, 1, view_mem(hv[s], off_b, len_b)) != BM_SUCCESS) {
+        if (latch_fault) {
+          hw_fault = true;
+          failed = true;
+        }
+        return false;
+      }
+      if (((s & 3) == 3) || (s + 1 == kNumStages)) {
+        if (bm_thread_sync(dev) != BM_SUCCESS) {
+          hw_fault = true;
+          failed = true;
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   // O6: Lazy ION-resident 128K QSA KV archive allocator (8K->16K->32K->64K->128K, each alloc <= 128 MiB).
-  // Falls back cleanly to Host RAM if bm_malloc fails on memory-constrained systems.
+  // Zero-initializes all unpopulated KV rows so recycled ION memory can never inject NaN into masked
+  // tail rows during 4-row QSA block gather. Falls back cleanly to Host RAM on OOM.
   bool ensure_ion_kv_capacity(int need_rows) {
     if (!ion_kv_default_enabled || !qsa_kv_gather_net || qsa_kv_gather_arch_groups.empty()) return false;
     const int need_g = std::max(1, (need_rows + kQsaGroup - 1) / kQsaGroup);
@@ -2100,14 +2177,23 @@ struct FastEngine {
       }
     }
     if (target_g < 0) return false;
-    if (ion_kv_active && ion_kv_groups_cap >= target_g && ion_qsa_keys_cap >= target_g) return true;
+    const int target_qk_g = ion_qsa_keys_cap_for_arch(target_g);
+    if (ion_kv_active && ion_kv_groups_cap >= target_g && ion_qsa_keys_cap >= target_qk_g) return true;
 
     const size_t kv_alloc_bytes = size_t(target_g) * kQsaGroup * kKvRowBytes;
-    const size_t qk_alloc_bytes = align_4k(size_t(target_g) * 128u * 2u);
+    const size_t qk_alloc_bytes = align_4k(size_t(target_qk_g) * 128u * 2u);
     bm_device_mem_t new_hk[kNumStages]{};
     bm_device_mem_t new_hv[kNumStages]{};
     bm_device_mem_t new_qk[kNumStages]{};
     void* new_qk_va[kNumStages]{};
+    auto cleanup_new = [&]() {
+      for (int s = 0; s < kNumStages; ++s) {
+        if (new_qk_va[s]) bm_mem_unmap_device_mem(dev, new_qk_va[s], static_cast<int>(qk_alloc_bytes));
+        if (new_qk[s].size > 0) bm_free_device(dev, new_qk[s]);
+        if (new_hv[s].size > 0) bm_free_device(dev, new_hv[s]);
+        if (new_hk[s].size > 0) bm_free_device(dev, new_hk[s]);
+      }
+    };
     bool ok = true;
     for (int s = 0; ok && s < kNumStages; ++s) {
       if (bm_malloc_device_byte(dev, &new_hk[s], static_cast<unsigned int>(kv_alloc_bytes)) != BM_SUCCESS ||
@@ -2129,12 +2215,7 @@ struct FastEngine {
       }
     }
     if (!ok) {
-      for (int s = 0; s < kNumStages; ++s) {
-        if (new_qk_va[s]) bm_mem_unmap_device_mem(dev, new_qk_va[s], static_cast<int>(qk_alloc_bytes));
-        if (new_qk[s].size > 0) bm_free_device(dev, new_qk[s]);
-        if (new_hv[s].size > 0) bm_free_device(dev, new_hv[s]);
-        if (new_hk[s].size > 0) bm_free_device(dev, new_hk[s]);
-      }
+      cleanup_new();
       if (ion_kv_active) {
         sync_ion_kv_to_host();
         free_active_ion_kv();
@@ -2142,9 +2223,10 @@ struct FastEngine {
       return false;
     }
 
-    // Preserve existing archived KV & compressed keys on lazy capacity growth (e.g. 8K -> 16K -> 32K)
+    const size_t old_kv_b = ion_kv_active ? (size_t(ion_kv_archived_len) * kKvRowBytes) : 0u;
+    // Preserve existing archived KV & compressed keys on lazy capacity growth (e.g. 8K -> 16K -> 32K),
+    // syncing every 4 stages (<= 12 async D2D ops in flight) to stay within the 16-slot hardware FIFO.
     if (ion_kv_active) {
-      const size_t old_kv_b = size_t(ion_kv_archived_len) * kKvRowBytes;
       const size_t old_qk_b = size_t(std::min(qsa_groups_done, ion_qsa_keys_cap)) * 128u * 2u;
       for (int s = 0; s < kNumStages; ++s) {
         if (old_kv_b > 0) {
@@ -2160,21 +2242,37 @@ struct FastEngine {
             break;
           }
         }
-      }
-      if (ok && (old_kv_b > 0 || old_qk_b > 0)) {
-        ok = (bm_thread_sync(dev) == BM_SUCCESS);
+        if ((old_kv_b > 0 || old_qk_b > 0) && (((s & 3) == 3) || (s + 1 == kNumStages))) {
+          if (bm_thread_sync(dev) != BM_SUCCESS) {
+            hw_fault = true;
+            failed = true;
+            ok = false;
+            break;
+          }
+        }
       }
       if (!ok) {
-        for (int s = 0; s < kNumStages; ++s) {
-          bm_mem_unmap_device_mem(dev, new_qk_va[s], static_cast<int>(qk_alloc_bytes));
-          bm_free_device(dev, new_qk[s]);
-          bm_free_device(dev, new_hv[s]);
-          bm_free_device(dev, new_hk[s]);
+        cleanup_new();
+        return false;
+      }
+    }
+    // Zero-initialize all unpopulated tail bytes [old_kv_b .. kv_alloc_bytes) of new_hk / new_hv
+    // (cv84x6 ION malloc recycles freed physical pages without sanitization).
+    if (kv_alloc_bytes > old_kv_b) {
+      if (!zero_ion_kv_range(new_hk, new_hv, old_kv_b, kv_alloc_bytes - old_kv_b, /*latch_fault=*/false)) {
+        cleanup_new();
+        if (ion_kv_active) {
+          sync_ion_kv_to_host();
+          free_active_ion_kv();
         }
         return false;
       }
-      const int keep_arch = ion_kv_archived_len;
-      const int keep_qk_synced = ion_qsa_keys_synced;
+    }
+    int keep_arch = 0;
+    int keep_qk_synced = 0;
+    if (ion_kv_active) {
+      keep_arch = ion_kv_archived_len;
+      keep_qk_synced = ion_qsa_keys_synced;
       free_active_ion_kv();
       ion_kv_archived_len = keep_arch;
       ion_qsa_keys_synced = keep_qk_synced;
@@ -2186,7 +2284,8 @@ struct FastEngine {
       ion_qsa_keys_vaddr[s] = new_qk_va[s];
     }
     ion_kv_groups_cap = target_g;
-    ion_qsa_keys_cap = target_g;
+    ion_qsa_keys_cap = target_qk_g;
+    ion_kv_dirty_rows = keep_arch;
     ion_kv_active = true;
     return true;
   }
@@ -2273,12 +2372,21 @@ struct FastEngine {
         for (int s = 0; s < kNumStages; ++s) {
           if (bm_memcpy_d2d_byte(dev, ion_hk_arch[s], off_b, hk_buf[s], off_b, add_b) != BM_SUCCESS ||
               bm_memcpy_d2d_byte(dev, ion_hv_arch[s], off_b, hv_buf[s], off_b, add_b) != BM_SUCCESS) {
+            hw_fault = true;
+            failed = true;
             return false;
           }
+          if (((s & 3) == 3) || (s + 1 == kNumStages)) {
+            if (bm_thread_sync(dev) != BM_SUCCESS) {
+              hw_fault = true;
+              failed = true;
+              return false;
+            }
+          }
         }
-        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
       }
       ion_kv_archived_len = length;
+      ion_kv_dirty_rows = std::max(ion_kv_dirty_rows, length);
     }
     return true;
   }
@@ -3211,6 +3319,15 @@ struct FastEngine {
     return static_cast<int>(wins.size()) - 1;
   }
 
+  bool sync_dev() {
+    if (bm_thread_sync(dev) != BM_SUCCESS) {
+      hw_fault = true;
+      failed = true;
+      return false;
+    }
+    return true;
+  }
+
   bool launch(const bm_net_info_t* net, const bm_tensor_t* ins, bm_tensor_t* outs) {
     if (trace) {
       std::fprintf(stderr, "[q4f] launch %s (in=%d out=%d)\n", net->name, net->input_num, net->output_num);
@@ -3220,6 +3337,8 @@ struct FastEngine {
     if (!ok) {
       std::fprintf(stderr, "[q4f] launch FAILED %s\n", net->name);
       std::fflush(stderr);
+      hw_fault = true;
+      failed = true;
       return false;
     }
     if (sync_each) {
@@ -3228,7 +3347,12 @@ struct FastEngine {
         std::fprintf(stderr, "[q4f]   sync %s rc=%d\n", net->name, int(st));
         std::fflush(stderr);
       }
-      return st == BM_SUCCESS;
+      if (st != BM_SUCCESS) {
+        hw_fault = true;
+        failed = true;
+        return false;
+      }
+      return true;
     }
     return true;
   }
@@ -3259,12 +3383,21 @@ struct FastEngine {
     qsa_tail_valid_rows = 0;
     ion_kv_archived_len = 0;
     ion_qsa_keys_synced = 0;
-    if (ion_kv_active && ion_qsa_keys_cap > 0) {
-      const size_t qk_b = align_4k(size_t(ion_qsa_keys_cap) * 128u * 2u);
-      for (int s = 0; s < kNumStages; ++s) {
-        if (ion_qsa_keys_vaddr[s]) {
-          std::memset(ion_qsa_keys_vaddr[s], 0, qk_b);
-          if (!flush_cached(ion_qsa_keys[s], qk_b)) return false;
+    if (ion_kv_active) {
+      if (ion_kv_groups_cap > 0 && ion_kv_dirty_rows > 0) {
+        const int clear_rows = std::min(ion_kv_dirty_rows, ion_kv_groups_cap * kQsaGroup);
+        if (!zero_ion_kv_range(ion_hk_arch, ion_hv_arch, 0, size_t(clear_rows) * kKvRowBytes)) {
+          return false;
+        }
+      }
+      ion_kv_dirty_rows = 0;
+      if (ion_qsa_keys_cap > 0) {
+        const size_t qk_b = align_4k(size_t(ion_qsa_keys_cap) * 128u * 2u);
+        for (int s = 0; s < kNumStages; ++s) {
+          if (ion_qsa_keys_vaddr[s]) {
+            std::memset(ion_qsa_keys_vaddr[s], 0, qk_b);
+            if (!flush_cached(ion_qsa_keys[s], qk_b)) return false;
+          }
         }
       }
     }
@@ -4196,7 +4329,11 @@ struct FastEngine {
 
       bm_status_t sync_rc = bm_thread_sync(dev);
       spec_cancel.store(true, std::memory_order_release);
-      if (sync_rc != BM_SUCCESS) return false;
+      if (sync_rc != BM_SUCCESS) {
+        hw_fault = true;
+        failed = true;
+        return false;
+      }
 
       const double t3 = profile ? now_us() : 0.0;
 
@@ -6600,13 +6737,13 @@ struct FastEngine {
         }
         std::swap(res_cur, res_alt);
         // Sync per stage (4-6 launches <= 16-slot hwq; also protects pf_fa_mask_vaddr between stages)
-        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (!sync_dev()) return false;
       }
 
       if (emit_logits_here) {
         const double tlm0 = profile ? now_us() : 0.0;
         bm_device_mem_t last_res = view_mem(res_cur, size_t(vL - 1) * kResDim * 2, kResDim * 2);
-        if (!launch_lm_head(last_res) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (!launch_lm_head(last_res) || !sync_dev()) return false;
         if (profile) prof_pf_lm_us += (now_us() - tlm0);
       }
 
@@ -6768,6 +6905,7 @@ struct FastEngine {
                                     pick_qsa_kv_gather_stage(ion_kv_groups_cap, top_blocks + 64) >= 0);
     if (use_ion_qsa_stage) {
       const bool is_padded = (vL < L);
+      ion_kv_dirty_rows = std::max(ion_kv_dirty_rows, pos + (is_padded ? vL : L));
       // 1) Pre-FA: write K/V directly to ion_hk_arch[s][pos:] / ion_hv_arch[s][pos:] (zero copy when exact!)
       {
         const double t0 = profile ? now_us() : 0.0;
@@ -6792,16 +6930,19 @@ struct FastEngine {
         };
         if (!launch(net, ins, outs)) return false;
         if (is_padded) {
-          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (!sync_dev()) return false;
           if (bm_memcpy_d2d_byte(dev, ion_hk_arch[s], size_t(pos) * kKvRowBytes,
                                  pf_k_tmp_buf, 0, size_t(vL) * kKvRowBytes) != BM_SUCCESS ||
               bm_memcpy_d2d_byte(dev, ion_hv_arch[s], size_t(pos) * kKvRowBytes,
                                  pf_v_tmp_buf, 0, size_t(vL) * kKvRowBytes) != BM_SUCCESS) {
+            hw_fault = true;
+            failed = true;
             return false;
           }
+          if (!sync_dev()) return false;
         }
         if (profile) {
-          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (!sync_dev()) return false;
           prof_pf_attn_pre_us += (now_us() - t0);
         }
       }
@@ -6827,7 +6968,12 @@ struct FastEngine {
         if (!pick_qsa_slice(rem, L - off, g_hist, &mq, &fa_st, &sc_st)) return false;
         const int slice_valid = std::min(mq, rem);
         const int g_pad = qsa_score_configs[size_t(sc_st)].second;
-        if (g_pad > ion_qsa_keys_cap) return false;
+        if (g_pad > ion_qsa_keys_cap) {
+          std::fprintf(stderr,
+                       "[q4f] ion_qsa_keys_cap=%d < g_pad=%d (mq=%d g_hist=%d pos=%d vL=%d)\n",
+                       ion_qsa_keys_cap, g_pad, mq, g_hist, pos, vL);
+          return false;
+        }
         IonQsaSlice sl{};
         sl.off = off;
         sl.mq = mq;
@@ -6926,8 +7072,9 @@ struct FastEngine {
       int32_t idx_576[kQsaTopGroups + 64];
       auto stage_idx576_from_scores = [&](const IonQsaSlice& sl) -> bool {
         const double tga0 = profile ? now_us() : 0.0;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(sl.g_hist) * 4u));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
-                                                 static_cast<unsigned int>(size_t(sl.g_hist) * 4u)) != BM_SUCCESS) {
+                                                 static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
         const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
@@ -6949,7 +7096,7 @@ struct FastEngine {
       if (!slices.empty()) {
         {
           const double ts0 = profile ? now_us() : 0.0;
-          if (!launch_slice_grp_score_d2d(slices[0]) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (!launch_slice_grp_score_d2d(slices[0]) || !sync_dev()) return false;
           if (profile) prof_pf_qsa_sc_us += (now_us() - ts0);
         }
         for (size_t si = 0; si < slices.size(); ++si) {
@@ -6976,12 +7123,12 @@ struct FastEngine {
           if (pipe_next) {
             if (!launch_slice_grp_score_d2d(slices[si + 1])) return false;
           }
-          if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+          if (!sync_dev()) return false;
           if (profile) prof_pf_fa_us += (now_us() - tfa0);
 
           if (si + 1 < slices.size() && !pipe_next) {
             const double ts0 = profile ? now_us() : 0.0;
-            if (!launch_slice_grp_score_d2d(slices[si + 1]) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+            if (!launch_slice_grp_score_d2d(slices[si + 1]) || !sync_dev()) return false;
             if (profile) prof_pf_qsa_sc_us += (now_us() - ts0);
           }
         }
@@ -7363,8 +7510,9 @@ struct FastEngine {
       plans.push_back(std::move(plan));
       {
         const double tga0 = profile ? now_us() : 0.0;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(g_hist) * 4u));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
-                                                 static_cast<unsigned int>(size_t(g_hist) * 4)) != BM_SUCCESS) {
+                                                 static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
         pending_scores.resize(size_t(g_hist));
@@ -7551,6 +7699,7 @@ struct FastEngine {
     bool use_ion_qsa_pf = false;
     if (ion_kv_default_enabled && qsa_kv_gather_net && qsa_group_is_bf16 && qsa_score_is_bf16) {
       if (ensure_ion_kv_archived(total_batched) &&
+          ion_qsa_keys_cap >= ion_qsa_keys_cap_for_arch(ion_kv_groups_cap) &&
           pick_qsa_kv_gather_stage(ion_kv_groups_cap, kQsaTopGroups + 64) >= 0) {
         use_ion_qsa_pf = true;
       }
@@ -7819,13 +7968,13 @@ struct FastEngine {
           return false;
         }
         std::swap(res_cur, res_alt);
-        if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (!sync_dev()) return false;
       }
 
       if (emit_logits_here) {
         const double tlm0 = profile ? now_us() : 0.0;
         bm_device_mem_t last_res = view_mem(res_cur, size_t(vL - 1) * kResDim * 2, kResDim * 2);
-        if (!launch_lm_head(last_res) || bm_thread_sync(dev) != BM_SUCCESS) return false;
+        if (!launch_lm_head(last_res) || !sync_dev()) return false;
         if (profile) prof_pf_lm_us += (now_us() - tlm0);
       }
 
@@ -8548,8 +8697,9 @@ struct FastEngine {
 
       auto select_and_stage_gather = [&]() -> bool {
         const double ts0 = profile ? now_us() : 0.0;
+        const size_t inv_b = std::min<size_t>(pf_qsa_scores_buf.size, align_64(size_t(complete) * 4u));
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_qsa_scores_buf, 0,
-                                                 static_cast<unsigned int>(size_t(complete) * 4u)) != BM_SUCCESS) {
+                                                 static_cast<unsigned int>(inv_b)) != BM_SUCCESS) {
           return false;
         }
         const float* scores = static_cast<const float*>(pf_qsa_scores_vaddr);
@@ -8571,6 +8721,7 @@ struct FastEngine {
         return true;
       };
 
+      ion_kv_dirty_rows = std::max(ion_kv_dirty_rows, pos + 1);
       // Burst 0: shift_head + qsa_group_3 + qsa_score(mq=1) -> sync 1
       if (!launch_shift_head(res_buf[0], res_buf[1], shift_qg_buf[0], shift_ainj_buf[0],
                              view_mem(ion_hk_arch[0], kv_pos_off, kKvRowBytes),
@@ -8579,7 +8730,7 @@ struct FastEngine {
                              dec_cos_bf16, dec_sin_bf16, dec_ple_bf16,
                              cb_in, cb_out, pb_in, pb_out) ||
           !enqueue_qsa_grp_and_score(0) ||
-          bm_thread_sync(dev) != BM_SUCCESS) {
+          !sync_dev()) {
         return false;
       }
 
@@ -8598,7 +8749,7 @@ struct FastEngine {
                                 dec_cos_bf16, dec_sin_bf16, msk_view,
                                 cb_in, cb_out) ||
             !enqueue_qsa_grp_and_score(s + 1) ||
-            bm_thread_sync(dev) != BM_SUCCESS) {
+            !sync_dev()) {
           return false;
         }
       }
@@ -8611,7 +8762,7 @@ struct FastEngine {
         return false;
       }
       if (compute_logits && !launch_lm_head(res_buf[1])) return false;
-      if (bm_thread_sync(dev) != BM_SUCCESS) return false;
+      if (!sync_dev()) return false;
       spec_cancel.store(true, std::memory_order_release);
 
       ion_kv_archived_len = pos + 1;
@@ -9347,10 +9498,20 @@ struct FastEngine {
               const int32_t* patches, const float* image_embeds, int num_image_embeds,
               int* out_next, float* out_logits) {
     if (failed || !token_ids || count < 1 || length + count > capacity) return false;
+    // Latch engine-wide `failed` ONLY on true TPU/bmlib hardware faults (launch/sync failure),
+    // never on per-request software/validation errors — keeps other O10 slots and reset() alive.
+    auto handle_append_fail = [&]() -> bool {
+      if (hw_fault) {
+        failed = true;
+      } else if (bm_thread_sync(dev) != BM_SUCCESS) {
+        hw_fault = true;
+        failed = true;
+      }
+      return false;
+    };
     if (count == 1 && (!patches || patches[0] < 0) && length < kQsaExactThreshold) {
-      bool ok = decode_one_fast(token_ids[0], out_next, out_logits);
-      if (!ok) failed = true;
-      return ok;
+      if (!decode_one_fast(token_ids[0], out_next, out_logits)) return handle_append_fail();
+      return true;
     }
     invalidate_dec_mask_cache();
 
@@ -9444,8 +9605,7 @@ struct FastEngine {
         if (!prefill_chunk_batched_causal(token_ids, split_causal, patches, image_embeds, num_image_embeds,
                                           &img_cursor, want_logits, out_next, out_logits, &batched_done,
                                           cross_pf.target_vL > 0 ? &cross_pf : nullptr)) {
-          failed = true;
-          return false;
+          return handle_append_fail();
         }
       }
       const int rem_causal = split_causal - batched_done;
@@ -9458,8 +9618,7 @@ struct FastEngine {
                                   patches ? (patches + batched_done) : nullptr,
                                   image_embeds, num_image_embeds, &img_cursor,
                                   want_logits, out_next, out_logits)) {
-          failed = true;
-          return false;
+          return handle_append_fail();
         }
       }
     }
@@ -9480,15 +9639,13 @@ struct FastEngine {
         const float* img_row = nullptr;
         if (patch >= 0) {
           if (!image_embeds || img_cursor >= num_image_embeds) {
-            failed = true;
             return false;
           }
           img_row = image_embeds + size_t(img_cursor++) * kHidden;
         }
         const bool last_tok = (idx + 1 == count);
         if (!step_one_qsa(token_ids[idx], patch, img_row, last_tok, out_next, out_logits)) {
-          failed = true;
-          return false;
+          return handle_append_fail();
         }
       }
       qsa_off += align_n;
@@ -9500,8 +9657,7 @@ struct FastEngine {
                                        image_embeds, num_image_embeds, &img_cursor,
                                        /*compute_logits=*/true, out_next, out_logits, &bqsa_done,
                                        cross_pf.active ? &cross_pf : nullptr)) {
-          failed = true;
-          return false;
+          return handle_append_fail();
         }
         qsa_off += bqsa_done;
         qsa_n -= bqsa_done;
@@ -9516,8 +9672,7 @@ struct FastEngine {
                                 patches ? (patches + qsa_off) : nullptr,
                                 image_embeds, num_image_embeds, &img_cursor,
                                 want_logits, out_next, out_logits)) {
-        failed = true;
-        return false;
+        return handle_append_fail();
       }
       qsa_off += fix_causal;
       qsa_n -= fix_causal;
@@ -9534,7 +9689,6 @@ struct FastEngine {
         for (int q = 0; q < qsa_n; ++q) {
           const int32_t t = token_ids[qsa_off + q];
           if (t < 0 || t >= kVocab) {
-            failed = true;
             return false;
           }
           qsa_wins[size_t(q) * 3 + 0] = t;
@@ -9629,8 +9783,7 @@ struct FastEngine {
             std::unique_lock<std::mutex> lk(ring_mu);
             ring_cv.wait(lk, [&]() { return ring_prod > q || !ring_ok || ring_abort; });
             if (!ring_ok || ring_prod <= q) {
-              failed = true;
-              return false;
+              return handle_append_fail();
             }
           }
           const int i = qsa_off + q;
@@ -9641,8 +9794,7 @@ struct FastEngine {
           bool want_logits = (i + 1 == count);
           const uint16_t* ple_slot = qsa_ring.data() + size_t(q % kQsaRingSlots) * kHidden;
           if (!step_one_qsa(token_ids[i], p, ie, want_logits, out_next, out_logits, ple_slot)) {
-            failed = true;
-            return false;
+            return handle_append_fail();
           }
           {
             std::lock_guard<std::mutex> lk(ring_mu);
@@ -9661,8 +9813,7 @@ struct FastEngine {
                                 : nullptr;
           bool want_logits = (i + 1 == count);
           if (!step_one_qsa(token_ids[i], p, ie, want_logits, out_next, out_logits, nullptr)) {
-            failed = true;
-            return false;
+            return handle_append_fail();
           }
         }
       }
@@ -10381,6 +10532,20 @@ struct FastEngine {
           }
         }
         if (s2d_ok) {
+          const int cap_rows = ion_kv_groups_cap * kQsaGroup;
+          const int aligned_len = std::min(cap_rows, ((hdr.length + kQsaGroup - 1) / kQsaGroup) * kQsaGroup);
+          const int zero_end = std::min(cap_rows, std::max(ion_kv_dirty_rows, aligned_len));
+          if (zero_end > hdr.length) {
+            if (!zero_ion_kv_range(ion_hk_arch, ion_hv_arch,
+                                   size_t(hdr.length) * kKvRowBytes,
+                                   size_t(zero_end - hdr.length) * kKvRowBytes,
+                                   /*latch_fault=*/false)) {
+              s2d_ok = false;
+            }
+          }
+        }
+        if (s2d_ok) {
+          ion_kv_dirty_rows = hdr.length;
           restored_ion_kv = true;
         } else {
           free_active_ion_kv();
