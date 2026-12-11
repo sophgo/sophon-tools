@@ -64,12 +64,63 @@ def test_short_prompts_are_not_cached():
     assert len(c) == 0, "a 1-token prompt is not worth a slot"
 
 
-def test_default_budget_scales_to_available_memory():
-    """On the board (2.5 GiB visible) the budget must not be a fixed 512 MiB."""
+def test_default_budget_scales_to_available_memory(monkeypatch):
+    """Adaptive RAM tiers: conservative on 2.5 GiB boards, multi-GiB on 32/64 GB boards."""
     from app.engine.prefix_cache import default_max_bytes
+    gib = 1024 * 1024 * 1024
+    mib = 1024 * 1024
+    monkeypatch.delenv("CV84X6_PREFIX_CACHE_MAX_MB", raising=False)
+    # Small board (~2.5 GiB visible): legacy conservative 1/8 cap <= 512 MiB
+    assert default_max_bytes(int(2.5 * gib)) == int(2.5 * gib) // 8
+    assert default_max_bytes(5 * gib) == 512 * mib
+    # 32 GB board (~8-12 GiB Linux MemAvailable): min(2 GiB, avail // 4)
+    assert default_max_bytes(8 * gib) == 2 * gib
+    assert default_max_bytes(12 * gib) == 2 * gib
+    # 64 GB board (~26 GiB Linux MemAvailable on 10160): min(6 GiB, avail // 4)
+    assert default_max_bytes(20 * gib) == 5 * gib
+    assert default_max_bytes(26 * gib) == 6 * gib
+    assert default_max_bytes(64 * gib) == 6 * gib
+    # Explicit env override wins across any RAM size
+    monkeypatch.setenv("CV84X6_PREFIX_CACHE_MAX_MB", "4096")
+    assert default_max_bytes(2 * gib) == 4096 * mib
+    monkeypatch.setenv("CV84X6_PREFIX_CACHE_MAX_MB", "0")
+    assert default_max_bytes(26 * gib) == 0
+    monkeypatch.delenv("CV84X6_PREFIX_CACHE_MAX_MB", raising=False)
     n = default_max_bytes()
-    assert n > 0
-    assert n <= 512 * 1024 * 1024
+    assert 0 < n <= 6 * gib
+
+
+def test_cumulative_hashes_checkpoints_and_40k_prefix_lookup():
+    """Verify exact prefix semantics across 256-token checkpoints and 40K speed."""
+    import time
+
+    base = list(range(600))
+    longer = base + list(range(1000, 1300))
+    ha = cumulative_hashes(base)
+    hb = cumulative_hashes(longer)
+    assert len(ha) == 601 and len(hb) == 901
+    assert ha[:601] == hb[:601]
+    assert ha[0] == hb[0] and ha[256] == hb[256] and ha[512] == hb[512] and ha[600] == hb[600]
+    assert ha[-1] == ha[600]
+    assert list(ha) == ha[:]
+    assert len(set(ha)) == 601
+
+    # 40K prefix cache put + lookup hit + miss
+    toks40k = [i % 248000 for i in range(40960)]
+    pc = PrefixCache(max_entries=8, max_bytes=4 * (1 << 30))
+    pc.put(toks40k[:2048], _Snap(80 << 20))
+    t0 = time.perf_counter()
+    pc.put(toks40k, _Snap(880 << 20))
+    hit = pc.lookup(toks40k + [42, 43])
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert hit is not None and hit[0] == 40960
+    assert pc.has(toks40k) and not pc.has(toks40k[:1024])
+    assert elapsed_ms < 50.0, f"40K put+lookup unexpectedly slow: {elapsed_ms:.1f} ms"
+    # Mutated middle token must NOT match 40K, falls back to 2K prefix!
+    mutated = list(toks40k)
+    mutated[20000] ^= 1
+    hit2 = pc.lookup(mutated)
+    assert hit2 is not None and hit2[0] == 2048
 
 
 def test_default_cache_uses_scaled_budget():

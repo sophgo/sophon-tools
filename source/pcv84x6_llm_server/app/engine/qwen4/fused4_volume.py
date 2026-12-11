@@ -184,7 +184,10 @@ class Fused4Volume:
             C.byref(written),
         ):
             raise RuntimeError("Could not capture fused4 Qwen4 snapshot")
-        return bytes(buf[: int(written.value)]), int(written.value)
+        n = int(written.value)
+        view = buf if n == size else buf[:n].copy()
+        view.setflags(write=False)
+        return memoryview(view), n
 
     def restore(self, blob):
         arr = np.frombuffer(blob, dtype=np.uint8)

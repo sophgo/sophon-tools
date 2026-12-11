@@ -2,12 +2,14 @@
 #include "fake_bm.h"
 #include "qwen4_cpu_ops.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -1804,6 +1806,1060 @@ void test_engine_pad_single_legacy_bmodel_without_1024() {
   ::rmdir(dir.c_str());
 }
 
+void test_engine_o1_moe_token_major_l1_and_async_worker() {
+  char tmpl[] = "/tmp/q4f_o1moe_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for O1 MoE test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_o1.bmodel";
+
+  auto f32_to_bf16 = [](float f) -> uint16_t {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+  };
+  auto bf16_to_f32 = [](uint16_t b) -> float {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+
+  constexpr int kL = 1024;
+  constexpr int kHidden = 2048;
+  constexpr uint64_t kLayerStride = 0x20000000ULL;
+  constexpr uint64_t kGwStride = 512u * 1024u;
+
+  // Deterministic multi-wave routing table:
+  //   tok 0: all invalid (-1) -> exercises 0-valid-hit zeroing path
+  //   tok 1..1023: mix of hot experts (0..3), medium experts (4..31), and sparse experts (32..255)
+  //   With CV_Q4F_EXP_BANK_ROWS=2048 and 1023*8 = 8184 hits, forces >= 5 waves so tokens span
+  //   1..6 waves and exercise first-wave, mid-wave, and last-wave fused BF16 conversion.
+  std::vector<uint16_t> mid_norm_in(size_t(kL) * kHidden, 0);
+  std::vector<int> exp_ids(size_t(kL) * 8, -1);
+  std::vector<uint16_t> top_w_bf16(size_t(kL) * 8, 0);
+  for (int t = 0; t < kL; ++t) {
+    for (int c = 0; c < kHidden; ++c) {
+      float v = float(((t * 13 + c * 7) % 31) - 15) * 0.125f;
+      mid_norm_in[size_t(t) * kHidden + c] = f32_to_bf16(v);
+    }
+    if (t == 0) {
+      for (int k = 0; k < 8; ++k) {
+        exp_ids[size_t(t) * 8 + k] = -1;
+        top_w_bf16[size_t(t) * 8 + k] = f32_to_bf16(0.125f);
+      }
+    } else {
+      exp_ids[size_t(t) * 8 + 0] = t % 4;                    // hot (M ~ 256)
+      exp_ids[size_t(t) * 8 + 1] = 4 + ((t * 3) % 12);       // medium-hot (M ~ 85)
+      exp_ids[size_t(t) * 8 + 2] = 16 + ((t * 5) % 24);      // medium (M ~ 42)
+      exp_ids[size_t(t) * 8 + 3] = 40 + ((t * 7) % 48);      // small (M ~ 21)
+      exp_ids[size_t(t) * 8 + 4] = 88 + ((t * 11) % 64);     // sparse (M ~ 16)
+      exp_ids[size_t(t) * 8 + 5] = 152 + ((t * 13) % 52);    // sparse
+      exp_ids[size_t(t) * 8 + 6] = 204 + ((t * 17) % 36);    // sparse
+      exp_ids[size_t(t) * 8 + 7] = (t % 19 == 0) ? -1 : (240 + ((t * 19) % 16));
+      for (int k = 0; k < 8; ++k) {
+        top_w_bf16[size_t(t) * 8 + k] = f32_to_bf16(0.05f + 0.025f * float((t + k) % 7));
+      }
+    }
+  }
+
+  // Exact scalar reference for Layer 0 pf_moe_acc
+  std::vector<float> ref_f32(size_t(kL) * kHidden, 0.0f);
+  for (int t = 0; t < kL; ++t) {
+    for (int k = 0; k < 8; ++k) {
+      const int e = exp_ids[size_t(t) * 8 + k];
+      if (e < 0 || e >= 256) continue;
+      const float w = bf16_to_f32(top_w_bf16[size_t(t) * 8 + k]);
+      const float scale = 1.0f + 0.01f * float(e % 17);
+      const float bias = 0.0625f * float((e % 11) - 5);
+      for (int c = 0; c < kHidden; ++c) {
+        const float x = bf16_to_f32(mid_norm_in[size_t(t) * kHidden + c]);
+        const uint16_t y_bf = f32_to_bf16(x * scale + bias);
+        ref_f32[size_t(t) * kHidden + c] += w * bf16_to_f32(y_bf);
+      }
+    }
+  }
+
+  auto run_mode = [&](const char* sync_launch, const char* exp_wc, const char* acc_wc,
+                      const char* moe_threads, const char* bank_rows,
+                      std::vector<uint16_t>* out_acc, int* flush_delta, int* inv_delta) -> bool {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_137_expert_mlp_prefill_nets(nets, 2304, 4096, /*include_1024=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    ::setenv("CV_Q4F_EXP_BANK_ROWS", bank_rows, 1);
+    if (sync_launch) ::setenv("CV_Q4F_MOE_SYNC_LAUNCH", sync_launch, 1);
+    else ::unsetenv("CV_Q4F_MOE_SYNC_LAUNCH");
+    if (exp_wc) ::setenv("CV_Q4F_EXP_X_WC", exp_wc, 1);
+    else ::unsetenv("CV_Q4F_EXP_X_WC");
+    if (acc_wc) ::setenv("CV_Q4F_MOE_ACC_WC", acc_wc, 1);
+    else ::unsetenv("CV_Q4F_MOE_ACC_WC");
+    if (moe_threads) ::setenv("CV_Q4F_MOE_THREADS", moe_threads, 1);
+    else ::unsetenv("CV_Q4F_MOE_THREADS");
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 4096);
+    if (!h) return false;
+    bool captured = false;
+    bool saw_layer0 = false;
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      std::string s(net_name ? net_name : "");
+      if (s == "qwen4_pf_L0_mid" && out_num >= 5 && outs[1].shape.dims[1] == kL) {
+        saw_layer0 = true;
+        auto* mn = static_cast<uint16_t*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+        auto* idx_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[3].device_mem.u.device.device_addr));
+        auto* w_p = static_cast<uint16_t*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr));
+        if (mn && idx_p && w_p) {
+          std::memcpy(mn, mid_norm_in.data(), mid_norm_in.size() * 2);
+          for (int i = 0; i < kL * 8; ++i) {
+            idx_p[i] = f32_to_bf16(float(exp_ids[i]));
+            w_p[i] = top_w_bf16[i];
+          }
+        }
+      } else if (saw_layer0 && !captured &&
+                 (s == "qwen4_pf_expert_mlp" || s == "qwen4_pf_expert_mlp_2x")) {
+        const int slots = (s == "qwen4_pf_expert_mlp_2x") ? 2 : 1;
+        for (int sl = 0; sl < slots; ++sl) {
+          if (sl * 7 + 1 >= in_num || sl >= out_num) continue;
+          const int M = ins[sl * 7 + 0].shape.dims[1];
+          const uint64_t gw_addr = ins[sl * 7 + 1].device_mem.u.device.device_addr;
+          if (gw_addr < 0x200000000ULL) continue;
+          const int e = static_cast<int>(((gw_addr - 0x200000000ULL) % kLayerStride) / kGwStride);
+          const auto* x_p = static_cast<const uint16_t*>(
+              fake_bm::host_ptr(ins[sl * 7 + 0].device_mem.u.device.device_addr));
+          auto* y_p = static_cast<uint16_t*>(
+              fake_bm::host_ptr(outs[sl].device_mem.u.device.device_addr));
+          if (!x_p || !y_p) continue;
+          const float scale = 1.0f + 0.01f * float(e % 17);
+          const float bias = 0.0625f * float((e % 11) - 5);
+          for (int r = 0; r < M; ++r) {
+            const uint16_t* xr = x_p + size_t(r) * kHidden;
+            uint16_t* yr = y_p + size_t(r) * kHidden;
+            for (int c = 0; c < kHidden; ++c) {
+              yr[c] = f32_to_bf16(bf16_to_f32(xr[c]) * scale + bias);
+            }
+          }
+        }
+      } else if (saw_layer0 && s == "qwen4_pf_hc_add" && !captured && in_num >= 2 &&
+                 ins[1].shape.dims[1] == kL) {
+        const auto* acc_p = static_cast<const uint16_t*>(
+            fake_bm::host_ptr(ins[1].device_mem.u.device.device_addr));
+        if (acc_p) {
+          out_acc->assign(acc_p, acc_p + size_t(kL) * kHidden);
+          captured = true;
+        }
+      }
+    };
+
+    const int fl0 = fake_bm::flush_partial_calls;
+    const int inv0 = fake_bm::invalidate_partial_calls;
+    std::vector<int32_t> toks(kL, 17);
+    int next_tok = -1;
+    bool ok = cv_q4f_append(h, toks.data(), kL, nullptr, nullptr, 0, &next_tok, nullptr);
+    *flush_delta = fake_bm::flush_partial_calls - fl0;
+    *inv_delta = fake_bm::invalidate_partial_calls - inv0;
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    const bool clean = fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() &&
+                       fake_bm::free_while_mapped_errors == 0 && fake_bm::unaligned_mmap_errors == 0;
+    return ok && captured && clean;
+  };
+
+  // Mode A: Default O1 (async launch worker, WC X & WC acc, 2048-row bank forcing >=5 waves)
+  std::vector<uint16_t> acc_async_wc;
+  int fl_wc = 0, inv_wc = 0;
+  const bool ok_a = run_mode(nullptr, nullptr, nullptr, "4", "2048", &acc_async_wc, &fl_wc, &inv_wc);
+  CHECK(ok_a, "O1 default async+WC multi-wave MoE prefill succeeds and cleans ION");
+  CHECK(inv_wc > 0, "O1 pf_exp_y issues partial invalidate calls");
+  if (!ok_a || acc_async_wc.size() != size_t(kL) * kHidden) return;
+
+  // Verify token 0 (0 valid hits) is strictly all-zero BF16
+  int tok0_nonzero = 0;
+  for (int c = 0; c < kHidden; ++c) {
+    if (acc_async_wc[c] != 0) ++tok0_nonzero;
+  }
+  CHECK(tok0_nonzero == 0, "O1 token with 0 valid expert hits outputs exact zero BF16");
+
+  // Verify exact numerical match against scalar FP32 reference (<= 1 BF16 ULP for reordering)
+  float max_abs_err = 0.0f;
+  int ulp_gt1 = 0;
+  for (size_t i = 0; i < acc_async_wc.size(); ++i) {
+    const uint16_t got = acc_async_wc[i];
+    const uint16_t ref_bf = f32_to_bf16(ref_f32[i]);
+    const float err = std::fabs(bf16_to_f32(got) - ref_f32[i]);
+    if (err > max_abs_err) max_abs_err = err;
+    const int diff_ulp = std::abs(int(got) - int(ref_bf));
+    if (diff_ulp > 1) ++ulp_gt1;
+  }
+  CHECK(ulp_gt1 == 0 && max_abs_err < 0.05f,
+        "O1 multi-wave register-tiled reduction matches scalar reference within <=1 BF16 ULP");
+
+  // Mode B: Synchronous launch + Cached X & Cached acc + 1 thread (same 2048-row bank -> bit-identical!)
+  std::vector<uint16_t> acc_sync_cached;
+  int fl_cached = 0, inv_cached = 0;
+  const bool ok_b = run_mode("0", "0", "1", "1", "2048", &acc_sync_cached, &fl_cached, &inv_cached);
+  CHECK(ok_b, "O1 sync+Cached+1T MoE prefill succeeds and cleans ION");
+  CHECK(acc_async_wc == acc_sync_cached,
+        "O1 async+WC+4T output is bit-for-bit identical to sync+Cached+1T");
+  CHECK(fl_wc < fl_cached,
+        "O1 WC default skips pf_exp_x and pf_moe_acc flush_cached calls compared to Cached override");
+
+  // Mode C: Default 6144-row bank (2 waves for L=1024) matches scalar reference within <= 1 BF16 ULP
+  std::vector<uint16_t> acc_bank6144;
+  int fl_6144 = 0, inv_6144 = 0;
+  const bool ok_c = run_mode(nullptr, nullptr, nullptr, nullptr, "6144", &acc_bank6144, &fl_6144, &inv_6144);
+  CHECK(ok_c, "O1 default 6144-row bank MoE prefill succeeds and cleans ION");
+  int ulp_gt1_6144 = 0;
+  if (ok_c && acc_bank6144.size() == size_t(kL) * kHidden) {
+    for (size_t i = 0; i < acc_bank6144.size(); ++i) {
+      const int diff_ulp = std::abs(int(acc_bank6144[i]) - int(f32_to_bf16(ref_f32[i])));
+      if (diff_ulp > 1) ++ulp_gt1_6144;
+    }
+  } else {
+    ulp_gt1_6144 = 1;
+  }
+  CHECK(ulp_gt1_6144 == 0, "O1 6144-row bank matches scalar reference within <=1 BF16 ULP");
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_EXP_BANK_ROWS");
+  ::unsetenv("CV_Q4F_MOE_SYNC_LAUNCH");
+  ::unsetenv("CV_Q4F_EXP_X_WC");
+  ::unsetenv("CV_Q4F_MOE_ACC_WC");
+  ::unsetenv("CV_Q4F_MOE_THREADS");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_o2_qsa_decode_chunked_cpu_select_and_incr_gather() {
+  char tmpl[] = "/tmp/q4f_o2qsa_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for O2 QSA decode test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_o2.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::unsetenv("CV_Q4F_TPU_QSA_SELECT");
+  ::unsetenv("CV_Q4F_NO_INCR_QSA_GATHER");
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "O2 cv_q4f_open succeeds");
+  if (!h) return;
+
+  // Hook to tag every KV row produced by pf_L3_pre (stage 0) and qwen4_stage_0 pass2 with its exact
+  // global row index (stored in elements [0..1] of K and V), and populate deterministic compressed
+  // keys + queries for qsa_group_3 so we can verify exact top-512 group selection, slot stability,
+  // pos%4 == 0,1,2,3 handling, and invalidation after snapshot restore / QSA prefill!
+  int stage0_prefill_pos = 0;
+  int stage0_grp_batch_idx = 0;
+  int decode_step_idx = 0;
+  std::vector<std::array<float, 128>> true_keys;  // stage 0 compressed keys
+  std::array<float, 4 * 128> last_query{};
+  std::vector<int> last_pass2_slots;  // row_id observed in each visible slot of hk_buf[0]
+  std::vector<int> last_pass2_masked_slots;
+  int last_pass2_n_visible = 0;
+  int stage0_pass_in_step = 0;
+  int decode_row_counter = 0;
+
+  auto fill_key = [](int g, float* dst) {
+    for (int d = 0; d < 128; ++d) dst[d] = 0.0f;
+    // Encode group index across basis dims so query can precisely choose desired groups!
+    dst[0] = float(g % 64) * 0.05f;
+    dst[1] = float((g / 64) % 64) * 0.05f;
+    dst[2] = (g == 1024) ? 100.0f : 0.0f;  // force group 1024 (at pos=4099, grp_row=3) into top-512!
+    dst[3] = float(g) * 0.001f;
+  };
+
+  fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    std::string s(net_name ? net_name : "");
+    if (s == "qwen4_pf_L3_pre" && out_num >= 3) {
+      // Tag K (outs[1]) and V (outs[2]) rows [0..L) with global row IDs
+      const int L = outs[1].shape.dims[1];
+      auto* kp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+      auto* vp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[2].device_mem.u.device.device_addr));
+      if (kp && vp) {
+        for (int r = 0; r < L; ++r) {
+          const int gid = stage0_prefill_pos + r;
+          kp[size_t(r) * 512 + 0] = static_cast<uint16_t>(gid & 0xFFFF);
+          kp[size_t(r) * 512 + 1] = static_cast<uint16_t>(0xA500u | ((gid >> 16) & 0xFF));
+          vp[size_t(r) * 512 + 0] = static_cast<uint16_t>(gid & 0xFFFF);
+          vp[size_t(r) * 512 + 1] = static_cast<uint16_t>(0x5A00u | ((gid >> 16) & 0xFF));
+        }
+      }
+      stage0_prefill_pos += L;
+    } else if (s == "qsa_group_3" && out_num >= 2) {
+      const int n_tok = ins[0].shape.dims[0];
+      if (n_tok == 256) {
+        auto* kout = static_cast<float*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+        if (kout) {
+          for (int lg = 0; lg < 64; ++lg) {
+            const int g = stage0_grp_batch_idx * 64 + lg;
+            fill_key(g, kout + size_t(lg) * 128);
+            if (static_cast<int>(true_keys.size()) <= g) true_keys.resize(size_t(g + 1));
+            std::memcpy(true_keys[size_t(g)].data(), kout + size_t(lg) * 128, 128 * 4);
+          }
+        }
+        ++stage0_grp_batch_idx;
+      } else if (n_tok == 4) {
+        // Decode step query + comp_key for stage 0
+        auto* qout = static_cast<float*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+        auto* kout = static_cast<float*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+        if (qout && kout) {
+          // Vary query slightly between steps so ~90% of top-512 groups overlap and ~10% change!
+          std::memset(qout, 0, 4 * 4 * 128 * 4);
+          const int grp_row = decode_row_counter % 4;
+          float* qrow = qout + size_t(grp_row) * 4 * 128;
+          // Head 0 selects high-g groups; Head 1 shifts preference slightly by decode_step_idx
+          qrow[0 * 128 + 3] = 1.0f;
+          qrow[1 * 128 + 0] = (decode_step_idx % 2 == 0) ? 0.4f : -0.4f;
+          qrow[2 * 128 + 2] = 1.0f;  // strongly selects newly completed group 1024 when available!
+          std::memcpy(last_query.data(), qrow, 4 * 128 * 4);
+          const int g = decode_row_counter / 4;
+          fill_key(g, kout);
+          if (grp_row == 3) {
+            if (static_cast<int>(true_keys.size()) <= g) true_keys.resize(size_t(g + 1));
+            std::memcpy(true_keys[size_t(g)].data(), kout, 128 * 4);
+          }
+        }
+      }
+    } else if (s == "qwen4_stage_0" && in_num >= 10 && out_num >= 4) {
+      // Distinguish pass1 (pass_in_step == 0) vs pass2 (pass_in_step == 1) during QSA decode
+      if (decode_row_counter >= 2051) {
+        if (stage0_pass_in_step == 0) {
+          stage0_pass_in_step = 1;
+        } else {
+          // Pass 2: capture gathered hk_buf[0] (ins[8]), hv_buf[0] (ins[9]), and mask (ins[7])!
+          const int win2 = ins[8].shape.dims[1];
+          const auto* kp = static_cast<const uint16_t*>(
+              fake_bm::host_ptr(ins[8].device_mem.u.device.device_addr));
+          const auto* vp = static_cast<const uint16_t*>(
+              fake_bm::host_ptr(ins[9].device_mem.u.device.device_addr));
+          const auto* mp = static_cast<const uint16_t*>(
+              fake_bm::host_ptr(ins[7].device_mem.u.device.device_addr));
+          last_pass2_slots.assign(size_t(win2), -1);
+          last_pass2_masked_slots.clear();
+          last_pass2_n_visible = 0;
+          if (kp && vp && mp) {
+            for (int r = 0; r < win2; ++r) {
+              if (mp[r] == 0) {
+                ++last_pass2_n_visible;
+                const int kid = int(kp[size_t(r) * 512 + 0]) | (int(kp[size_t(r) * 512 + 1] & 0xFF) << 16);
+                const int vid = int(vp[size_t(r) * 512 + 0]) | (int(vp[size_t(r) * 512 + 1] & 0xFF) << 16);
+                last_pass2_slots[size_t(r)] = (kid == vid) ? kid : -2;
+              } else {
+                last_pass2_masked_slots.push_back(r);
+              }
+            }
+          }
+          // Tag newly emitted K (outs[2]) and V (outs[3]) with global row id
+          auto* kn = static_cast<uint16_t*>(fake_bm::host_ptr(outs[2].device_mem.u.device.device_addr));
+          auto* vn = static_cast<uint16_t*>(fake_bm::host_ptr(outs[3].device_mem.u.device.device_addr));
+          if (kn && vn) {
+            const int gid = decode_row_counter;
+            kn[0] = static_cast<uint16_t>(gid & 0xFFFF);
+            kn[1] = static_cast<uint16_t>(0xA500u | ((gid >> 16) & 0xFF));
+            vn[0] = static_cast<uint16_t>(gid & 0xFFFF);
+            vn[1] = static_cast<uint16_t>(0x5A00u | ((gid >> 16) & 0xFF));
+          }
+          stage0_pass_in_step = 0;
+        }
+      }
+    }
+  };
+
+  // Prefill 4096 tokens (2x2048 -> 4 pages of 1024 rows in ChunkedKvArchive, 1024 groups!)
+  std::vector<int32_t> pfx4096(4096, 12);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, pfx4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr),
+        "O2 prefill 4096 succeeds");
+  CHECK(cv_q4f_length(h) == 4096, "O2 length == 4096");
+
+  // Helper: compute exact reference top-512 groups for stage 0 (matching TPU qsa_select bf16_matmul=True)
+  auto ref_top512 = [&](int complete) -> std::vector<int> {
+    auto rbf = [](float f) -> float {
+      uint32_t u = 0;
+      std::memcpy(&u, &f, 4);
+      uint32_t lsb = (u >> 16) & 1u;
+      u += 0x7FFFu + lsb;
+      u &= 0xFFFF0000u;
+      float out = 0.0f;
+      std::memcpy(&out, &u, 4);
+      return out;
+    };
+    std::vector<float> sc(size_t(complete), 0.0f);
+    constexpr float kInv = 0.08838834764831845f;
+    for (int g = 0; g < complete; ++g) {
+      float sum = 0.0f;
+      for (int hd = 0; hd < 4; ++hd) {
+        float d = 0.0f;
+        for (int k = 0; k < 128; ++k) d += rbf(last_query[size_t(hd) * 128 + k]) * rbf(true_keys[size_t(g)][size_t(k)]);
+        if (d > 0.0f) sum += d;
+      }
+      sc[size_t(g)] = sum * kInv;
+    }
+    std::vector<int> ord(static_cast<size_t>(complete));
+    std::iota(ord.begin(), ord.end(), 0);
+    std::nth_element(ord.begin(), ord.begin() + 512, ord.end(), [&](int a, int b) {
+      if (sc[size_t(a)] != sc[size_t(b)]) return sc[size_t(a)] > sc[size_t(b)];
+      return a < b;
+    });
+    ord.resize(512);
+    std::sort(ord.begin(), ord.end());
+    return ord;
+  };
+
+  // Run 5 consecutive QSA decode steps crossing pos = 4096, 4097, 4098, 4099 (grp_row=3, partial!), 4100 (full!)
+  fake_bm::launches.clear();
+  std::vector<int> prev_slots;
+  int total_reused_slots = 0;
+  for (int step = 0; step < 5; ++step) {
+    const int pos = 4096 + step;
+    decode_step_idx = step;
+    decode_row_counter = pos;
+    stage0_pass_in_step = 0;
+    int32_t tok = 20 + step;
+    CHECK(cv_q4f_append(h, &tok, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "O2 QSA decode step succeeds across page boundary & all pos%4 phases");
+
+    const int complete = (pos + 1) / 4;
+    const auto exp_groups = ref_top512(complete);
+    std::vector<int> exp_rows;
+    for (int g : exp_groups) {
+      for (int r = 0; r < 4; ++r) {
+        if (g * 4 + r < pos) exp_rows.push_back(g * 4 + r);
+      }
+    }
+    for (int r = complete * 4; r < pos; ++r) exp_rows.push_back(r);
+    std::sort(exp_rows.begin(), exp_rows.end());
+
+    std::vector<int> got_rows;
+    for (int r : last_pass2_slots) {
+      if (r >= 0) got_rows.push_back(r);
+    }
+    std::sort(got_rows.begin(), got_rows.end());
+    CHECK(got_rows == exp_rows,
+          "O2 CPU NEON qsa_select + incremental gather matches exact reference KV row set");
+
+    if (step == 3) {
+      // pos = 4099 (grp_row == 3): group 1024 is forced into top-512 -> 3 visible rows (4096,4097,4098) + 1 masked slot!
+      CHECK(last_pass2_n_visible == 2047,
+            "O2 pos%4==3 masks unwritten 4th row of newly completed group 1024 (2047 visible)");
+    } else if (step == 4) {
+      // pos = 4100 (grp_row == 0): group 1024 now has all 4 rows (4096..4099) archived & visible!
+      CHECK(last_pass2_n_visible == 2048,
+            "O2 pos%4==0 reloads all 4 rows of group 1024 including row 4099 (2048 visible)");
+    } else if (step == 1) {
+      CHECK(last_pass2_n_visible == 2049, "O2 pos%4==1 includes 1 tail row (2049 visible)");
+    } else if (step == 2) {
+      CHECK(last_pass2_n_visible == 2050, "O2 pos%4==2 includes 2 tail rows (2050 visible)");
+    }
+
+    if (step > 0 && !prev_slots.empty()) {
+      int reused = 0;
+      for (int sl = 0; sl < 512; ++sl) {
+        if (last_pass2_slots[size_t(sl) * 4] >= 0 &&
+            last_pass2_slots[size_t(sl) * 4] == prev_slots[size_t(sl) * 4]) {
+          ++reused;
+        }
+      }
+      total_reused_slots += reused;
+    }
+    prev_slots = last_pass2_slots;
+  }
+
+  int tpu_sel_launches = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net == "qsa_select") ++tpu_sel_launches;
+  }
+  CHECK(tpu_sel_launches == 0, "O2 default CPU NEON qsa_select issues 0 TPU qsa_select launches");
+  CHECK(total_reused_slots > 1000,
+        "O2 incremental dirty-block gather preserves resident slots across consecutive steps");
+
+  // Save snapshot at pos=4101, reset, restore snapshot, and verify slot cache was invalidated cleanly!
+  const size_t snap_sz = cv_q4f_snapshot_size(h);
+  std::vector<uint8_t> snap(snap_sz);
+  size_t out_snap_sz = 0;
+  CHECK(cv_q4f_snapshot_save(h, snap.data(), snap.size(), &out_snap_sz) && out_snap_sz == snap_sz,
+        "O2 snapshot_save at pos=4101 succeeds");
+  CHECK(cv_q4f_reset(h), "O2 reset succeeds");
+  CHECK(cv_q4f_snapshot_restore(h, snap.data(), snap.size()), "O2 snapshot_restore at pos=4101 succeeds");
+  decode_step_idx = 5;
+  decode_row_counter = 4101;
+  stage0_pass_in_step = 0;
+  int32_t tok_after_restore = 33;
+  CHECK(cv_q4f_append(h, &tok_after_restore, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "O2 decode after restore_snapshot succeeds");
+  {
+    const auto exp_groups = ref_top512((4101 + 1) / 4);
+    std::vector<int> exp_rows;
+    for (int g : exp_groups) {
+      for (int r = 0; r < 4; ++r) exp_rows.push_back(g * 4 + r);
+    }
+    exp_rows.push_back(4100);  // tail row
+    std::sort(exp_rows.begin(), exp_rows.end());
+    std::vector<int> got_rows;
+    for (int r : last_pass2_slots) if (r >= 0) got_rows.push_back(r);
+    std::sort(got_rows.begin(), got_rows.end());
+    CHECK(got_rows == exp_rows,
+          "O2 restore_snapshot invalidates slot cache and reconstructs exact KV row set from ChunkedKvArchive");
+  }
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "O2 close cleans all ION buffers");
+
+  // Verify A/B env toggles (CV_Q4F_TPU_QSA_SELECT=1 + CV_Q4F_NO_INCR_QSA_GATHER=1) invoke TPU qsa_select
+  fake_bm::reset();
+  FakeNetHolder nets2;
+  populate_137_expert_mlp_prefill_nets(nets2, 2304, 4096, /*include_1024=*/true);
+  ::setenv("CV_Q4F_TPU_QSA_SELECT", "1", 1);
+  ::setenv("CV_Q4F_NO_INCR_QSA_GATHER", "1", 1);
+  void* h2 = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 4096);
+  CHECK(h2 != nullptr, "O2 TPU fallback mode open succeeds");
+  if (h2) {
+    std::vector<int32_t> pfx2052(2052, 11);
+    CHECK(cv_q4f_append(h2, pfx2052.data(), 2052, nullptr, nullptr, 0, &next_tok, nullptr),
+          "O2 TPU fallback prefill 2052 succeeds");
+    fake_bm::launches.clear();
+    int32_t t1 = 7;
+    CHECK(cv_q4f_append(h2, &t1, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "O2 TPU fallback decode step succeeds");
+    int tpu_sel_cnt = 0;
+    for (const auto& l : fake_bm::launches) if (l.net == "qsa_select") ++tpu_sel_cnt;
+    CHECK(tpu_sel_cnt == 10, "CV_Q4F_TPU_QSA_SELECT=1 falls back to 10x TPU qsa_select launches");
+    cv_q4f_close(h2);
+    fake_bm::coeff_infos.clear();
+  }
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_TPU_QSA_SELECT");
+  ::unsetenv("CV_Q4F_NO_INCR_QSA_GATHER");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_o3_qsa_prefill_overlap_and_pos2048_boundary() {
+  char tmpl[] = "/tmp/q4f_o3qpf_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for O3 QSA prefill test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_o3.bmodel";
+
+  auto run_pos2048_plus_2048 = [&](bool overlap,
+                                   std::vector<std::vector<uint16_t>>* stage0_fa_k_samples,
+                                   int* out_stage0_cnt, int* out_l0_2048_cnt,
+                                   int* out_fa_cnt, int* out_bank_alternations) -> bool {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+    if (overlap) ::unsetenv("CV_Q4F_NO_QSA_PF_OVERLAP");
+    else ::setenv("CV_Q4F_NO_QSA_PF_OVERLAP", "1", 1);
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    if (!h) return false;
+
+    int stage0_row_pos = 0;
+    bool in_second_chunk = false;
+    int stage0_fa_seen = 0;
+    unsigned long long prev_hk_addr = 0;
+    *out_bank_alternations = 0;
+
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      std::string s(net_name ? net_name : "");
+      if (s == "qwen4_pf_L3_pre" && out_num >= 3) {
+        const int L = outs[1].shape.dims[1];
+        auto* kp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+        auto* vp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[2].device_mem.u.device.device_addr));
+        if (kp && vp) {
+          for (int r = 0; r < L; ++r) {
+            const uint16_t tag = static_cast<uint16_t>((stage0_row_pos + r) & 0xFFFF);
+            kp[size_t(r) * 512] = tag;
+            vp[size_t(r) * 512] = static_cast<uint16_t>(tag ^ 0x5555u);
+          }
+        }
+        stage0_row_pos += L;
+      } else if (s == "qwen4_qsa_score" && out_num >= 1) {
+        const int gpad = outs[0].shape.dims[0];
+        auto* sp = static_cast<float*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+        if (sp) {
+          for (int g = 0; g < gpad; ++g) sp[g] = float((g * 37 + stage0_fa_seen * 13) % 1021);
+        }
+      } else if (in_second_chunk && s == "qwen4_pf_fa" && in_num >= 3 && stage0_fa_seen < 8) {
+        const unsigned long long hk_addr = ins[1].device_mem.u.device.device_addr;
+        if (stage0_fa_seen > 0 && hk_addr != prev_hk_addr) ++(*out_bank_alternations);
+        prev_hk_addr = hk_addr;
+        const int mk = ins[1].shape.dims[1];
+        const auto* kp = static_cast<const uint16_t*>(fake_bm::host_ptr(hk_addr));
+        std::vector<uint16_t> sample(size_t(mk), 0);
+        if (kp) {
+          for (int r = 0; r < mk; ++r) sample[size_t(r)] = kp[size_t(r) * 512];
+        }
+        stage0_fa_k_samples->push_back(std::move(sample));
+        ++stage0_fa_seen;
+      }
+    };
+
+    std::vector<int32_t> chunk1(2048, 19);
+    std::vector<int32_t> chunk2(2048, 29);
+    int next_tok = -1;
+    bool ok = cv_q4f_append(h, chunk1.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr);
+    ok = ok && (cv_q4f_length(h) == 2048);
+
+    fake_bm::launches.clear();
+    in_second_chunk = true;
+    ok = ok && cv_q4f_append(h, chunk2.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr);
+    ok = ok && (cv_q4f_length(h) == 4096);
+
+    *out_stage0_cnt = 0;
+    *out_l0_2048_cnt = 0;
+    *out_fa_cnt = 0;
+    for (const auto& l : fake_bm::launches) {
+      if (l.net == "qwen4_stage_0") ++(*out_stage0_cnt);
+      else if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 2048) ++(*out_l0_2048_cnt);
+      else if (l.net == "qwen4_pf_fa") ++(*out_fa_cnt);
+    }
+
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    return ok && fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() &&
+           fake_bm::free_while_mapped_errors == 0;
+  };
+
+  std::vector<std::vector<uint16_t>> ov_samples, ser_samples;
+  int ov_s0 = -1, ov_l0 = -1, ov_fa = -1, ov_alt = -1;
+  int ser_s0 = -1, ser_l0 = -1, ser_fa = -1, ser_alt = -1;
+  CHECK(run_pos2048_plus_2048(true, &ov_samples, &ov_s0, &ov_l0, &ov_fa, &ov_alt),
+        "O3 pos=2048+2048 overlapped QSA prefill succeeds");
+  CHECK(ov_s0 == 0 && ov_l0 == 1 && ov_fa == 80,
+        "O3 pos=2048+2048 executes in 1x L=2048 batched QSA chunk (0 seq=1/step_one_qsa, 80 pf_fa)");
+  CHECK(ov_alt == 7,
+        "O3 double-buffered QSA prefill gather alternates ping-pong KV banks on all 7 slice transitions");
+
+  CHECK(run_pos2048_plus_2048(false, &ser_samples, &ser_s0, &ser_l0, &ser_fa, &ser_alt),
+        "O3 pos=2048+2048 serial fallback succeeds");
+  CHECK(ser_alt == 0, "O3 serial fallback reuses single stage bank");
+  CHECK(ov_samples == ser_samples,
+        "O3 double-buffered overlapped QSA gather feeds bit-identical KV rows to pf_fa as serial");
+
+  // Edge cases at pos=2048: +2, +3, +4, +5, and +8 with CV_Q4F_QSA_EXACT_TAIL=8
+  fake_bm::reset();
+  FakeNetHolder nets3;
+  populate_137_expert_mlp_prefill_nets(nets3, 2304, 16384, /*include_1024=*/true);
+  ::unsetenv("CV_Q4F_NO_QSA_PF_OVERLAP");
+  ::unsetenv("CV_Q4F_QSA_EXACT_TAIL");
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "O3 edge-case engine open succeeds");
+  if (h) {
+    std::vector<int32_t> p2048(2048, 11);
+    std::vector<int32_t> tail(8, 22);
+    int next_tok = -1;
+
+    // 2048 + 2 -> 2050 (causal)
+    CHECK(cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_append(h, tail.data(), 2, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == 2050,
+          "O3 edge case pos=2048+2 succeeds cleanly");
+
+    // 2048 + 3 -> 2051 (causal)
+    CHECK(cv_q4f_reset(h) &&
+              cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_append(h, tail.data(), 3, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == 2051,
+          "O3 edge case pos=2048+3 succeeds cleanly");
+
+    // 2048 + 4 -> 2052 (direct batched QSA L=4, 0 stage_0)
+    CHECK(cv_q4f_reset(h) &&
+              cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr),
+          "O3 reset + 2048 before +4");
+    fake_bm::launches.clear();
+    CHECK(cv_q4f_append(h, tail.data(), 4, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == 2052,
+          "O3 edge case pos=2048+4 succeeds");
+    int s0_p4 = 0, l0_p4 = 0;
+    for (const auto& l : fake_bm::launches) {
+      if (l.net == "qwen4_stage_0") ++s0_p4;
+      else if (l.net == "qwen4_pf_L0_pre" && l.in_dims[0][1] == 4) ++l0_p4;
+    }
+    CHECK(s0_p4 == 0 && l0_p4 == 1, "O3 pos=2048+4 runs direct batched QSA L=4 with 0 seq=1/step_one_qsa");
+
+    // 2048 + 5 -> 2053 (batched QSA L=4 + 1x step_one_qsa at pos=2052)
+    CHECK(cv_q4f_reset(h) &&
+              cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_append(h, tail.data(), 5, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == 2053,
+          "O3 edge case pos=2048+5 succeeds cleanly");
+
+    // 2048 + 8 with CV_Q4F_QSA_EXACT_TAIL=8 -> defensive causal fallback [2048..2051) + 5x step_one_qsa
+    ::setenv("CV_Q4F_QSA_EXACT_TAIL", "8", 1);
+    CHECK(cv_q4f_reset(h) &&
+              cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_append(h, tail.data(), 8, nullptr, nullptr, 0, &next_tok, nullptr) &&
+              cv_q4f_length(h) == 2056,
+          "O3 edge case pos=2048+8 with QSA_EXACT_TAIL=8 falls back cleanly without failing");
+    ::unsetenv("CV_Q4F_QSA_EXACT_TAIL");
+
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+  }
+
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_NO_QSA_PF_OVERLAP");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_o4_snapshot_slimming_cached_rec_and_precompress() {
+  char tmpl[] = "/tmp/q4f_o4snp_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for O4 snapshot test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  std::string bmodel_path = dir + "/expert137_o4.bmodel";
+
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::unsetenv("CV_Q4F_NO_SNAP_PRECOMPRESS");
+
+  void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+  CHECK(h != nullptr, "O4 cv_q4f_open succeeds");
+  if (!h) return;
+
+  // Tag each GDN recurrent state output (outs[1]) with a unique counter so we verify rec_buf/rec_vaddr
+  // swap lockstep across all 30 linear layers!
+  uint32_t gdn_launch_seq = 0;
+  std::vector<uint32_t> expected_rec_tags(30, 0);
+  int gdn_layer_idx = 0;
+  bool record_gdn = true;
+  bool capture_stage_recs = false;
+  std::vector<uint32_t> restored_rec_tags(30, 0);
+
+  fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    std::string s(net_name ? net_name : "");
+    if (record_gdn && s == "qwen4_pf_gdn" && out_num >= 2) {
+      ++gdn_launch_seq;
+      const uint32_t tag = 0xCAFE0000u | gdn_launch_seq;
+      auto* rp = static_cast<uint32_t*>(fake_bm::host_ptr(outs[1].device_mem.u.device.device_addr));
+      if (rp) {
+        rp[0] = tag;
+        rp[1] = tag ^ 0x12345678u;
+      }
+      // Each linear layer runs 8x L=256 GDN chunks for L=2048
+      expected_rec_tags[size_t(gdn_layer_idx)] = tag;
+      if ((gdn_launch_seq % 8u) == 0u) gdn_layer_idx = (gdn_layer_idx + 1) % 30;
+    } else if (capture_stage_recs && s.rfind("qwen4_stage_", 0) == 0 && in_num >= 5) {
+      const int st_id = std::atoi(s.c_str() + 12);
+      if (st_id >= 0 && st_id < 10) {
+        for (int j = 0; j < 3; ++j) {
+          const auto* rp = static_cast<const uint32_t*>(
+              fake_bm::host_ptr(ins[2 + j].device_mem.u.device.device_addr));
+          if (rp) restored_rec_tags[size_t(st_id * 3 + j)] = rp[0];
+        }
+      }
+    }
+  };
+
+  // 1) Prefill 2048 tokens -> check pre-compressed snapshot size (~78.5 MB < 82 MB vs 160 MB old!)
+  std::vector<int32_t> p2048(2048, 17);
+  int next_tok = -1;
+  CHECK(cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr),
+        "O4 prefill 2048 succeeds");
+  record_gdn = false;
+
+  const size_t sz2k = cv_q4f_snapshot_size(h);
+  CHECK(sz2k > 70u * 1024u * 1024u && sz2k < 82u * 1024u * 1024u,
+        "O4 2K snapshot pre-compression slims size from 160 MB to ~78.5 MB");
+
+  std::vector<uint8_t> snap2k(sz2k);
+  size_t out2k = 0;
+  const int d2s_before = fake_bm::d2s_partial_calls;
+  CHECK(cv_q4f_snapshot_save(h, snap2k.data(), snap2k.size(), &out2k) && out2k == sz2k,
+        "O4 2K pre-compressed snapshot_save succeeds");
+  const int d2s_save = fake_bm::d2s_partial_calls - d2s_before;
+  CHECK(d2s_save == 11,
+        "O4 save_snapshot reads rec_buf via Cached mmap (only 11 d2s calls for conv+ple, 0 for rec_buf)");
+
+  // Verify Q4F2 header fields
+  struct SnapHdrView {
+    uint32_t magic;
+    int32_t length, position, ple_prev0, ple_prev1, qsa_groups_done, hist_base;
+  } hdr2k{};
+  std::memcpy(&hdr2k, snap2k.data(), sizeof(hdr2k));
+  CHECK(hdr2k.magic == 0x51344632u && hdr2k.length == 2048 &&
+            hdr2k.qsa_groups_done == 512 && hdr2k.hist_base == 2048,
+        "O4 2K snapshot preserves Q4F2 magic with pre-compressed qsa_groups_done=512, hist_base=2048");
+
+  // 2) Reset, restore 2K snapshot, verify s2d skips rec_buf AND all 30 swapped rec_buf tags survived!
+  CHECK(cv_q4f_reset(h), "O4 reset before 2K restore succeeds");
+  const int s2d_before = fake_bm::s2d_partial_calls;
+  CHECK(cv_q4f_snapshot_restore(h, snap2k.data(), snap2k.size()), "O4 2K snapshot_restore succeeds");
+  const int s2d_restore = fake_bm::s2d_partial_calls - s2d_before;
+  CHECK(s2d_restore == 11,
+        "O4 restore_snapshot writes rec_buf via Cached mmap (only 11 s2d calls for conv+ple, 0 for rec_buf)");
+
+  // Verify restored rec_buf[0..29] values match final GDN tags (proving rec_vaddr swapped in lockstep!)
+  capture_stage_recs = true;
+  int32_t dec_t = 99;
+  CHECK(cv_q4f_append(h, &dec_t, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+        "O4 causal decode at pos=2048 after 2K pre-compressed restore succeeds");
+  capture_stage_recs = false;
+  CHECK(restored_rec_tags == expected_rec_tags,
+        "O4 rec_buf Cached mmap swap lockstep preserves exact recurrent state across all 30 linear layers");
+
+  // Continue 1-by-1 across kQsaExactThreshold (2049, 2050, 2051, 2052)
+  for (int step = 0; step < 4; ++step) {
+    int32_t dt = 100 + step;
+    CHECK(cv_q4f_append(h, &dt, 1, nullptr, nullptr, 0, &next_tok, nullptr),
+          "O4 decode crossing pos=2051 after pre-compressed 2K restore succeeds");
+  }
+  CHECK(cv_q4f_length(h) == 2053, "O4 length == 2053 after crossing QSA threshold");
+
+  // 3) Restore 2K snapshot again and continue +2048 QSA prefill -> 0 qsa_group calls for [0..2048)!
+  CHECK(cv_q4f_snapshot_restore(h, snap2k.data(), snap2k.size()), "O4 second 2K restore succeeds");
+  fake_bm::launches.clear();
+  CHECK(cv_q4f_append(h, p2048.data(), 2048, nullptr, nullptr, 0, &next_tok, nullptr) &&
+            cv_q4f_length(h) == 4096,
+        "O4 2K pre-compressed restore + 2048 QSA continuation reaches 4096");
+  int grp256_cnt = 0;
+  for (const auto& l : fake_bm::launches) {
+    if (l.net.rfind("qsa_group_", 0) == 0 && l.in_dims[0][0] == 256) ++grp256_cnt;
+  }
+  CHECK(grp256_cnt == 80,
+        "O4 2K->4K continuation runs only 80 qsa_group batches for [2048..4096) (0 re-compression of [0..2048))");
+
+  // 4) Save & restore 4096 QSA snapshot -> verify restore skips hk_buf/hv_buf flushes (30 rec flushes only!)
+  const size_t sz4k = cv_q4f_snapshot_size(h);
+  std::vector<uint8_t> snap4k(sz4k);
+  size_t out4k = 0;
+  CHECK(cv_q4f_snapshot_save(h, snap4k.data(), snap4k.size(), &out4k) && out4k == sz4k,
+        "O4 4K QSA snapshot_save succeeds");
+  CHECK(cv_q4f_reset(h), "O4 reset before 4K restore succeeds");
+  const int fl_before = fake_bm::flush_partial_calls;
+  CHECK(cv_q4f_snapshot_restore(h, snap4k.data(), snap4k.size()), "O4 4K QSA snapshot_restore succeeds");
+  const int fl_4k_restore = fake_bm::flush_partial_calls - fl_before;
+  CHECK(fl_4k_restore == 30,
+        "O4 QSA restore (len>2051) skips 46 MiB hk/hv flushes (only 30 rec_buf Cached flushes)");
+
+  // 5) Partial non-multiple length=1500 in [1024..2048]: pre-compresses 1280 tokens (320 groups) + 220 tail
+  CHECK(cv_q4f_reset(h), "O4 reset before 1500 partial pre-compress test");
+  std::vector<int32_t> p1500(1500, 23);
+  CHECK(cv_q4f_append(h, p1500.data(), 1500, nullptr, nullptr, 0, &next_tok, nullptr),
+        "O4 prefill 1500 succeeds");
+  const size_t sz1500 = cv_q4f_snapshot_size(h);
+  std::vector<uint8_t> snap1500(sz1500);
+  size_t out1500 = 0;
+  CHECK(cv_q4f_snapshot_save(h, snap1500.data(), snap1500.size(), &out1500) && out1500 == sz1500,
+        "O4 1500 partial pre-compressed snapshot_save succeeds");
+  SnapHdrView hdr1500{};
+  std::memcpy(&hdr1500, snap1500.data(), sizeof(hdr1500));
+  CHECK(hdr1500.length == 1500 && hdr1500.qsa_groups_done == 320 && hdr1500.hist_base == 1280,
+        "O4 1500 snapshot pre-compresses 320 groups (hist_base=1280) with 220-token tail");
+  CHECK(cv_q4f_reset(h) && cv_q4f_snapshot_restore(h, snap1500.data(), snap1500.size()) &&
+            cv_q4f_append(h, p1500.data(), 600, nullptr, nullptr, 0, &next_tok, nullptr) &&
+            cv_q4f_length(h) == 2100,
+        "O4 1500 partial pre-compressed snapshot restores and continues across 2048->2100 cleanly");
+
+  fake_bm::on_launch = nullptr;
+  cv_q4f_close(h);
+  fake_bm::coeff_infos.clear();
+  CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() && fake_bm::free_while_mapped_errors == 0,
+        "O4 close unmaps and frees all ION buffers cleanly");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_NO_SNAP_PRECOMPRESS");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
+void test_engine_o5_emmc_l0_overlap_cross4k_and_qsa_spec() {
+  char tmpl[] = "/tmp/q4f_o5emmc_XXXXXX";
+  char* tdir = ::mkdtemp(tmpl);
+  CHECK(tdir != nullptr, "mkdtemp for O5 eMMC test");
+  if (!tdir) return;
+  std::string dir(tdir);
+  write_synthetic_ext_weights(dir);
+  write_synthetic_trans_table(dir + "/ple_trans_v1.bin", 248320);
+  std::string bmodel_path = dir + "/expert137_o5.bmodel";
+  ::setenv("CV_Q4F_ALLOW_NONDIRECT", "1", 1);
+
+  std::vector<int32_t> toks4096(4096);
+  for (int i = 0; i < 4096; ++i) toks4096[i] = 10 + (i % 120);
+
+  auto run_cold4k = [&](bool async_on, bool l0_ov_on,
+                        std::vector<std::vector<uint16_t>>* captured_l1_ples,
+                        std::vector<unsigned long long>* captured_l1_addrs,
+                        CvQ4fPleStats* out_st) -> bool {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_137_expert_mlp_prefill_nets(nets, 2304, 16384, /*include_1024=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "emmc_direct", 1);
+    ::setenv("CV_Q4F_PLE_CACHE_MB", "4", 1);
+    ::setenv("CV_Q4F_PLE_IO_THREADS", "2", 1);
+    ::setenv("CV_Q4F_PLE_IO_BACKEND", "pread", 1);
+    ::setenv("CV_Q4F_PLE_HOT_CACHE", "off", 1);
+    ::setenv("CV_Q4F_PLE_SPEC_PREFETCH", "0", 1);
+    ::setenv("CV_Q4F_PLE_PREFILL_ASYNC", async_on ? "1" : "0", 1);
+    if (l0_ov_on) ::unsetenv("CV_Q4F_NO_L0_PLE_OVERLAP");
+    else ::setenv("CV_Q4F_NO_L0_PLE_OVERLAP", "1", 1);
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
+    if (!h) return false;
+    cv_q4f_ple_stats_reset(h);
+
+    fake_bm::on_launch = [&](const char* net_name, const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t*, int) {
+      if (net_name && std::strcmp(net_name, "qwen4_pf_L1_pre") == 0 && in_num >= 3 &&
+          ins[2].shape.dims[1] == 2048) {
+        const unsigned long long addr = ins[2].device_mem.u.device.device_addr;
+        captured_l1_addrs->push_back(addr);
+        const auto* pp = static_cast<const uint16_t*>(fake_bm::host_ptr(addr));
+        if (pp) {
+          captured_l1_ples->emplace_back(pp, pp + size_t(2048) * 2048);
+        }
+      }
+    };
+
+    int next_tok = -1;
+    bool ok = cv_q4f_append(h, toks4096.data(), 4096, nullptr, nullptr, 0, &next_tok, nullptr);
+    ok = ok && (cv_q4f_length(h) == 4096);
+    cv_q4f_ple_stats(h, out_st);
+
+    fake_bm::on_launch = nullptr;
+    cv_q4f_close(h);
+    fake_bm::coeff_infos.clear();
+    return ok && fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty() &&
+           fake_bm::free_while_mapped_errors == 0;
+  };
+
+  // 1) Cold 4K with O5-1 (Layer 0 overlap) + O5-2 (cross-boundary causal->QSA async bank 1)
+  std::vector<std::vector<uint16_t>> async_ples, sync_ples;
+  std::vector<unsigned long long> async_addrs, sync_addrs;
+  CvQ4fPleStats st_async{}, st_sync{};
+  CHECK(run_cold4k(true, true, &async_ples, &async_addrs, &st_async),
+        "O5 cold 4K with L0 overlap + cross-boundary causal->QSA async succeeds");
+  CHECK(run_cold4k(false, false, &sync_ples, &sync_addrs, &st_sync),
+        "O5 cold 4K synchronous reference succeeds");
+  CHECK(async_addrs.size() == 2 && async_addrs[0] != async_addrs[1],
+        "O5-2 cross-boundary 4K triggers async PLE prefetch into alternate pf_ple_buf bank for QSA Chunk 0");
+  CHECK(sync_addrs.size() == 2 && sync_addrs[0] == sync_addrs[1],
+        "O5 synchronous reference reuses bank 0 for both chunks");
+  CHECK(async_ples == sync_ples,
+        "O5-1 L0 overlap + O5-2 cross-boundary prefetch deliver bit-identical PLE tensors to Layer 1");
+  CHECK(st_async.prefill_tokens == 4096 && st_async.lookups == 4096ull * 16ull,
+        "O5 cold 4K PLE stats count all 4096 tokens x 16 heads");
+
+  // 2) O5-3: QSA Decode Spec Prefetch & Rescue in step_one_qsa + O5-4 ple_hot_init_v1.bin auto-discovery
+  // First create a valid ple_hot_init_v1.bin in dir (with NO .ple_hot_cache_v1.bin!)
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_137_expert_mlp_prefill_nets(nets, 2304, 4096, /*include_1024=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "emmc_direct", 1);
+    ::setenv("CV_Q4F_PLE_CACHE_MB", "4", 1);
+    ::setenv("CV_Q4F_PLE_HOT_CACHE", "ple_hot_init_v1.bin", 1);
+    ::setenv("CV_Q4F_PLE_HOT_SAVE", "1", 1);
+    ::setenv("CV_Q4F_PLE_SPEC_PREFETCH", "0", 1);
+    void* hs = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 4096);
+    CHECK(hs != nullptr, "O5 seed engine open succeeds");
+    if (hs) {
+      int next_tok = -1;
+      CHECK(cv_q4f_append(hs, toks4096.data(), 64, nullptr, nullptr, 0, &next_tok, nullptr),
+            "O5 seed prefill 64 populates hot cache");
+      cv_q4f_close(hs);
+      fake_bm::coeff_infos.clear();
+    }
+    ::unsetenv("CV_Q4F_PLE_HOT_SAVE");
+  }
+
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_137_expert_mlp_prefill_nets(nets, 2304, 4096, /*include_1024=*/true);
+    ::setenv("CV_Q4F_PLE_MEM", "emmc_direct", 1);
+    ::setenv("CV_Q4F_PLE_CACHE_MB", "4", 1);
+    ::unsetenv("CV_Q4F_PLE_HOT_CACHE");  // Must auto-discover ple_hot_init_v1.bin!
+    ::setenv("CV_Q4F_PLE_SPEC_PREFETCH", "1", 1);
+    ::setenv("CV_Q4F_PLE_SPEC_BUDGET_MS", "16", 1);
+    ::setenv("CV_Q4F_PLE_PREFILL_ASYNC", "1", 1);
+    ::unsetenv("CV_Q4F_NO_L0_PLE_OVERLAP");
+
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 4096);
+    CHECK(h != nullptr, "O5 auto-discover prior + QSA spec engine open succeeds");
+    if (h) {
+      CHECK(cv_q4f_ple_wait_warmup(h, 5000), "O5 background warmup finishes cleanly");
+      CvQ4fPleStats wst{};
+      cv_q4f_ple_stats(h, &wst);
+      CHECK(wst.warmup_done == 1 && wst.warmup_loaded_rows > 0,
+            "O5-4 auto-discovers ple_hot_init_v1.bin fallback when .ple_hot_cache_v1.bin is absent");
+
+      // Enter QSA regime (pos=2052) using unique tokens outside the synthetic transition pair (10,20)->30
+      std::vector<int32_t> p2052(2052, 77);
+      int next_tok = -1;
+      CHECK(cv_q4f_append(h, p2052.data(), 2052, nullptr, nullptr, 0, &next_tok, nullptr),
+            "O5 prefill 2052 to enter QSA decode succeeds");
+      cv_q4f_ple_stats_reset(h);
+
+      // Add a tiny 4 ms delay on qwen4_stage_0 pass2 so spec_thread runs comfortably during QSA decode
+      fake_bm::on_launch = [](const char* net_name, const bm_tensor_t*, int, bm_tensor_t*, int) {
+        if (net_name && std::strcmp(net_name, "qwen4_stage_0") == 0) {
+          ::usleep(4000);
+        }
+      };
+      // Feed 10 -> 20 -> 30 (synthetic ple_trans_v1.bin predicts 20 after 10, and 30 after (10,20)!)
+      const int32_t seq3[3] = {10, 20, 30};
+      for (int i = 0; i < 3; ++i) {
+        CHECK(cv_q4f_append(h, &seq3[i], 1, nullptr, nullptr, 0, &next_tok, nullptr),
+              "O5-3 QSA decode step with spec prefetch succeeds");
+      }
+      CvQ4fPleStats qst{};
+      cv_q4f_ple_stats(h, &qst);
+      CHECK(qst.spec_steps >= 1 && qst.spec_cand_hits >= 1 && qst.spec_prefetch_rows > 0,
+            "O5-3 step_one_qsa triggers kick_speculative_prefetch and tracks spec rescue hits");
+
+      fake_bm::on_launch = nullptr;
+      cv_q4f_close(h);
+      fake_bm::coeff_infos.clear();
+    }
+  }
+
+  ::unsetenv("CV_Q4F_ALLOW_NONDIRECT");
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_PLE_CACHE_MB");
+  ::unsetenv("CV_Q4F_PLE_IO_THREADS");
+  ::unsetenv("CV_Q4F_PLE_IO_BACKEND");
+  ::unsetenv("CV_Q4F_PLE_HOT_CACHE");
+  ::unsetenv("CV_Q4F_PLE_SPEC_PREFETCH");
+  ::unsetenv("CV_Q4F_PLE_SPEC_BUDGET_MS");
+  ::unsetenv("CV_Q4F_PLE_PREFILL_ASYNC");
+  ::unsetenv("CV_Q4F_NO_L0_PLE_OVERLAP");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::unlink((dir + "/ple_trans_v1.bin").c_str());
+  ::unlink((dir + "/ple_hot_init_v1.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1822,6 +2878,11 @@ int main() {
   test_engine_pad_single_causal_guardrails_and_1024();
   test_engine_pad_single_cross_2k_and_qsa_continuation();
   test_engine_pad_single_legacy_bmodel_without_1024();
+  test_engine_o1_moe_token_major_l1_and_async_worker();
+  test_engine_o2_qsa_decode_chunked_cpu_select_and_incr_gather();
+  test_engine_o3_qsa_prefill_overlap_and_pos2048_boundary();
+  test_engine_o4_snapshot_slimming_cached_rec_and_precompress();
+  test_engine_o5_emmc_l0_overlap_cross4k_and_qsa_spec();
   std::printf("test_qwen4_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
