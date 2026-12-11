@@ -286,6 +286,7 @@ def test_catalog_lists_the_release_models(client):
         # models are resident (docs/qwen35-small.md).
         "qwen3.5-9b-128k",
         "qwen3.5-4b-128k",
+        "minicpm-v-4.7-35b-a3b",
     ]
     assert {m["context"] for m in chat} == {131072}
     chat_by_id = {m["id"]: m for m in chat}
@@ -299,6 +300,7 @@ def test_catalog_lists_the_release_models(client):
             "huihui-qwen3.6-35b-a3b-128k-r10",
             "qwen3.5-9b-128k",
             "qwen3.5-4b-128k",
+            "minicpm-v-4.7-35b-a3b",
         ):
             assert all(f["md5"] for f in m["files"])
         else:

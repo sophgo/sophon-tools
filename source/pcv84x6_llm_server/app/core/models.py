@@ -19,6 +19,7 @@ from . import huihui_memory, procs
 from .downloader import (
     HUIHUI_ARTIFACTS,
     HUIHUI_ID,
+    MINICPMV47_128K_ID,
     QWEN35_4B_128K_ID,
     QWEN35_9B_128K_ID,
     QWEN4_128K_ID,
@@ -309,6 +310,7 @@ class ModelInfo:
     vector_family: str = ""
     qwen4_volume: bool = False
     qwen35_volume: bool = False
+    minicpmv47_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
     # from the loaded worker, since it depends on the bmodel's lm_head.
     supports_sampling: bool = True
@@ -629,10 +631,15 @@ def discover_models(root: Path) -> list[ModelInfo]:
             qwen4 = volume_manifest(primary)
         except (OSError, ValueError, AttributeError):
             qwen4 = None
+        from ..engine.minicpmv47.layout import volume_manifest as mc47_manifest
         try:
             qwen35 = None if qwen4 else qwen35_volume_manifest(primary)
         except (OSError, ValueError, AttributeError):
             qwen35 = None
+        try:
+            mc47 = None if (qwen4 or qwen35) else mc47_manifest(primary)
+        except (OSError, ValueError, AttributeError):
+            mc47 = None
         meta = read_bmodel_meta(primary)
         if qwen4:
             from ..engine.qwen4.layout import external_weight_files
@@ -651,6 +658,14 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 context_length=int(qwen35["capacity"]),
                 supports_vision=bool(qwen35.get("has_vit")),
             )
+        elif mc47:
+            from ..engine.minicpmv47.layout import external_weight_files as mc47_ext_files
+            ext_ok = all(p.is_file() for p in mc47_ext_files(mc47, primary.parent))
+            has_config = (primary.parent / "config/tokenizer.json").is_file() and ext_ok
+            meta.update(
+                context_length=mc47["capacity"],
+                supports_vision=bool(mc47.get("vit_modes", ["16x"])),
+            )
         # The primary build goes first: ``_worker_cmdline`` loads
         # ``bmodel_files[0]``, and for OCR that has to be the detector, not
         # whichever name sorts first.
@@ -668,7 +683,8 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 has_config=has_config,
                 qwen4_volume=bool(qwen4),
                 qwen35_volume=bool(qwen35),
-                supports_sampling=not (bool(qwen4) or bool(qwen35)),
+                minicpmv47_volume=bool(mc47),
+                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(mc47)),
                 context_length=meta["context_length"],
                 supports_vision=meta["supports_vision"],
                 # The catalogue says which builds share a vector space; any other
@@ -1001,7 +1017,7 @@ class ModelManager:
         """
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
-        if info.qwen4_volume or info.qwen35_volume or (own / marker).exists():
+        if info.qwen4_volume or info.qwen35_volume or info.minicpmv47_volume or (own / marker).exists():
             return own
         if info.kind == "asr" and (
             is_firered_asr2(info.model_id)
@@ -1048,10 +1064,15 @@ class ModelManager:
             old.has_config = new.has_config
             if not old.loaded and old.pid is None and old.operation is None:
                 # Not running: capabilities still come from the file name.
-                if (old.qwen4_volume != new.qwen4_volume or old.qwen35_volume != new.qwen35_volume) and not old.loaded:
+                if (
+                    old.qwen4_volume != new.qwen4_volume
+                    or old.qwen35_volume != new.qwen35_volume
+                    or old.minicpmv47_volume != new.minicpmv47_volume
+                ) and not old.loaded:
                     old.supports_sampling = new.supports_sampling
                 old.qwen4_volume = new.qwen4_volume
                 old.qwen35_volume = new.qwen35_volume
+                old.minicpmv47_volume = new.minicpmv47_volume
                 old.kind = new.kind
                 old.context_length = new.context_length
                 old.supports_vision = new.supports_vision
@@ -3180,7 +3201,7 @@ class ModelManager:
         Caller holds the lock.
         """
         model_id = info.model_id
-        if model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID):
+        if model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID):
             if self.check_catalog_bundle is None:
                 missing, invalid = missing_required(model_id, Path(info.path)), []
             else:
@@ -3226,6 +3247,11 @@ class ModelManager:
                         q35_plan["host_bytes"] / 2**20,
                         f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
                     )
+            elif info.minicpmv47_volume and info.bmodel_files:
+                from ..engine.minicpmv47.layout import minicpmv47_external_memory_plan
+                mc47_plan = minicpmv47_external_memory_plan(Path(info.path) / info.bmodel_files[0])
+                if mc47_plan is not None:
+                    host_need += int(mc47_plan["host_bytes"])
             if avail is not None and avail < host_need:
                 extra_msg = ""
                 if q4_plan and q4_plan["host_bytes"] > 0:
