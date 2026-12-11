@@ -61,7 +61,8 @@ g++ -std=c++17 -O1 -g -Wall -Wextra -ffunction-sections -fdata-sections \
   "$repo/native/src/llm_engine.cpp" "$repo/native/src/c_api.cpp" \
   "$repo/native/src/tokenizer.cpp" "$repo/native/src/vision.cpp" \
   "$repo/native/src/embed_engine.cpp" "$repo/native/src/rerank_engine.cpp" \
-  "$repo/native/src/asr_engine.cpp" "$repo/native/src/net_engine.cpp" \
+  "$repo/native/src/asr_engine.cpp" "$repo/native/src/firered_asr2_engine.cpp" \
+  "$repo/native/src/net_engine.cpp" \
   "$repo/native/src/vl_engine.cpp" "$repo/native/src/vl_embed_engine.cpp" \
   "$repo/native/src/vl_embed_c_api.cpp" \
   "$here/fake_bm.cpp" "$here/test_mask_c_api.cpp" \
@@ -93,3 +94,10 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
   -o "$out/test_qwen4_fast_engine" -lpthread
 
 "$out/test_qwen4_fast_engine"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/firered_asr2_engine.cpp" "$here/fake_bm.cpp" "$here/test_firered_asr2_engine.cpp" \
+  -o "$out/test_firered_asr2_engine" -lpthread
+
+"$out/test_firered_asr2_engine"

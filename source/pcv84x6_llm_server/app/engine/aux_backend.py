@@ -413,7 +413,7 @@ class AsrStreaming:
         async with self._gate.slot():
             waveform, duration, canonical, seconds = await self._prepare(
                 audio, filename, language, prompt)
-            plan = segment_plan(duration, seconds)
+            plan = self._segment_plan(waveform, duration, seconds)
             yield {"type": ASR_META, "duration": duration,
                    "segments_total": len(plan), "segment_seconds": seconds,
                    "language": canonical}
@@ -436,6 +436,12 @@ class AsrStreaming:
     def _language_tokens(self):
         """The tokenizer segments' preambles are read with, or None for none."""
         return None
+
+    def _segment_plan(self, waveform, duration: float,
+                      seconds: int) -> list[tuple[float, float]]:
+        """The ``(start, end)`` windows ``iter_transcribe`` announces in ``meta``."""
+        del waveform
+        return segment_plan(duration, seconds)
 
     async def transcribe(self, audio: bytes, filename: str | None = None,
                          language: str | None = None,

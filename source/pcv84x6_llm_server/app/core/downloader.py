@@ -235,6 +235,21 @@ HUIHUI_ARTIFACTS = (
      9_813_145, "70f9ced1d306384c8ad9eb989af8d383"),
 )
 
+FIRERED_ASR2_ID = "fireredasr2-aed"
+FIRERED_ASR2_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{FIRERED_ASR2_ID}/"
+FIRERED_ASR2_ARTIFACTS = (
+    ("fireredasr2-aed_bf16enc_w8bf16dec_buckets5-30s_bm1684x2_4core_static.bmodel",
+     2_005_950_464, "0a051d9b7ae956942304ed6b0f100109"),
+    ("cmvn.ark",
+     1_311, "c628616668d6f596daebb964910df15b"),
+    ("dict.txt",
+     79_172, "cf0784b54e61658fc7888190aa1058bf"),
+    ("train_bpe1000.model",
+     251_707, "0796b591b25cb2beeb0674d85bd765d8"),
+    ("model-manifest.json",
+     1_874, "9b16348bfb1754204be733a235959f64"),
+)
+
 
 #: What a catalogue entry needs on disk before it counts as installed, beyond
 #: the bmodel the scanner already requires. Keyed by catalogue id; a path is
@@ -251,6 +266,7 @@ HUIHUI_ARTIFACTS = (
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
+    FIRERED_ASR2_ID: ("cmvn.ark", "dict.txt"),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
 
@@ -502,6 +518,23 @@ CATALOG: list[dict] = [
         "vision": False,
         "verified": True,
         "context": 512,
+        "prefix_cache": False,
+    },
+    {
+        "id": FIRERED_ASR2_ID,
+        "kind": "asr",
+        "title": "FireRedASR2-AED 语音转写 (bf16-enc/w8bf16-dec, 5/10/20/30s 多桶, 4core)",
+        "dfss": FIRERED_ASR2_PREFIX + FIRERED_ASR2_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": FIRERED_ASR2_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in FIRERED_ASR2_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[FIRERED_ASR2_ID]),
+        "size_bytes": sum(size for _, size, _ in FIRERED_ASR2_ARTIFACTS),
+        "vision": False,
+        "verified": True,
+        "context": 3069,
         "prefix_cache": False,
     },
     # PP-OCRv6 medium. Unlike every entry above this is **five bmodels in one
