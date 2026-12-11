@@ -182,6 +182,11 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert entry["verified"] is True
     assert entry["prefix_cache"] is True
     assert QWEN4_128K_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
+    assert QWEN4_128K_ARTIFACTS[0] == (
+        "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_batched_pf_1024.bmodel",
+        19_067_863_040,
+        "1bb559b1a6ead6f8df7f37791017380d",
+    )
     assert len(entry["files"]) == 9
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])
     assert "ple_w4.bin" in entry["required_files"]
@@ -212,7 +217,9 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
         "indexer": "tpu-qsa-fused4",
         "stages": 10,
         "windows": [64, 128, 512, 2304],
-        "network_count": 51,
+        "network_count": 137,
+        "batched_prefill": True,
+        "prefill_lens": [4, 16, 64, 256, 512, 1024, 2048],
         "ple_layout": "cpu_w4",
         "ple_file": "ple_w4.bin",
         "embed_layout": "cpu_w8",
