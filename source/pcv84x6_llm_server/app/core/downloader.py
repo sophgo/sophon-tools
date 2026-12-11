@@ -250,6 +250,48 @@ FIRERED_ASR2_ARTIFACTS = (
      1_874, "9b16348bfb1754204be733a235959f64"),
 )
 
+QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
+QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
+QWEN35_9B_128K_ARTIFACTS = (
+    ("qwen3.5-9b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
+     6_076_477_440, "8160b4c3c24874fd898addba252f99c8"),
+    ("embed_w8.bin",
+     1_033_011_264, "c0d57b6875622d390863b449f3abc604"),
+    ("model-manifest.json",
+     2_771, "dfff19323b5753f8c6571e2501d25e8b"),
+    ("config/chat_template.jinja",
+     7_756, "94f89e03284d911fc65d06422439fd79"),
+    ("config/config.json",
+     3_110, "4ad0cefd9f43030fee3c2eae174d28f5"),
+    ("config/generation_config.json",
+     136, "bc2e41458ccd456201afa85adcb3dfa5"),
+    ("config/tokenizer_config.json",
+     1_139, "521eb6311f10b85de948df27524495fe"),
+    ("config/tokenizer.json",
+     19_989_343, "8439b77c1caca73b57280e363c83b334"),
+)
+
+QWEN35_4B_128K_ID = "qwen3.5-4b-128k"
+QWEN35_4B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_4B_128K_ID}/"
+QWEN35_4B_128K_ARTIFACTS = (
+    ("qwen3.5-4b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
+     3_647_414_272, "df432fc793f05131683c1794e95aca7e"),
+    ("embed_w8.bin",
+     645_632_064, "3d870bc34d8d30a110110413bd168156"),
+    ("model-manifest.json",
+     2_769, "510f3859a523958c4af4d0ffd4d287f9"),
+    ("config/chat_template.jinja",
+     7_756, "94f89e03284d911fc65d06422439fd79"),
+    ("config/config.json",
+     3_107, "211f5e3726e9d24b370b9c7267aa8cff"),
+    ("config/generation_config.json",
+     136, "bc2e41458ccd456201afa85adcb3dfa5"),
+    ("config/tokenizer_config.json",
+     1_139, "521eb6311f10b85de948df27524495fe"),
+    ("config/tokenizer.json",
+     19_989_343, "8439b77c1caca73b57280e363c83b334"),
+)
+
 
 #: What a catalogue entry needs on disk before it counts as installed, beyond
 #: the bmodel the scanner already requires. Keyed by catalogue id; a path is
@@ -266,6 +308,8 @@ FIRERED_ASR2_ARTIFACTS = (
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
+    QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
+    QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
     FIRERED_ASR2_ID: ("cmvn.ark", "dict.txt"),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
@@ -357,37 +401,42 @@ CATALOG: list[dict] = [
     # measured, not because it is the architectural maximum (the family is
     # natively 262144).
     {
-        "id": "qwen3.5-9b-128k",
+        "id": QWEN35_9B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.5-9B 长上下文 128k (int4 AutoRound, seq131072, history, 4core, 视觉)",
-        # 9.65B dense. Weights are the Intel AutoRound int4 release -- the same
-        # quantisation recipe the 35B builds use (auto-round / bits 4 /
-        # group_size 128 / packing_format auto_round:auto_gptq), so tpu-mlir's
-        # ``init_quantization`` takes the INT4 path and ``-q w4bf16`` means what
-        # it says. A bf16 source with ``-q w4bf16`` would silently *not*
-        # quantise (``ModelHandle.init_quantization``:88-96), which is why a
-        # pre-quantised checkpoint was required rather than derived.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3.5-9b-int4-autoround_w4bf16_seq131072_bm1684x2_4core_history_dynamic_20261110_051942.bmodel",
-        "dflag": "cv84x6_llm_qwen3.5-9b-128k",
-        "md5": "7224f129dd233bf77665183e65a6b124",
-        "size_bytes": 8843063296,
+        "title": "Qwen3.5-9B 长上下文 128k (int4 AutoRound, seq131072, 4core 静态融合, W8 lm_head, 视觉)",
+        # 9.65B dense, Intel AutoRound int4 (g128), compiled as a 4-core static
+        # fused volume (MYS-3459): 6.87 GiB static NPU ION (down from 13.0 GiB),
+        # 22.74 tok/s decode, 8K prefill 8.42 s (972 tok/s), CPU W8 embedding
+        # (`embed_w8.bin` mmap on 32 GB boards), 128K lazy ION KV & dynamic ViT.
+        "dfss": QWEN35_9B_128K_PREFIX + QWEN35_9B_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": QWEN35_9B_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN35_9B_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN35_9B_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN35_9B_128K_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,
         "prefix_cache": True,
     },
     {
-        "id": "qwen3.5-4b-128k",
+        "id": QWEN35_4B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.5-4B 长上下文 128k (int4 AutoRound, seq131072, history, 4core, 视觉)",
-        # 4.66B dense, same Intel AutoRound int4 recipe as the 9B. The smallest
-        # model that still leaves room for every auxiliary model beside it.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3.5-4b-int4-autoround_w4bf16_seq131072_bm1684x2_4core_history_dynamic_20261110_033630.bmodel",
-        "dflag": "cv84x6_llm_qwen3.5-4b-128k",
-        "md5": "af0bf863862a9f68ea2bdc10695f67c1",
-        "size_bytes": 4019560448,
+        "title": "Qwen3.5-4B 长上下文 128k (int4 AutoRound, seq131072, 4core 静态融合, W8 lm_head, 视觉)",
+        # 4.66B dense, Intel AutoRound int4 (g128), compiled as a 4-core static
+        # fused volume (MYS-3459): 4.34 GiB static NPU ION (down from 8.45 GiB),
+        # 39.47 tok/s decode, 8K prefill 6.08 s (1347 tok/s), CPU W8 embedding
+        # (`embed_w8.bin` mmap on 32 GB boards), 128K lazy ION KV & dynamic ViT.
+        "dfss": QWEN35_4B_128K_PREFIX + QWEN35_4B_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": QWEN35_4B_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN35_4B_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN35_4B_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN35_4B_128K_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,

@@ -294,7 +294,12 @@ def test_catalog_lists_the_release_models(client):
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True
         assert m["size_bytes"]
-        if m["id"] in ("qwen4-35b-a3b-128k", "huihui-qwen3.6-35b-a3b-128k-r10"):
+        if m["id"] in (
+            "qwen4-35b-a3b-128k",
+            "huihui-qwen3.6-35b-a3b-128k-r10",
+            "qwen3.5-9b-128k",
+            "qwen3.5-4b-128k",
+        ):
             assert all(f["md5"] for f in m["files"])
         else:
             assert m["verified"] is True and m["md5"]
@@ -304,7 +309,7 @@ def test_catalog_lists_the_release_models(client):
         "qwen3-embedding-0.6b", "qwen3-embedding-0.6b-seq512",
         "wemm-embedding-2b",
         "bge-reranker-v2-m3",
-        "qwen3-asr-0.6b", "qwen3-asr-1.7b", "ppocrv6-medium",
+        "qwen3-asr-0.6b", "qwen3-asr-1.7b", "fireredasr2-aed", "ppocrv6-medium",
         # Not chat (it cannot hold a conversation) and not `ocr` (that kind is
         # the det+rec pair behind /v1/ocr); see tests/test_model_kind_ocr_vl.py.
         "paddleocr-vl-1.5",
@@ -316,6 +321,7 @@ def test_catalog_lists_the_release_models(client):
     assert aux["bge-reranker-v2-m3"]["kind"] == "rerank"
     assert aux["qwen3-asr-0.6b"]["kind"] == "asr"
     assert aux["qwen3-asr-1.7b"]["kind"] == "asr"
+    assert aux["fireredasr2-aed"]["kind"] == "asr"
     assert aux["ppocrv6-medium"]["kind"] == "ocr"
     assert aux["paddleocr-vl-1.5"]["kind"] == "ocr_vl"
     assert aux["valen-decision-1.5-0.8b"]["kind"] == "decisions"

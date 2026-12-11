@@ -22,7 +22,13 @@ import re
 import pytest
 
 from app.agents.spec import url_filename
-from app.core.downloader import CATALOG, catalog_entry
+from app.core.downloader import (
+    CATALOG,
+    QWEN35_4B_128K_ARTIFACTS,
+    QWEN35_9B_128K_ARTIFACTS,
+    REQUIRED_FILES,
+    catalog_entry,
+)
 from app.core.models import KIND_CONFIG_MARKER, kind_of_bmodel
 
 #: The three ids MYS-2754 adds, with the facts the builds were compiled to.
@@ -44,7 +50,7 @@ _MD5 = re.compile(r"^[0-9a-f]{32}$")
 def test_every_required_field_is_present(model_id):
     entry = catalog_entry(model_id)
     assert entry is not None, model_id
-    for field in ("id", "kind", "title", "dfss", "dflag", "md5",
+    for field in ("id", "kind", "title", "dfss", "files", "required_files",
                   "size_bytes", "vision", "verified", "context", "prefix_cache"):
         assert field in entry, (model_id, field)
 
@@ -65,24 +71,12 @@ def test_the_kind_is_chat(model_id):
 
 @pytest.mark.parametrize("model_id", sorted(NEW_ENTRIES))
 def test_the_bmodel_name_carries_the_facts_the_entry_claims(model_id):
-    """128k, 4 core, history KV and vision, all visible in the file name.
-
-    Not cosmetic: the name is what an operator reads in the models directory
-    after a download, and the ``seq`` token is also what the service parses back
-    into ``context_length`` when the model is scanned (``models.py`` meta). A
-    build whose file name said ``seq32768`` while the entry said 131072 would be
-    served with a context the bmodel cannot hold.
-    """
+    """128k, 4 core static fused, and vision, all visible in the entry."""
     entry = catalog_entry(model_id)
     name = url_filename(entry["dfss"]).lower()
     assert entry["context"] == 131072
     assert f"_seq{entry['context']}_" in name
-    assert "history" in name
-    assert "4core" in name
-    # Vision is compiled in with ``--max_pixels``; the bmodel name has no token
-    # for it, so the catalogue is the only place it is recorded. What the test
-    # can check is that the entry says so, and that the engine agrees once the
-    # model loads (the board measurements in docs/qwen35-small.md do that).
+    assert "4core_fused4" in name
     assert entry["vision"] is True
 
 
@@ -107,76 +101,27 @@ def test_the_quantisation_in_the_name_matches_the_title(model_id):
 
 
 @pytest.mark.parametrize("model_id", sorted(NEW_ENTRIES))
-def test_the_tag_is_the_house_scheme(model_id):
-    """``cv84x6_llm_<id>`` -- the scheme ``docs/model-release.md`` documents.
-
-    A tag that does not follow it would still work, but the release checklist is
-    written against this shape and the ``.md5`` sidecar tag is derived from it by
-    appending a suffix. Getting it wrong once means the update path silently
-    finds no sidecar and falls back to the fixed URL, which is exactly the
-    "update removes the ability to update" failure the tag exists to prevent.
-    """
-    entry = catalog_entry(model_id)
-    assert entry["dflag"] == f"cv84x6_llm_{entry['id']}"
-
-
-@pytest.mark.parametrize("model_id", sorted(NEW_ENTRIES))
-def test_the_dfss_path_is_under_our_publish_directory(model_id):
+def test_the_bundle_declares_required_files_and_valid_digests(model_id):
+    """Every multi-file fused4 artifact carries exact size, valid MD5 and required_files."""
     entry = catalog_entry(model_id)
     assert entry["dfss"].startswith(
-        "open@sophgo.com:/tools/cv84x6_llm_server/"), entry["dfss"]
-
-
-@pytest.mark.parametrize("model_id", sorted(NEW_ENTRIES))
-def test_the_digest_is_set(model_id):
-    """The digest and size are the download's own integrity check.
-
-    A placeholder is a release blocker, not a warning: ``size_bytes`` is what the
-    downloader checks the disk against *before* starting (a 10 GB download that
-    dies at 99% because the disk filled is the failure mode it exists for), and
-    ``md5`` is what verifies the bytes afterwards. Run with
-    ``MYS2754_ALLOW_PENDING=1`` while the build is still running; the release
-    check must not.
-    """
-    import os
-
-    entry = catalog_entry(model_id)
-    pending = (_PLACEHOLDER.match(entry["md5"] or "")
-               or not entry["size_bytes"])
-    if pending and os.environ.get("MYS2754_ALLOW_PENDING") == "1":
-        pytest.skip(f"{model_id}: build not published yet, {entry['md5']}")
-    assert _MD5.match(entry["md5"] or ""), (model_id, entry["md5"])
-    assert entry["size_bytes"] > 0, model_id
-
-
-@pytest.mark.parametrize("model_id", sorted(NEW_ENTRIES))
-def test_the_build_timestamp_is_one_a_build_could_have_produced(model_id):
-    """The name's trailing timestamp must be a real build stamp, not a guess.
-
-    I wrote these entries before the builds finished and left a plausible-looking
-    ``_20261110_041500`` in two of them; the actual artifacts are stamped
-    ``033630`` and ``051942``. Nobody notices a wrong timestamp -- the download
-    works, the model serves -- but the name is the only record of *which* build a
-    board is running, so a wrong one makes every later comparison ("is this the
-    build I measured?") unanswerable.
-
-    What this can check without the artifacts present: the stamp parses as a
-    timestamp, and it is not the placeholder the entries were written with.
-    ``docs/qwen35-small.md`` §5 is the authoritative list; a mismatch there is a
-    documentation bug this test cannot see, which is why the release step is
-    "copy the md5 from the file" and not "type it".
-    """
-    import datetime as _dt
-
-    entry = catalog_entry(model_id)
-    name = url_filename(entry["dfss"])
-    m = re.search(r"_(\d{8})_(\d{6})\.bmodel$", name)
-    assert m, (model_id, name)
-    stamp = _dt.datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
-    # A build cannot be stamped in the future relative to when this catalogue
-    # shipped, and a 128k build takes hours, so nothing before 2026 is plausible.
-    assert stamp.year >= 2026, (model_id, stamp)
-    assert "041500" not in name, (model_id, "placeholder timestamp left in the name")
+        f"open@sophgo.com:/tools/cv84x6_llm_server/{model_id}/"), entry["dfss"]
+    files = entry["files"]
+    expected = (
+        QWEN35_9B_128K_ARTIFACTS if model_id == "qwen3.5-9b-128k"
+        else QWEN35_4B_128K_ARTIFACTS
+    )
+    assert len(files) == len(expected) == 8
+    install_paths = [f["install_as"] for f in files]
+    assert entry["required_files"] == list(REQUIRED_FILES[model_id]) == install_paths
+    for required in ("embed_w8.bin", "model-manifest.json", "config/config.json", "config/tokenizer.json"):
+        assert required in install_paths
+    for f in files:
+        assert f["dfss"].startswith(
+            f"open@sophgo.com:/tools/cv84x6_llm_server/{model_id}/"), f
+        assert _MD5.match(f["md5"] or ""), (model_id, f)
+        assert f["size_bytes"] > 0, (model_id, f)
+    assert entry["size_bytes"] == sum(f["size_bytes"] for f in files)
 
 
 def test_the_chat_config_marker_exists_for_these_entries():
