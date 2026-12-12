@@ -385,7 +385,7 @@ async def test_a_tag_that_fails_on_a_disk_that_fills_falls_back(tmp_path, monkey
 #: PP-DocLayout-M segmenter that ``mode: "layout"`` needs. Named rather than
 #: spelled as a literal in three tests so adding a sixth file is one edit, and
 #: so a reader sees *what* the count is counting.
-OCR_FILE_COUNT = 5
+OCR_FILE_COUNT = 4
 
 
 async def test_every_file_of_an_ocr_entry_goes_through_its_own_tag(tmp_path, monkeypatch):
@@ -556,7 +556,7 @@ def test_a_directory_missing_only_the_layout_model_reports_an_update(tmp_path):
     entry = _entry("ppocrv6-medium")
     files = catalog_file_set(entry)
     layout_file = files[-1]
-    assert layout_file["dflag"] == "cv84x6_llm_ppdoclayout-m"
+    assert layout_file["dflag"] == "cv84x6_llm_ppdoclayout-v4-decoder"
     legacy = [f for f in files if f is not layout_file]
     directory = _installed(tmp_path, entry["id"],
                            *[f["dfss"].rsplit("/", 1)[-1] for f in legacy])

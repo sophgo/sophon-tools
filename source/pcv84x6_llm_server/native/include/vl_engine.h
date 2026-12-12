@@ -1,45 +1,6 @@
-// PaddleOCR-VL-1.5 on the NPU: one resident bmodel, one session at a time.
-//
-// This is the service-side port of tools/ocr/vl_native/vl_native.cpp (MYS-2660),
-// which proved the decode path against the x86 reference on `.157`. The
-// arithmetic is deliberately the same -- including the three fixes that were
-// hard to find because each one produced valid tensor shapes and plausible
-// tokens -- and the tests in tests/test_ocr_vl_native.py pin the parts of it
-// that live in Python.
-//
-// What changed in the port, and why:
-//
-//   * the bmodel is loaded once and stays resident. The prototype reloaded the
-//     2.27 GB file per element, which measured ~7 s of the ~8 s an element cost
-//     (docs/ocr-vl.md §6): the cost was loading, not arithmetic.
-//   * the KV buffers are allocated once with the weights and reused by every
-//     request. There is exactly one session (one prompt at a time); the worker
-//     serialises requests in front of it.
-//   * the token ids, the image pixels and the vit grid come from the caller
-//     rather than from a work directory: this runs inside the service, where
-//     the prompt was rendered, tokenised and preprocessed in the worker.
-//
-// The KV scheme is option (a) from the card: block_cache_N's k_cache/v_cache
-// outputs are bound to `bm_mem_from_device(cache + n * row)` -- a view of the
-// persistent buffer at the row being written -- so the graph writes each new
-// row straight into the cache and nothing is copied. MYS-2660 established that
-// bmrt accepts caller memory here; what segfaulted in the earlier stage was the
-// *readback* through a descriptor sized to the whole buffer (bmlib's
-// bm_memcpy_d2s copies the descriptor's size, not the tensor's).
-//
-// The bmodel contract, read off the board's own bmrt:
-//   vit             patch[T,3,14,14] f32 -> emb [1,T/4,1024] bf16
-//   embedding       ids [1,SEQ] i32      -> [1,SEQ,1024] bf16
-//   embedding_cache ids [1,1] i32        -> [1,1,1024] bf16
-//   block_N         (x [1,SEQ,1024], pos [3,SEQ], mask [1,1,SEQ,SEQ])
-//                     -> x', k [1,SEQ,2,128], v [1,SEQ,2,128]     addr_mode 0
-//   block_cache_N   (x [1,1,1024], pos [3,1], mask [1,1,1,SEQ+1],
-//                    history_k/v [1,SEQ,2,128])
-//                     -> x', k_new [1,1,2,128], v_new [1,1,2,128]  addr_mode 1
-//   lm_head         hidden [1,1024] bf16 -> token [1,1] i32
-//
-// Everything on the wire is bf16, which is raw 16-bit words and NOT a float;
-// the widening and narrowing below are deliberate.
+// Static PaddleOCR-VL-1.8. One resident BModel, one serialized session.
+// ViT writes into the placeholder span. Each two-layer decoder stage writes
+// four new KV rows directly into caller-owned, zero-initialized storage.
 
 #pragma once
 
@@ -107,3 +68,13 @@ class VlEngine {
 };
 
 }  // namespace cv84x6
+
+// PP-OCRv6 static recognition. Each accepted (batch, width) consumes
+// batch*3*48*width floats and returns batch*width/8 floats per output.
+// Errors are borrowed until the next call on this thread.
+extern "C" {
+void* cv_ocr_rec_open(const char* path, int device, const char** err);
+int cv_ocr_rec_run(void* handle, int batch, int width, const float* input,
+                   float* ids, float* confidence, const char** err);
+void cv_ocr_rec_close(void* handle);
+}

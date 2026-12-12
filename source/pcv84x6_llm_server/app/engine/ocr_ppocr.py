@@ -356,7 +356,7 @@ def _block_type(label: str) -> str:
         return "image"
     if label == "chart" or label == "chart_title":
         return "chart"
-    if label == "formula" or label == "formula_number":
+    if label in ("formula", "formula_number", "display_formula", "inline_formula"):
         return "formula"
     if label == "header":
         return "header"
@@ -634,6 +634,10 @@ def ctc_decode(probs, labels: Sequence[str]) -> tuple[str, float]:
     arr = np.asarray(probs)
     idx = arr.argmax(axis=1)
     conf = arr.max(axis=1)
+    return _decode_ids(idx, conf, labels)
+
+
+def _decode_ids(idx, conf, labels):
     chars: list[str] = []
     confs: list[float] = []
     prev = -1
@@ -696,18 +700,59 @@ def reading_order(boxes: Sequence[Sequence[Sequence[float]]]) -> list[int]:
 # ---------------------------------------------------------------------------
 # the backend
 # ---------------------------------------------------------------------------
+class MultiRec:
+    """One set of TPU weights shared by 12 static CTC stages."""
+
+    def __init__(self, model_path, lib_path, device):
+        import ctypes as c
+
+        self.lib = lib = c.CDLL(lib_path)
+        ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
+        lib.cv_ocr_rec_open.argtypes = [string, integer, c.POINTER(string)]
+        lib.cv_ocr_rec_open.restype = ptr
+        lib.cv_ocr_rec_close.argtypes = [ptr]
+        lib.cv_ocr_rec_close.restype = None
+        lib.cv_ocr_rec_run.argtypes = [ptr, integer, integer, ptr, ptr, ptr, c.POINTER(string)]
+        lib.cv_ocr_rec_run.restype = integer
+        err = string()
+        self.handle = lib.cv_ocr_rec_open(os.fsencode(model_path), device, c.byref(err))
+        if not self.handle:
+            raise AuxNativeError(err.value.decode())
+
+    def close(self):
+        if self.handle:
+            self.lib.cv_ocr_rec_close(self.handle)
+            self.handle = None
+
+    def run(self, x):
+        import ctypes as c
+        import numpy as np
+
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        if x.ndim != 4 or x.shape[1:3] != (3, 48):
+            raise AuxNativeError("Expected a [B,3,48,W] recognition tensor")
+        b, _, _, w = x.shape
+        ids = np.empty((b, w//8), np.float32)
+        conf = np.empty_like(ids)
+        err = c.c_char_p()
+        if self.lib.cv_ocr_rec_run(self.handle, b, w, x.ctypes.data, ids.ctypes.data,
+                                   conf.ctypes.data, c.byref(err)):
+            raise AuxNativeError(err.value.decode())
+        return ids, conf
+
+
+def rec_batches(count: int):
+    """Yield (static capacity, valid rows), keeping singletons unpadded."""
+    while count:
+        size = 16 if count >= 13 else 8 if count >= 7 else 4 if count >= 2 else 1
+        used = min(count, size)
+        yield size, used
+        count -= used
+
+
 class OcrBackend:
-    """PP-OCRv6 det + three rec tiers, behind the auxiliary RPC surface.
-
-    One model directory holds four bmodels (det at 736 and rec at 320/640/1600).
-    ``model_path`` is the det build; the rec files are found by name beside it,
-    which is the layout ``CATALOG`` downloads into and the layout an operator
-    copying a directory by hand will produce.
-
-    The rec engines are created lazily, on first use of each tier. Loading all
-    four at start would allocate ~220 MB of NPU memory for a 320-tier page that
-    may never arrive, and the admission check upstream is computed from the
-    total anyway.
+    """OCR pipeline. Detection, one multi-stage recognition model and
+    the two DocLayoutV4 graphs live in the same model directory.
     """
 
     kind = "ocr"
@@ -728,9 +773,10 @@ class OcrBackend:
 
         # Layout mode's engine and config. Both stay ``None`` until the first
         # ``layout`` request: a deployment that only ever asks for ``lines``
-        # never spends the ~21.5 MB the layout bmodel maps.
+        # avoids loading the layout graphs.
         self._layout: NetEngine | None = None
         self._layout_cfg = None
+        self._loaded = []
 
         # Prerequisites first, so a missing OpenCV or pyclipper is the load
         # error instead of the first request's 500.
@@ -741,8 +787,11 @@ class OcrBackend:
         self._det = NetEngine(model_path, self._lib_path, dev_id)
         try:
             self._check_det_graph()
-            self._rec: dict[int, NetEngine] = {}
+            self._rec: dict[int, NetEngine | MultiRec] = {}
             self._rec_paths = self._find_rec_models(Path(model_path).parent)
+            if (320, 1) in self._rec_paths:
+                # Include the largest workspace in the worker's measured footprint.
+                self._rec_engine((320, 1))
         except BaseException:
             self._det.close()
             raise
@@ -767,13 +816,17 @@ class OcrBackend:
                 f"det bmodel 的输入是 {self._det.input_shapes[0]}，"
                 f"而 ppocr.json 描述的是 {expected}；两者必须一致")
 
-    def _find_rec_models(self, directory: Path) -> dict[int, Path]:
+    def _find_rec_models(self, directory: Path) -> dict[int | tuple[int, int], Path]:
         """Locate each tier's rec bmodel beside the det one.
 
         Matched by the file name recorded in the config, so the mapping is data
         rather than a guess: a directory holding two builds of the same tier
         cannot silently pick the older one.
         """
+        shared = directory / "ppocrv6-medium-rec.bmodel"
+        if shared.is_file():
+            return {(width, b): shared for _, width, _ in self._cfg.rec_tiers
+                    for b in (1, 4, 8, 16)}
         found: dict[int, Path] = {}
         missing = []
         for _max_ratio, width, filename in self._cfg.rec_tiers:
@@ -811,7 +864,7 @@ class OcrBackend:
         ``mode="layout"`` reuses **that same det and rec pass** and only adds a
         layout pass plus the region assembly -- the card's rule is one det for
         the whole page, never one per region. So the extra cost of layout mode
-        is the layout model's own ~3 ms plus the ordering, not a second OCR.
+        is the layout pass and reading order reconstruction.
         """
         mode = _check_mode(mode)
         return await self._gate.run(self._recognise_sync, image, mode)
@@ -853,26 +906,7 @@ class OcrBackend:
         det_ms = (time.monotonic() - started) * 1000.0
 
         started = time.monotonic()
-        lines: list[OcrLine] = []
-        for box in boxes:
-            crop = crop_quad(bgr, box)
-            if crop is None:
-                continue
-            h, w = crop.shape[:2]
-            width = rec_width_for(h, w, self._cfg)
-            engine = self._rec_engine(width)
-            out = engine.run(rec_input(crop, width, self._cfg))[0]
-            # The graph emits [1, T, C]; the decoder wants [T, C].
-            text, score = ctc_decode(out[0], self._cfg.labels)
-            if not text:
-                # A box that decodes to nothing is noise the detector drew
-                # around a texture; PaddleOCR drops it too (drop_score 0.5 is a
-                # confidence gate, and an empty string has no confidence).
-                continue
-            lines.append(OcrLine(
-                text=text, score=score,
-                box=tuple((float(x), float(y)) for x, y in box),
-                width_tier=width))
+        lines = self._read_lines(bgr, boxes)
         rec_ms = (time.monotonic() - started) * 1000.0
 
         if mode == MODE_LAYOUT:
@@ -890,6 +924,46 @@ class OcrBackend:
             height=src_h,
         )
 
+    def _read_lines(self, bgr, boxes):
+        import numpy as np
+
+        # Store row numbers through bucketing. Reading order and tie-breaking
+        # must see the original detector order, never the order of TPU calls.
+        buckets = {}
+        rows = [None] * len(boxes)
+        for i, box in enumerate(boxes):
+            crop = crop_quad(bgr, box)
+            if crop is not None:
+                width = rec_width_for(*crop.shape[:2], self._cfg)
+                buckets.setdefault(width, []).append((i, crop))
+        for width, items in buckets.items():
+            batched = (width, 1) in self._rec_paths
+            plan = rec_batches(len(items)) if batched else ((1, 1) for _ in items)
+            offset = 0
+            for batch, valid in plan:
+                group = items[offset:offset+valid]
+                offset += valid
+                engine = self._rec_engine((width, batch) if batched else width)
+                if batched:
+                    x = np.zeros((batch, 3, self._cfg.rec_height, width), np.float32)
+                    for j, (_, crop) in enumerate(group):
+                        x[j] = rec_input(crop, width, self._cfg)[0]
+                    ids, conf = engine.run(x)
+                    if (ids.shape != (batch, width//8) or conf.shape != ids.shape
+                            or not np.isfinite(conf[:valid]).all()
+                            or not ((ids[:valid] >= 0) & (ids[:valid] < len(self._cfg.labels))
+                                    & (ids[:valid] == np.floor(ids[:valid]))).all()):
+                        raise AuxNativeError("Invalid batched CTC output")
+                    decoded = [_decode_ids(ids[j], conf[j], self._cfg.labels) for j in range(valid)]
+                else:
+                    out = engine.run(rec_input(group[0][1], width, self._cfg))[0]
+                    decoded = [ctc_decode(out[0], self._cfg.labels)]
+                for (i, _), (text, score) in zip(group, decoded):
+                    if text:
+                        rows[i] = OcrLine(text, score, tuple((float(x), float(y))
+                                                            for x, y in boxes[i]), width)
+        return [row for row in rows if row is not None]
+
     # -- layout mode ------------------------------------------------------
     def layout_regions(self, bgr, src_w: int, src_h: int) -> tuple[list[dict], float]:
         """One layout pass: ``(regions in page pixels, elapsed ms)``.
@@ -906,6 +980,10 @@ class OcrBackend:
 
         engine = self._layout_engine(Path(self._model_path).parent)
         started = time.monotonic()
+        from .ocr_v4 import DocLayout
+        if isinstance(engine, DocLayout):
+            regions = engine.detect(bgr, self._cv2)
+            return regions, (time.monotonic() - started) * 1000.0
         tensor = layout_mod.preprocess(bgr, self._layout_cfg)
         outputs = engine.run(tensor)
         if len(outputs) != 2:
@@ -940,7 +1018,8 @@ class OcrBackend:
             "regions": [
                 {"label": region["label"], "score": float(region["score"]),
                  "box": [int(v) for v in region["box"]],
-                 "type": _block_type(region["label"])}
+                 "type": _block_type(region["label"]),
+                 **{k: region[k] for k in ("quad", "order") if k in region}}
                 for region in regions
             ],
         }
@@ -998,6 +1077,7 @@ class OcrBackend:
                 "label": region["label"],
                 "score": round(float(region["score"]), 6),
                 "box": [int(v) for v in region["box"]],
+                **{k: region[k] for k in ("order", "quad") if k in region},
                 "text": region["text"],
                 "lines": region_lines,
             })
@@ -1026,6 +1106,15 @@ class OcrBackend:
         with self._lock:
             if self._layout is not None:
                 return self._layout
+            if ((320, 1) in getattr(self, "_rec_paths", {})
+                    or (model_dir / "ppdoclayout-v4-encoder.bmodel").is_file()):
+                from .ocr_v4 import DocLayout
+                for stage in ("encoder", "decoder"):
+                    if not (model_dir / f"ppdoclayout-v4-{stage}.bmodel").is_file():
+                        raise OcrModeUnavailable(f"缺少 PP-DocLayoutV4 {stage}")
+                self._layout = DocLayout(model_dir, self._lib_path, self._dev_id)
+                self._loaded.append(("layout", self._layout))
+                return self._layout
             if self._layout_cfg is None:
                 from .ocr_layout import load_layout_config
                 self._layout_cfg = load_layout_config(self._config_dir)
@@ -1045,15 +1134,22 @@ class OcrBackend:
                     f"{path.name} 的输入是 {engine.input_shapes}，"
                     f"而 layout.json 要求单输入 {expected}")
             self._layout = engine
+            self._loaded.append(("layout", engine))
             return engine
 
-    def _rec_engine(self, width: int) -> NetEngine:
+    def _rec_engine(self, width: int | tuple[int, int]) -> NetEngine | MultiRec:
         """The rec engine for one tier, created on first use (see the class doc)."""
         with self._lock:
-            engine = self._rec.get(width)
+            key = 0 if isinstance(width, tuple) else width
+            engine = self._rec.get(key)
             if engine is not None:
                 return engine
             path = self._rec_paths[width]
+            if isinstance(width, tuple):
+                engine = MultiRec(str(path), self._lib_path, self._dev_id)
+                self._rec[key] = engine
+                self._loaded.append(("rec", engine))
+                return engine
             engine = NetEngine(str(path), self._lib_path, self._dev_id)
             expected = (1, 3, self._cfg.rec_height, width)
             if tuple(engine.input_shapes[0]) != expected:
@@ -1061,46 +1157,15 @@ class OcrBackend:
                 raise OcrUnavailable(
                     f"{path.name} 的输入是 {engine.input_shapes[0]}，"
                     f"而配置要求 {expected}")
+            self._loaded.append((f"rec {width}", engine))
             self._rec[width] = engine
             return engine
 
     async def close(self) -> None:
-        """Close every engine, in reverse of the order it was created.
+        """Release the shared BMRT pool in reverse construction order.
 
-        The order is the fix, not a preference, and it is what the board
-        measured. All four graphs share libbmrt's process-wide compute pool.
-        ``ComputeMemory::Destroy`` shrinks that pool when the net being destroyed
-        was the largest one still in it -- ``Resize``, which is a
-        ``bm_free_device_u64`` followed by ``bm_malloc_device_byte_u64`` of the
-        smaller size, issued from *inside* ``bmrt_destroy``. On this chip both
-        halves fail once another engine's handle has already gone: the trace is
-
-            bmdev handle sync api failed, ioclt ret = -1 533      (EBADF)
-            bm free gmem failed, ioclt ret = -1:815
-            bm_alloc_gmem failed ... size = 0x960000
-            BM_CHECK_RET fail ... bm_malloc_device_byte_u64: 1204
-            BMRT_ASSERT: bm_malloc_device_byte_u64(...) == BM_SUCCESS
-            terminate called after throwing an instance of 'std::runtime_error'
-
-        The last line is the damage: ``BMRT_ASSERT`` throws, the throw leaves a
-        destructor, and C++ calls ``std::terminate`` -- so an unload did not just
-        fail, it killed the whole OCR worker. Every observed unload did this.
-
-        det is created first and is by far the largest graph (0x4fe3000 of neuron
-        memory against 0x156b000 for the widest rec tier), so closing it first
-        was exactly the case that triggers the shrink. Reverse of creation order
-        destroys the small graphs first; by the time det goes there is nothing
-        smaller left to resize down to, so the ``Resize`` never happens.
-
-        Measured on the 10155 board, three runs per order: det-first terminated
-        3/3 with two ``bm free gmem`` errors; reverse 0/3, clean log.
-
-        Each close is guarded: one engine failing must not leave the rest open,
-        because this runs while the process is shutting down and the others still
-        own NPU memory. The layout engine is created last of all (only on the
-        first ``layout`` request) and was missing from this method entirely -- a
-        worker that had served one layout page leaked its ~21.5 MB until the
-        process exited.
+        Destroying the first device handle too early can cause an EBADF
+        when a later bmrt_destroy tries to shrink the compute pool.
         """
         engines: list[tuple[str, NetEngine]] = []
         if self._layout is not None:
@@ -1109,6 +1174,11 @@ class OcrBackend:
         # page widens the tier as it goes and the widest tier is created last.
         for width in sorted(self._rec, reverse=True):
             engines.append((f"rec {width}", self._rec[width]))
+        if getattr(self, "_loaded", None):
+            # Batch size and width can change in either direction. The shared
+            # BMRT pool must release handles in actual reverse load order.
+            engines = list(reversed(self._loaded))
+            self._loaded.clear()
         engines.append(("det", self._det))
 
         self._layout = None

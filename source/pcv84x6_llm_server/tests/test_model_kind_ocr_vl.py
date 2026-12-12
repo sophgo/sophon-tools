@@ -62,7 +62,7 @@ def test_the_catalogue_entry_agrees_with_its_own_file_name():
     says what the card offers. A download whose name says ``ocr_vl`` but whose
     entry says ``chat`` would be listed under one endpoint and served by another.
     """
-    entry = next(e for e in CATALOG if e["id"] == "paddleocr-vl-1.5")
+    entry = next(e for e in CATALOG if e["id"] == "paddleocr-vl-1.8")
     assert entry["kind"] == "ocr_vl"
     name = entry["dfss"].rsplit("/", 1)[-1]
     assert kind_of_bmodel(name) == "ocr_vl"
@@ -70,11 +70,11 @@ def test_the_catalogue_entry_agrees_with_its_own_file_name():
     # and the entry keeps its own dflag (the update mechanism lives on it).
     files = catalog_file_set(entry)
     assert len(files) == 1
-    assert files[0]["dflag"] == "cv84x6_llm_paddleocr-vl-1.5"
+    assert files[0]["dflag"] == "cv84x6_llm_paddleocr-vl-1.8"
 
 
 def test_the_config_directory_is_the_model_config_we_ship():
-    assert KIND_CONFIG_DIRS["ocr_vl"] == "paddleocr_vl_1_5"
+    assert KIND_CONFIG_DIRS["ocr_vl"] == "paddleocr_vl_1_8"
     assert config_marker_for("ocr_vl") == "tokenizer.json"
 
 

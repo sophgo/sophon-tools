@@ -1,4 +1,4 @@
-"""PaddleOCR-VL-1.5: a chat-shaped OCR model on the NPU.
+"""PaddleOCR-VL-1.8: a chat-shaped OCR model on the NPU.
 
 The model answers the OpenAI chat shape the rest of the service already speaks
 (``POST /v1/chat/completions``), so the official PaddleOCR client can point at
@@ -6,7 +6,7 @@ this box with ``vl_rec_backend="vllm-server"`` and get the same OTSL text a vLLM
 server would return. What is *not* the same as the 35B chat models is the
 machinery behind the interface:
 
-* **One session at a time.** The engine owns a single persistent KV cache (36
+* **One session at a time.** The engine owns a single persistent KV cache (72
   MiB, allocated with the weights), so a second concurrent request has nowhere
   to write. Requests queue in front of it exactly like any other model's -- the
   worker runs one at a time (``serial_only``) and the scheduler's
@@ -46,10 +46,8 @@ from typing import Sequence
 from .base import EngineBackend, Session, Token
 from .native import _Lib, _TokLib, _c_int_p, _P, _c_float_p
 
-#: The vit stage the bmodel was compiled for. 56 x 56 patches of 14 x 14 pixels
-#: is 784 x 784, which is the only grid this build accepts -- the patch count
-#: alone does not name a grid (3136 is also 28 x 112), so it is stated here and
-#: checked against the graph's own patch count at load.
+#: The native engine validates the three square grids at load time.
+#: The maximum stage remains the explicit reference preprocessing default.
 PATCH = 14
 MERGE = 2
 STAGE = 784
@@ -57,7 +55,7 @@ GRID = STAGE // PATCH
 
 #: The image token: `<|IMAGE_PLACEHOLDER|>` is vocabulary entry 100295 and is
 #: also the model's ``image_token_id``. One prompt placeholder expands to
-#: ``GRID*GRID / MERGE^2`` = 784 rows, one per merged patch.
+#: 256, 400 or 784 rows, one per merged patch.
 PLACEHOLDER = "<|IMAGE_PLACEHOLDER|>"
 
 #: Prompt literals, verbatim from chat_template.jinja. Spelled out because the
@@ -203,7 +201,7 @@ def render_prompt(messages: Sequence) -> tuple[str, list[str]]:
 # ---------------------------------------------------------------------------
 # Image preprocessing
 # ---------------------------------------------------------------------------
-def preprocess_image(blob: bytes, stage: int = STAGE,
+def preprocess_image(blob: bytes, stage: int | None = STAGE,
                      cv2=None) -> tuple[int, int, "object"]:
     """Decode, resize to the vit stage, normalise and patchify.
 
@@ -262,10 +260,7 @@ def _fit_into_square(bgr, stage: int, cv2):
     Why the reference never hits this: PaddleX's ``smart_resize`` keeps the
     aspect and **grows** a small crop to at least ``min_pixels`` (336x336) -- a
     706x47 title becomes 112x1316, so the network always sees legible glyphs.
-    This service's vit is compiled for one fixed 784x784 stage (MYS-2660 §7),
-    so it cannot reproduce that grid; preserving the aspect and padding is the
-    closest a fixed square stage can come, and it is what keeps the glyphs
-    readable.
+    Choose the square grid before padding, preserving the character aspect.
 
     Padding colour is white, which is what the crops' own background is: these
     are page regions, not photos, so white introduces no new edges.
@@ -284,7 +279,7 @@ def _fit_into_square(bgr, stage: int, cv2):
     return canvas
 
 
-def _patchify(bgr, stage: int = STAGE, cv2=None, *, fit: bool = True):
+def _patchify(bgr, stage: int | None = STAGE, cv2=None, *, fit: bool = True):
     """Resize a decoded BGR crop to the vit stage and pack it into patches.
 
     Split out of :func:`preprocess_image` so ``mode: "vl"`` can feed a crop it
@@ -317,6 +312,9 @@ def _patchify(bgr, stage: int = STAGE, cv2=None, *, fit: bool = True):
         from .ocr_ppocr import ensure_opencv
 
         cv2 = ensure_opencv()
+    if stage is None:
+        longest = max(bgr.shape[:2])
+        stage = 448 if longest <= 680 else 560 if longest <= 1100 else STAGE
     if fit:
         resized = _fit_into_square(bgr, stage, cv2)
     else:
@@ -531,9 +529,7 @@ class PaddleVlBackend(EngineBackend):
         if patches != GRID * GRID:
             self._vl.destroy()
             raise OcrVlError(
-                f"this bmodel's vit takes {patches} patches, but the only stage "
-                f"this service ships is {STAGE}x{STAGE} ({GRID * GRID} patches); "
-                "the fixed-stage contract would be violated silently")
+                f"Expected {GRID*GRID} patches at the largest ViT stage, got {patches}")
         #: NPU bytes one parked session would cost. Reported so the scheduler's
         #: memory arithmetic has a number rather than guessing.
         self.session_state_bytes = int(info["kv_bytes_per_layer"]) * int(info["layers"])
@@ -616,7 +612,7 @@ class PaddleVlBackend(EngineBackend):
         if not blobs:
             return VlPrompt(ids)
 
-        gh, gw, patches = preprocess_image(blobs[0])
+        gh, gw, patches = preprocess_image(blobs[0], stage=None)
         n_img = (gh // MERGE) * (gw // MERGE)
         head_len = ids.index(self._placeholder_id)
         # One prompt placeholder expands to one row per merged patch: the vit
@@ -680,59 +676,6 @@ class PaddleVlBackend(EngineBackend):
     async def new_session_for(self, prompt: VlPrompt) -> Session:
         return PaddleVlSession(self, prompt)
 
-    # -- whole-page mode: one region at a time -----------------------------
-    async def recognise_block(self, crop_bgr, task: str,
-                              max_new_tokens: int | None = None) -> dict:
-        """Read one page region: ``crop`` + a task prompt -> its text.
-
-        This is what ``mode: "vl"`` of ``/v1/ocr`` calls once per layout region,
-        and it exists on the backend rather than as a second engine path for two
-        reasons:
-
-        * **the lock.** The engine owns one KV cache, so a page's regions must
-          queue behind chat requests exactly as a chat request queues behind
-          them -- through the same ``_lock`` the scheduler uses, which is
-          ``serial_only``'s whole content. A page is therefore one long
-          occupancy of the model, and a chat request that arrives mid-page waits
-          rather than corrupting the cache.
-        * **no scheduler.** A region is a single prompt + a bounded greedy loop
-          with no streaming and no prefix cache; going through the scheduler
-          would enqueue a session per region and pay its per-request bookkeeping
-          for an answer nobody streams.
-
-        The decode loop is the reference's own: greedy, stop at EOS, stop at
-        ``max_new_tokens``. It does **not** apply the loop heuristic -- a table
-        legitimately repeats ``<fcel>`` hundreds of times, which is why
-        ``detects_loops`` is False for this model everywhere else too.
-
-        Returns ``{"text", "tokens", "timings"}``. ``timings`` carries the
-        engine's own per-stage numbers, which the page reports as ``vl_ms``.
-        """
-        import numpy as np
-
-        lock = self._lock
-        await lock.acquire()
-        try:
-            prompt = self._encode_block(task)
-            patches = await asyncio.to_thread(self._crop_patches, crop_bgr)
-            await asyncio.to_thread(self._vl.prefill, list(prompt),
-                                    prompt.image["head_len"],
-                                    prompt.image["grid"], patches)
-            produced: list[int] = []
-            timings = self._vl.timings()
-            eos = self._stop_ids
-            for _ in range(max_new_tokens):
-                token = await asyncio.to_thread(self._vl.step)
-                if token in eos:
-                    break
-                produced.append(token)
-            timings = self._vl.timings()
-        finally:
-            self._release()
-
-        text = self.tokenizer_decode(produced)
-        return {"text": text, "tokens": len(produced), "timings": timings}
-
     # -- whole-page mode ---------------------------------------------------
     def decode_page(self, image: bytes):
         """A page image's bytes -> BGR pixels, for ``mode: "vl"`` to crop.
@@ -755,7 +698,7 @@ class PaddleVlBackend(EngineBackend):
             raise ValueError(f"图片太小：{bgr.shape[1]}x{bgr.shape[0]}")
         return bgr
 
-    def region_prompt(self, task: str) -> VlPrompt:
+    def region_prompt(self, task: str, grid: int = GRID) -> VlPrompt:
         """The prompt for one page region: the task instruction + one image.
 
         Rendered by the same code a chat request uses (:func:`render_prompt`), so
@@ -772,10 +715,10 @@ class PaddleVlBackend(EngineBackend):
         ]}])
         ids = self.tokenizer_encode(text)
         head_len = ids.index(self._placeholder_id)
-        n_img = (GRID // MERGE) * (GRID // MERGE)
+        n_img = (grid // MERGE) ** 2
         return VlPrompt(ids[:head_len] + [self._placeholder_id] * n_img
                         + ids[head_len + 1:],
-                        image={"patches": None, "grid": (GRID, GRID),
+                        image={"patches": None, "grid": (grid, grid),
                                "head_len": head_len})
 
     async def recognise_block(self, crop_bgr, task: str,
@@ -810,14 +753,8 @@ class PaddleVlBackend(EngineBackend):
         budget = effective_max_new(max_new_tokens)
         await self._lock.acquire()
         try:
-            prompt = self.region_prompt(task)
-            # ``_patchify`` returns ``(grid_h, grid_w, patches)`` because its
-            # other caller (``preprocess_image``) reports the grid too; the grid
-            # here comes from the bmodel's fixed stage, so only the tensor is
-            # wanted. Passing the tuple through is what a first version did, and
-            # it failed inside ctypes with "tuple has no attribute ctypes".
-            _grid_h, _grid_w, patches = await asyncio.to_thread(
-                _patchify, crop_bgr, STAGE, None, fit=True)
+            grid, _, patches = await asyncio.to_thread(_patchify, crop_bgr, None)
+            prompt = self.region_prompt(task, grid)
             await asyncio.to_thread(self._vl.prefill, list(prompt),
                                     prompt.image["head_len"],
                                     prompt.image["grid"], patches)

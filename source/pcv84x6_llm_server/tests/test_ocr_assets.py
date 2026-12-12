@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "tests" / "data" / "ocr"
 IMG = DATA / "img"
 CONFIG = ROOT / "model-config" / "ppocr_v6"
-VL_CONFIG = ROOT / "model-config" / "paddleocr_vl_1_5"
+VL_CONFIG = ROOT / "model-config" / "paddleocr_vl_1_8"
 
 #: Rec class count baked into both rec bmodels. Pinned because it is the single
 #: number that ties the dictionary, the bmodel and the golden together.

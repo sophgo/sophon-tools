@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.64 PaddleOCR-VL-1.8、批量 PP-OCRv6 与 PP-DocLayoutV4 深度优化（ed9b1bcc，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`ed9b1bccc6e793d7aa1a561feef0b8cf3b670f6a` 的完整 `native/` 目录，
+子树为 `d90a307225367bbdd26db0737bdea2e75def6707`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `601c4cf8177fa628dd0cc9d246e82790c5239c72c997ff2af99a9318fde24db4`（2255056 字节）。
+
+同步 MYS-3483（`cv84x6-llm-server` PR #180/#181、`tpu-mlir` PR #20）：重构 `native/include/vl_engine.h`、`native/src/vl_engine.cpp` 与 `app/engine/ocr_*.py`/`paddle_vl.py`，新增 `app/engine/ocr_v4.py`，接入 `PaddleOCR-VL-1.8`（W8-ViT/PF + W4-Dec 混合精度 4 核静态融合、3 档视觉 448/560/784、7 档 Decode 窗口，替代移除旧 1.5）、`PP-OCRv6 medium`（4 核 F16 det + 12 档共享批处理 rec `batch∈{1,4,8,16}`）与 `PP-DocLayoutV4`（4 核 BF16 encoder/decoder + 四边形矫正 + D²RO 阅读顺序，替代移除旧 M），并同步升级 `model-config/paddleocr_vl_1_8` 与 `mem_limit` 批量工作区预留。完整保留全部 191 个既有 C API 导出符号并新增 3 个 `cv_ocr_rec_*` 入口（共 194 个导出符号）；5 份新 BModel 已原子上传 DFSS 并通过 `python3 -m dfss` 公网 MD5 回下校验。宿主机原生 C++ 单测 + ASan/UBSan、`pytest`（OCR/VL/dflag/downloader/mem_limit/admin-api-docs/packaging 593 passed）及 EVB 10.42.0.63 实测（VL Decode 154.11 tok/s `2.08×`、ViT 159.81 ms `3.10×`、ION 1.93 GiB `-15.85%`、表格 47/47 单元格全中；36 行密集页 lines 625.96 ms `2.88×` / layout 704.78 ms `2.59×`、14 页 212 行与双栏 15/15 全一致；384 MiB NaN 投毒 VL 14/14 / PP 28/28 全一致、HTTP 4 并发通过与卸载归 `0 B`）全通过。
+
 ## v0.6.63 Qwen3-ASR-0.6B / 1.7B 四核静态多桶深度优化（5304587e，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

@@ -1605,6 +1605,8 @@ def order_regions(regions: Sequence[dict], page_hw) -> list[dict]:
     regions = list(regions)
     if not regions:
         return []
+    if any("order" in r for r in regions):
+        return sorted(regions, key=lambda r: r.get("order", float("inf")))
     ordered = order_blocks(to_blocks(regions), page_hw)
     return [regions[block.index] for block in ordered]
 
@@ -1702,7 +1704,7 @@ def to_markdown(regions: Sequence[dict]) -> str:
         elif label in ("paragraph_title", "abstract_title", "reference_title",
                        "content_title"):
             piece = _title_block((region.get("text") or "").strip(), 2)
-        elif label == "formula":
+        elif label in ("formula", "display_formula", "inline_formula"):
             # No formula recogniser: the OCR text of the region, verbatim, which
             # is what the card asks for rather than an invented ``$$…$$``.
             piece = (region.get("text") or "").strip()

@@ -175,7 +175,7 @@ KIND_CONFIG_DIRS: dict[str, str] = {
     # The tokenizer, chat template and preprocessor config of PaddleOCR-VL. The
     # marker is tokenizer.json: the worker renders the prompt and tokenises with
     # this model's own vocabulary, both of which live in that file.
-    "ocr_vl": "paddleocr_vl_1_5",
+    "ocr_vl": "paddleocr_vl_1_8",
     # Valen-Decision's tokenizer (MYS-3181). The checkpoint ships its own
     # ``tokenizer.json``: the vocabulary is Qwen3.5's, but the pretokenizer and
     # the merge table are a different revision, so tokenising Valen's prompt
