@@ -250,6 +250,49 @@ FIRERED_ASR2_ARTIFACTS = (
      1_874, "9b16348bfb1754204be733a235959f64"),
 )
 
+QWEN3_RERANKER_ID = "qwen3-reranker-0.6b"
+QWEN3_RERANKER_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN3_RERANKER_ID}/"
+QWEN3_RERANKER_ARTIFACTS = (
+    ("qwen3-reranker-0.6b_bm1684x2_4core_fused4.bmodel",
+     1_055_305_728, "a351ebd1c48ba0fc5312f54c5fc744cb"),
+    ("tokens.bf16",
+     310_618_112, "647c3e8d2e98170ca2e670c3aa73c145"),
+    ("model-manifest.json",
+     806, "027e57d1625b3209e209eaa47a5882e6"),
+    ("config/tokenizer.json",
+     11_422_654, "6423133b9cc1a2077b57822c30c211aa"),
+)
+
+WEMM_OMNI_09B_ID = "wemm-embedding-omni-0.9b"
+WEMM_OMNI_09B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_09B_ID}/"
+WEMM_OMNI_09B_ARTIFACTS = (
+    ("wemm-embedding-omni-0.9b_bm1684x2_4core_fused4.bmodel",
+     1_298_907_136, "48538db46d7e22c43cf5d4d68c43572b"),
+    ("tokens.bf16",
+     508_063_744, "ca1dbb5c64de1f35ea9f89a79ec7e98c"),
+    ("model-manifest.json",
+     841, "3257c7c49eab4fdd0d01214f9f34f486"),
+    ("config/embedding_config.json",
+     205, "4a9e27a39155b96235375c4d1044c5f8"),
+    ("config/tokenizer.json",
+     19_990_378, "b7667dee2fc4c40677674f84ba2ac88e"),
+)
+
+WEMM_OMNI_3B_ID = "wemm-embedding-omni-3b"
+WEMM_OMNI_3B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_3B_ID}/"
+WEMM_OMNI_3B_ARTIFACTS = (
+    ("wemm-embedding-omni-3b_bm1684x2_4core_fused4.bmodel",
+     2_306_031_616, "722026883cadfc133b08920b14772d2a"),
+    ("tokens.bf16",
+     1_016_127_488, "082b6378a302192f5dbc799dad30d69c"),
+    ("model-manifest.json",
+     840, "f033dcc2662ae87948cb7bb2bfdcd07d"),
+    ("config/embedding_config.json",
+     215, "369badbe84ae5a6c89608e8fc3256bc1"),
+    ("config/tokenizer.json",
+     19_990_377, "5a357686a16d9bdb8623819a0b9a906b"),
+)
+
 QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
 QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
 QWEN35_9B_128K_ARTIFACTS = (
@@ -363,6 +406,9 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
     MINICPMV47_128K_ID: tuple(path for path, _, _ in MINICPMV47_128K_ARTIFACTS),
     FIRERED_ASR2_ID: ("cmvn.ark", "dict.txt"),
+    QWEN3_RERANKER_ID: ("tokens.bf16", "config/tokenizer.json"),
+    WEMM_OMNI_09B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
+    WEMM_OMNI_3B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
 
@@ -550,32 +596,56 @@ CATALOG: list[dict] = [
         "vector_family": EMBED_FAMILY,
     },
     {
-        "id": "wemm-embedding-2b",
+        "id": WEMM_OMNI_09B_ID,
         "kind": "embedding",
-        "title": "WeMM-Embedding-2B 图文向量 (w8bf16, seq2048, 2048 维)",
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/wemm-embedding-2b_w8bf16_seq2048_pixels1310720_cv84x6_4core_buckets_gdnmixed_20261114_091623.bmodel",
-        "dflag": "cv84x6_llm_wemm-embedding-2b",
-        "md5": "2065f4c866be364c0607b705c07f3dc4",
-        "size_bytes": 3121778688,
+        "title": "WeMM-Embedding-Omni-0.9B 图文向量 (F16 四核多桶融合, seq2048, MRL 1024 维)",
+        "dfss": WEMM_OMNI_09B_PREFIX + WEMM_OMNI_09B_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": WEMM_OMNI_09B_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in WEMM_OMNI_09B_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[WEMM_OMNI_09B_ID]),
+        "size_bytes": sum(size for _, size, _ in WEMM_OMNI_09B_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 2048,
         "prefix_cache": False,
-        "vector_family": "tencent/WeMM-Embedding-2B"
+        "vector_family": "tencent/WeMM-Embedding-Omni-0.9B",
     },
     {
-        "id": "bge-reranker-v2-m3",
-        "kind": "rerank",
-        "title": "BGE-Reranker-v2-M3 重排序 (bf16, seq2048, cross-encoder)",
-        # Scores one (query, document) pair per forward; sigmoid maps the logit
-        # to [0, 1] at the API layer.
-        "dfss": "open@sophgo.com:/ext_model_information/LLM/LLM-TPU/"
-                "bge-reranker-v2-m3_bf16_seq2048_cv84x6_4core_static_20261009_110923.bmodel",
-        "md5": "aa1636c9b6479a4b6cb280fab28271a6",
-        "size_bytes": 1144569856,
-        "vision": False,
+        "id": WEMM_OMNI_3B_ID,
+        "kind": "embedding",
+        "title": "WeMM-Embedding-Omni-3B 图文向量 (W8BF16 四核多桶融合, seq2048, MRL 2048 维)",
+        "dfss": WEMM_OMNI_3B_PREFIX + WEMM_OMNI_3B_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": WEMM_OMNI_3B_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in WEMM_OMNI_3B_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[WEMM_OMNI_3B_ID]),
+        "size_bytes": sum(size for _, size, _ in WEMM_OMNI_3B_ARTIFACTS),
+        "vision": True,
         "verified": True,
         "context": 2048,
+        "prefix_cache": False,
+        "vector_family": "tencent/WeMM-Embedding-Omni-3B",
+    },
+    {
+        "id": QWEN3_RERANKER_ID,
+        "kind": "rerank",
+        "title": "Qwen3-Reranker-0.6B 重排序 (BF16 四核批处理融合, seq4096, 裁切 2 行 yes/no 头)",
+        "dfss": QWEN3_RERANKER_PREFIX + QWEN3_RERANKER_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": QWEN3_RERANKER_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN3_RERANKER_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN3_RERANKER_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN3_RERANKER_ARTIFACTS),
+        "vision": False,
+        "verified": True,
+        "context": 4096,
         "prefix_cache": False,
     },
     # ASR. Our own builds (stage 1B, tpu-mlir 1.30.2, bm1684x2 4core static),

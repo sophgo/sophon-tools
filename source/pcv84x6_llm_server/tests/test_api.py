@@ -310,36 +310,44 @@ def test_catalog_lists_the_release_models(client):
     aux = {m["id"]: m for m in models if m.get("kind") != "chat"}
     assert set(aux) == {
         "qwen3-embedding-0.6b",
-        "wemm-embedding-2b",
-        "bge-reranker-v2-m3",
+        "wemm-embedding-omni-0.9b",
+        "wemm-embedding-omni-3b",
+        "qwen3-reranker-0.6b",
         "qwen3-asr-0.6b", "qwen3-asr-1.7b", "fireredasr2-aed", "ppocrv6-medium",
         # Not chat (it cannot hold a conversation) and not `ocr` (that kind is
         # the det+rec pair behind /v1/ocr); see tests/test_model_kind_ocr_vl.py.
-        "paddleocr-vl-1.5",
+        "paddleocr-vl-1.8",
         # MYS-3181: Valen-Decision. Its own kind because it emits no tokens.
         "valen-decision-1.5-0.8b",
     }
     assert aux["qwen3-embedding-0.6b"]["kind"] == "embedding"
-    assert aux["bge-reranker-v2-m3"]["kind"] == "rerank"
+    assert aux["wemm-embedding-omni-0.9b"]["kind"] == "embedding"
+    assert aux["wemm-embedding-omni-3b"]["kind"] == "embedding"
+    assert aux["qwen3-reranker-0.6b"]["kind"] == "rerank"
     assert aux["qwen3-asr-0.6b"]["kind"] == "asr"
     assert aux["qwen3-asr-1.7b"]["kind"] == "asr"
     assert aux["fireredasr2-aed"]["kind"] == "asr"
     assert aux["ppocrv6-medium"]["kind"] == "ocr"
-    assert aux["paddleocr-vl-1.5"]["kind"] == "ocr_vl"
+    assert aux["paddleocr-vl-1.8"]["kind"] == "ocr_vl"
     assert aux["valen-decision-1.5-0.8b"]["kind"] == "decisions"
-    assert aux["paddleocr-vl-1.5"]["dfss"].startswith(
+    assert aux["paddleocr-vl-1.8"]["dfss"].startswith(
         "open@sophgo.com:/tools/cv84x6_llm_server/")
-    assert aux["paddleocr-vl-1.5"]["verified"] is True
-    assert aux["paddleocr-vl-1.5"]["prefix_cache"] is False, (
+    assert aux["paddleocr-vl-1.8"]["verified"] is True
+    assert aux["paddleocr-vl-1.8"]["prefix_cache"] is False, (
         "one KV cache, and there is no way to copy it out")
-    for mid in ("qwen3-embedding-0.6b", "bge-reranker-v2-m3"):
+    for mid in ("qwen3-embedding-0.6b", "wemm-embedding-omni-0.9b",
+                "wemm-embedding-omni-3b", "qwen3-reranker-0.6b"):
         m = aux[mid]
-        assert m["verified"] is True and m["md5"] and m["size_bytes"]
+        assert m["verified"] is True and m["size_bytes"]
         assert m["prefix_cache"] is False, "an aux model has no KV state to cache"
+        if m.get("files"):
+            assert all(f["md5"] for f in m["files"])
+        else:
+            assert m["md5"]
     # The embedding build is ours since MYS-2696: seq2048, published under
     # /tools/ with a download tag so an installed seq8192 board is offered the
-    # update. The reranker is still the vendor's file under ext_model_information,
-    # which is why only one of the two carries a dflag.
+    # update. The reranker (MYS-3484) and WeMM-Omni specs are multi-file
+    # packages under /tools/cv84x6_llm_server/<id>/ without single-file dflags.
     embed = aux["qwen3-embedding-0.6b"]
     assert embed["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
     assert embed["dfss"].endswith(
@@ -349,9 +357,10 @@ def test_catalog_lists_the_release_models(client):
     assert embed["md5"] == "b9dd6076e38b630afb7b6c2a0f5c3e1b"
     assert embed["size_bytes"] == 1240612864
     assert embed["vector_family"] == "qwen3-embedding-0.6b"
-    assert aux["bge-reranker-v2-m3"]["dfss"].startswith(
-        "open@sophgo.com:/ext_model_information/LLM/LLM-TPU/")
-    assert "dflag" not in aux["bge-reranker-v2-m3"]
+    assert aux["qwen3-reranker-0.6b"]["dfss"].startswith(
+        "open@sophgo.com:/tools/cv84x6_llm_server/qwen3-reranker-0.6b/")
+    assert "dflag" not in aux["qwen3-reranker-0.6b"]
+    assert len(aux["qwen3-reranker-0.6b"]["files"]) == 4
     # The two ASR builds are ours, published beside the 35B models: the vendor
     # ships no CV84X6 Qwen3-ASR.
     for mid in ("qwen3-asr-0.6b", "qwen3-asr-1.7b"):
@@ -359,19 +368,21 @@ def test_catalog_lists_the_release_models(client):
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert m["verified"] is True and m["md5"] and m["size_bytes"]
         assert m["prefix_cache"] is False
-    # OCR is one model made of five artifacts (det, three rec tiers and the
-    # PP-DocLayout-M segmenter layout mode needs). Its `dfss` is the *first*
-    # file (the console enables the card's button when one is present, and posts
-    # only url+name), and `files` is the set the API expands it back into -- so
-    # a one-click download cannot install just the detector. `size_bytes` is the
-    # sum, which is what the disk check and the console's bar read.
+    # OCR is one model made of four artifacts (det, multi-bucket batched rec,
+    # and the PP-DocLayoutV4 encoder+decoder pair layout mode needs). Its `dfss`
+    # is the *first* file (the console enables the card's button when one is
+    # present, and posts only url+name), and `files` is the set the API expands
+    # it back into -- so a one-click download cannot install just the detector.
+    # `size_bytes` is the sum, which is what the disk check and the console's
+    # bar read.
     ocr = aux["ppocrv6-medium"]
     assert ocr["dfss"] == ocr["files"][0]["dfss"], (
         "the card's url must be the first file of the set")
-    assert len(ocr["files"]) == 5
-    # The fifth file is what `mode: "layout"` needs; a set that lost it would
-    # ship an OCR model whose layout mode 400s on every request.
-    assert ocr["files"][-1]["dflag"] == "cv84x6_llm_ppdoclayout-m"
+    assert len(ocr["files"]) == 4
+    # The layout encoder+decoder pair is what `mode: "layout"` needs; a set that
+    # lost them would ship an OCR model whose layout mode 400s on every request.
+    assert ocr["files"][-2]["dflag"] == "cv84x6_llm_ppdoclayout-v4-encoder"
+    assert ocr["files"][-1]["dflag"] == "cv84x6_llm_ppdoclayout-v4-decoder"
     assert ocr["files"][-1]["dfss"].endswith(".bmodel")
     for entry in ocr["files"]:
         assert entry["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")

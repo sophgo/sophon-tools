@@ -5,6 +5,8 @@ from pathlib import Path
 
 from tokenizers import Tokenizer
 
+import pytest
+
 from app.core.downloader import catalog_entry
 from app.core.models import ModelManager, discover_models
 from app.engine.vl_embed_native import render_prompt
@@ -13,8 +15,10 @@ ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "model-config/wemm_embedding"
 
 
-def test_downloaded_wemm_uses_its_bundled_config(tmp_path):
-    entry = catalog_entry("wemm-embedding-2b")
+@pytest.mark.parametrize("model_id", ["wemm-embedding-omni-0.9b", "wemm-embedding-omni-3b"])
+def test_downloaded_wemm_uses_its_bundled_config(tmp_path, model_id):
+    entry = catalog_entry(model_id)
+    assert entry is not None
     directory = tmp_path / "models" / entry["id"]
     directory.mkdir(parents=True)
     (directory / entry["dfss"].rsplit("/", 1)[1]).write_bytes(b"model")
@@ -24,21 +28,45 @@ def test_downloaded_wemm_uses_its_bundled_config(tmp_path):
     assert info.kind == "embedding"
     assert manager.config_dir_for(info) == CONFIG
     assert manager.refresh()[0].has_config
-    # A local config still wins; package upgrades must not override it.
+    # A local config (including the per-model config shipped in DFSS `files`)
+    # still wins; package upgrades must not override it.
     local = directory / "config"
     local.mkdir()
     (local / "tokenizer.json").write_text("{}")
     assert manager.config_dir_for(info) == local
 
 
-def test_bundled_wemm_matches_the_published_model_contract():
-    entry = catalog_entry("wemm-embedding-2b")
+@pytest.mark.parametrize("model_id,family,bmodel_md5,bmodel_size", [
+    (
+        "wemm-embedding-omni-0.9b",
+        "tencent/WeMM-Embedding-Omni-0.9B",
+        "48538db46d7e22c43cf5d4d68c43572b",
+        1_298_907_136,
+    ),
+    (
+        "wemm-embedding-omni-3b",
+        "tencent/WeMM-Embedding-Omni-3B",
+        "722026883cadfc133b08920b14772d2a",
+        2_306_031_616,
+    ),
+])
+def test_bundled_wemm_matches_the_published_model_contract(
+    model_id, family, bmodel_md5, bmodel_size
+):
+    entry = catalog_entry(model_id)
+    assert entry is not None
+    assert entry["vision"] and entry["context"] == 2048
+    assert entry["vector_family"] == family
+    assert entry["verified"] is True
+    assert entry["prefix_cache"] is False
+    files = {f["install_as"]: f for f in entry["files"]}
+    bmodel_name = entry["dfss"].rsplit("/", 1)[1]
+    assert files[bmodel_name]["md5"] == bmodel_md5
+    assert files[bmodel_name]["size_bytes"] == bmodel_size
+    assert {"tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"} <= set(files)
+    assert entry["size_bytes"] == sum(f["size_bytes"] for f in entry["files"])
+
     manifest = json.loads((CONFIG / "embedding_config.json").read_text())
-    assert entry["vision"] and entry["context"] == manifest["seq_length"] == 2048
-    assert entry["vector_family"] == manifest["vector_family"] == "tencent/WeMM-Embedding-2B"
-    assert entry["dflag"] == "cv84x6_llm_wemm-embedding-2b"
-    assert entry["size_bytes"] == 3121778688
-    assert entry["md5"] == "2065f4c866be364c0607b705c07f3dc4"
     assert manifest["model_type"] == "wemm_embedding"
     assert manifest["gdn_implementation"] == "static_primitives_v2"
     assert manifest["full_attention_codegen"] == "static_ungrouped"

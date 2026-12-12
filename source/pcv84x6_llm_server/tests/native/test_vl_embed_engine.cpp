@@ -3,6 +3,8 @@
 #include "fake_bm.h"
 #include "vl_embed_engine.h"
 #include <cmath>
+#include <fstream>
+#include <unistd.h>
 #include <cstdio>
 #include <zlib.h>
 
@@ -16,11 +18,16 @@ void check(bool ok, const char* message) {
 }
 constexpr int H = 2048, S = 64, P = 16;
 
-void fixture(bool bucketed = false, int static_seq = 256, bool middle = false, bool wemm = false) {
+void clear_fixture() {
   using namespace fake_bm;
   reset();
   for (auto* n : nets) delete n;
   nets.clear();
+}
+
+void fixture(bool bucketed = false, int static_seq = 256, bool middle = false, bool wemm = false) {
+  using namespace fake_bm;
+  clear_fixture();
   const int seq = bucketed ? static_seq : S;
   std::map<int, FakeNet*> shared_blocks;
   auto add = [&](const std::string& name, std::vector<bm_shape_t> ins,
@@ -558,9 +565,112 @@ void wemm_rejects_incompatible_graphs() {
     check(fake_bm::launches.empty(), "bad WeMM graph is never submitted to the device");
   }
 }
+
+void omni_forward(int width, bm_data_type_t type) {
+  using namespace fake_bm;
+  clear_fixture();
+  // Each net owns its input/output shapes. Stages intentionally omit
+  // input/output memory, as IO_TAG launches must supply their own buffers.
+  std::vector<bm_stage_info_t> stages(41);
+  size_t stage = 0;
+  for (int i = 0; i <= 6; ++i) {
+    auto* net = new FakeNet();
+    nets.push_back(net);
+    net->name = i == 6 ? "vit" : "omni_group_" + std::to_string(i);
+    auto& ins = net->in_shape;
+    if (i == 6) {
+      net->in_dt = {BM_FLOAT32, BM_INT32, BM_INT32, BM_FLOAT32, BM_FLOAT32};
+      for (int n : {256, 512, 1024, 1536, 2304}) {
+        ins.insert(ins.end(), {shape2(n, 1536), shape2(n, 2), shape2(n, 4),
+                               shape3(n, 4, 1), shape4(1, 1, n, n)});
+        net->out_shape.push_back(shape2(n / 4, width));
+      }
+    } else {
+      net->in_dt = {type, type, type, type, type, type, type, BM_FLOAT32, type, BM_FLOAT32};
+      for (int n = 64; n <= 2048; n *= 2) {
+        auto x = shape3(1, n, width), rope = shape4(1, n, 1, 64);
+        ins.insert(ins.end(), {x, shape3(1, 4, 6144), shape4(1, 16, 128, 128), rope, rope,
+                               shape4(1, 1, n, n), shape2(32, 32), shape4(1, 1, 32, 32),
+                               shape4(4, 1, 32, 32), shape4(1, 1, 32, 32)});
+        net->out_shape.push_back(x);
+      }
+    }
+    net->out_dt = {type};
+    net->info.name = net->name.c_str();
+    net->info.addr_mode = ADDR_MODE_IO_TAG;
+    net->info.input_num = net->in_dt.size();
+    net->info.output_num = 1;
+    net->info.input_dtypes = net->in_dt.data();
+    net->info.output_dtypes = net->out_dt.data();
+    net->info.stage_num = net->out_shape.size();
+    net->info.stages = &stages.at(stage);
+    for (int j = 0; j < net->info.stage_num; ++j) {
+      stages.at(stage).input_shapes = &ins[j * net->in_dt.size()];
+      stages.at(stage++).output_shapes = &net->out_shape[j];
+    }
+  }
+  char dir[] = "./omni.XXXXXX";
+  if (!mkdtemp(dir)) { check(false, "Omni fixture directory"); return; }
+  const auto path = std::string(dir) + "/";
+  const auto table = path + "tokens.bf16";
+  std::ofstream(table).close();
+  check(!truncate(table.c_str(), 248078L * width * 2), "sparse token sidecar");
+  cv84x6::VlEmbedEngine model;
+  bool ok = model.load(path + "omni.bmodel", 0);
+  unlink(table.c_str());
+  rmdir(dir);
+  check(ok && model.is_omni() && model.hidden_size() == width, "Omni staged graph family");
+  if (!ok) return;
+  int one = type == BM_FLOAT16 ? 0x3c00 : 0x3f80;
+  on_launch = [=](const char* name, const bm_tensor_t* in, int, bm_tensor_t* out, int) {
+    auto* data = static_cast<uint16_t*>(host_ptr(out[0].device_mem.u.device.device_addr));
+    if (std::string(name) == "vit") {
+      auto* mask = static_cast<float*>(host_ptr(in[4].device_mem.u.device.device_addr));
+      check(in->shape.dims[0] == 512 && mask[431] == 0 && mask[432] < -1000,
+            "Omni masks the non-square image's padded columns");
+      std::fill_n(data, 128*width, one);
+    } else if (std::string(name) == "omni_group_0") {
+      auto* x = static_cast<uint16_t*>(host_ptr(in[0].device_mem.u.device.device_addr));
+      check(in->shape.dims[1] == 128 && x[width] == one && !x[109*width],
+            "Omni inserts only the valid vision rows");
+    } else if (std::string(name) == "omni_group_5") {
+      std::fill_n(data, 128*width, 0);
+      data[110*width] = one;
+      data[110*width+1] = 0x4000;
+      data[110*width+64] = one;
+    }
+  };
+  cv84x6::VisionInput image;
+  image.grid_h = 18;
+  image.grid_w = 24;
+  image.pixels.resize(432*1536);
+  std::vector<int32_t> ids(111, 248056);
+  ids.front() = 248053;
+  ids[109] = 248054;
+  ids.back() = 248077;
+  float output[64]{};
+  check(model.forward(ids.data(), ids.size(), &image, 1, 64, output, nullptr), "Omni image forward");
+  check(std::abs(output[0] - 1/std::sqrt(5.f)) < 1e-6, "Omni activation type and MRL prefix");
+  ids.back() = 0;
+  check(!model.forward(ids.data(), ids.size(), &image, 1, 64, output, nullptr) && !model.faulted(),
+        "missing pooling token is an input error");
 }
 
+void reject_partial_omni() {
+  fixture(false, 256, false, true);
+  fake_bm::nets.front()->name = "omni_group_0";
+  cv84x6::VlEmbedEngine model;
+  check(!model.load("bad.bmodel", 0), "incomplete Omni is rejected");
+  check(model.last_error().find("Omni") != std::string::npos,
+        "must validate Omni graph metadata before using a legacy lookup");
+}
+
+}  // namespace
+
 int main() {
+  reject_partial_omni();
+  omni_forward(1024, BM_BFLOAT16);
+  omni_forward(2048, BM_FLOAT16);
   text_and_image(); failures_and_unload(); oversized_image(); static_buckets(); reject_incompatible_graphs();
   optional_middle_bucket();
   copy_completion_order();
@@ -570,6 +680,7 @@ int main() {
   wemm_independent_requests();
   wemm_bucket_boundaries();
   wemm_rejects_incompatible_graphs();
+  clear_fixture();
   std::printf("VL embedding native: %d/%d checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

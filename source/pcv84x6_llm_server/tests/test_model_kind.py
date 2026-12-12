@@ -41,6 +41,8 @@ from app.core.downloader import CATALOG
     ("bge-reranker-v2-m3_bf16_seq2048_cv84x6_4core_static_20261009_110923.bmodel",
      "rerank"),
     ("bge_reranker_v2_m3.bmodel", "rerank"),
+    ("qwen3-reranker-0.6b_bm1684x2_4core_fused4.bmodel", "rerank"),
+    ("qwen3_reranker_0.6b.bmodel", "rerank"),
     ("qwen3-asr-1.7b_bf16_seq2048.bmodel", "asr"),
     ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq32768_cv84x6_4core_history_dynamic_20261025_014034.bmodel",
      "chat"),

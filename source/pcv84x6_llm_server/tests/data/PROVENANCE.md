@@ -45,7 +45,7 @@
 | `ocr/postprocess.npz` | 9746867 | `cac266890cc7bec2cda4a43c5176e170747e8d2c864b8fe9a5f777271461e5ce` |
 | `ocr/slanet_inference.yml` | 2035 | `8a6372d3269a6f112fe13a2da7952a84da6e112c10a3146cbb43de5bd01d19fa` |
 | `ocr/table_truth.json` | 8262 | `dea3b044f85a1f9507e637ffc0e460feb7ace9101c406f470b67fb7097d8828c` |
-| `ocr/tokenizer_golden_paddleocr_vl.json` | 38995 | `d8196ce4b2c80547ee8539b510cdda4773de3f0b66a90c5a098c00c1dcad9282` |
+| `ocr/tokenizer_golden_paddleocr_vl.json` | 38995 | `e6003da6c484636fd54214bc79449356df7b574d023c4cf200bb1b0b5f0b158c` |
 | `ocr/twocolumn_truth.json` | 4004 | `8efc2dc98b724ed4d1f92d0d4ff7e32199af3531ff88420b28f31e549b095ffd` |
 | `ocr/vl_prep/crop.png` | 141239 | `08ee54e55e36c3c12b90f9b96d1b2c89501f7abfbc588b8a46a31ff628eb47ee` |
 | `ocr/vl_prep/ids.i32` | 3188 | `8c0e421962378b364976dae1a5f26c4a08cbb2a799859ffbe8c55b9f106a987c` |

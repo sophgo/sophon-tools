@@ -25,6 +25,7 @@ class VlEmbedEngine {
   int hidden_size() const;
   int max_patches() const;
   bool is_wemm() const;
+  bool is_omni() const;
   bool faulted() const;
   std::string last_error() const;
   // image may be null. offset is the first image_pad token, and all of that

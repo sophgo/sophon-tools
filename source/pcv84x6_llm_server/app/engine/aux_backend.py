@@ -252,7 +252,7 @@ class AuxEmbedBackend:
 
 
 class AuxRerankBackend:
-    """BGE-Reranker-v2-M3 on the NPU."""
+    """Qwen3-Reranker or BGE, with one admission slot per request."""
 
     kind = "rerank"
     supports_vision = False
@@ -261,9 +261,14 @@ class AuxRerankBackend:
                  lib_path: str | None = None, dev_id: int = 0,
                  max_queue: int = 16) -> None:
         self._model_id = model_id
-        self._engine = RerankEngine(model_path, lib_path or _default_lib_path(), dev_id)
+        from .embed_fused import has_graph
+        from .rerank_qwen3 import PairTokenizer, QwenReranker
+        fused = has_graph(model_path, "rerank_b1_0")
+        engine = QwenReranker if fused else RerankEngine
+        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id)
         try:
-            self._tok = AuxTokenizer(config_dir, self._engine.seq_len)
+            self._tok = (PairTokenizer(config_dir) if fused
+                         else AuxTokenizer(config_dir, self._engine.seq_len))
         except BaseException:
             self._engine.close()
             raise
@@ -279,8 +284,23 @@ class AuxRerankBackend:
     def max_prompt_length(self) -> int:
         return self.seq_len
 
+    @property
+    def fault(self):
+        return getattr(self._engine, "fault", False)
+
     async def rerank(self, query: str,
                      documents: Sequence[str]) -> tuple[list[float], list[int]]:
+        if hasattr(self._engine, "forward_batch"):
+            rows = []
+            for document in documents:
+                row = self._tok.encode(query, document)
+                if len(row) > self.seq_len:
+                    raise AuxRequestError(
+                        f"含指令模板的输入为 {len(row)} 个 token，超过该模型上限 {self.seq_len}")
+                rows.append(row)
+            logits = await _run_whole(self._gate, self._engine.forward_batch, rows)
+            return logits, [len(row) for row in rows]
+
         pairs = []
         for document in documents:
             ids, mask, pos, real_len = self._tok.encode_pair_full(query, document)
