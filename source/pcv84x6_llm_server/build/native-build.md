@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.59 Qwen4 首次 QSA 零往返 ION 压缩、4104 快照修复与按需异步 PLE 预热（bd3ca479，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`bd3ca47977474ee5fbadcf1e4b767697a0a4fe36` 的完整 `native/` 目录，
+子树为 `79882563449dec0da2f3317efa98ace436701c6b`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `d6fcccfa2b264ff611eca75d9bebc76d5fd639b7a534803c948c3c6aba1fcb2f`（2013408 字节）。
+
+同步 MYS-3466（`cv84x6-llm-server` PR #169/#170）：在 `native/src/qwen4_fast_engine.cpp` 中新增 `prepare_ion_qsa_history()` 消除 2K 跨入 QSA 时 80 MiB Device↔Host 往返拷贝（第 4 步停顿 `118.07 → 56.06 ms` 降幅 `52.5%`，2K Decode `29.60 → 30.74 tok/s`，4K Prefill `651.9 → 664.3 tok/s`），修复 4K+8 步（`pos=4104`）整组归档后 `host_hist_synced` 未推进导致快照保存失败的问题，并新增默认关闭的 `CV_Q4F_PLE_ASYNC_WARMUP=1` 可选异步 Host PLE 预热（冷打开 `97.99 → 65.83 s`）；同时重新生成 `docs/admin-api.md` 修复版本文档漂移。完整保留全部 162 个既有 C API 导出符号（零增删）；宿主机 8 套原生 C++ 单测（2388/2388 + Qwen4 ASan/UBSan 659/659）、Python `pytest`（`test_qwen4*` 38/38、`test_admin_api_docs` + `test_api` 全过）及 EVB 10.42.0.63 同板 A/B（1924/1924 token 逐位一致、384 MiB NaN 投毒 6/6 NIAH 零 `'!'`、2056/4104 快照续推 16/16 一致与卸载归 `0 B`）全通过。
+
 ## v0.6.58 MiniCPM-V-4.7-35B-A3B 128K 四核静态融合原生多模态引擎接入（eab8c7b7，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
