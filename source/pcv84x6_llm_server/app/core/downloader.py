@@ -589,12 +589,12 @@ CATALOG: list[dict] = [
     {
         "id": "qwen3-asr-0.6b",
         "kind": "asr",
-        "title": "Qwen3-ASR-0.6B 语音转写 (bf16, seq1024, 38 秒/段)",
+        "title": "Qwen3-ASR-0.6B 语音转写 (四核多桶融合 BF16-enc/W8-dec, 5/10/20/30/38s)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-asr-0.6b_bf16_seq1024_bm1684x2_4core_static_20261103_120455.bmodel",
         "dflag": "cv84x6_llm_qwen3-asr-0.6b",
-        "md5": "8df49b25d6ab7775bb86961c3e407465",
-        "size_bytes": 1588723712,
+        "md5": "0930285fda1d07093595bb05d2380104",
+        "size_bytes": 1389277184,
         "vision": False,
         "verified": True,
         "context": 512,
@@ -603,12 +603,12 @@ CATALOG: list[dict] = [
     {
         "id": "qwen3-asr-1.7b",
         "kind": "asr",
-        "title": "Qwen3-ASR-1.7B 语音转写 (bf16, seq1024, 38 秒/段)",
+        "title": "Qwen3-ASR-1.7B 语音转写 (四核多桶融合 W8-enc/W8-dec, 5/10/20/30/38s)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-asr-1.7b_bf16_seq1024_bm1684x2_4core_static_20261103_120829.bmodel",
         "dflag": "cv84x6_llm_qwen3-asr-1.7b",
-        "md5": "d5bcfe6205f67d9e589d32b409773ea8",
-        "size_bytes": 4099940352,
+        "md5": "54968c937ee8116ccd3dfb9040b4abcd",
+        "size_bytes": 2972123136,
         "vision": False,
         "verified": True,
         "context": 512,

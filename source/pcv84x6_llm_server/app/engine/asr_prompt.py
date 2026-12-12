@@ -247,6 +247,11 @@ def chunk_features(feats: np.ndarray, audio_length: int) -> np.ndarray:
         raise ValueError("特征为空")
 
     total = n_chunks(feats.shape[1], audio_length)
+    if feats.shape[1] == total * audio_length:
+        # The service pads in the waveform domain, so a whole segment
+        # needs just one contiguous pack for the native ABI.
+        return np.ascontiguousarray(
+            feats.reshape(feats.shape[0], total, audio_length).transpose(1, 0, 2))
     out = np.zeros((total, feats.shape[0], audio_length), dtype=np.float32)
     for i in range(total):
         part = feats[:, i * audio_length:(i + 1) * audio_length]

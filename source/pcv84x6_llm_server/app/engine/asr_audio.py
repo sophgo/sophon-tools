@@ -16,6 +16,7 @@ Two entry points matter to the rest of the service:
 
 from __future__ import annotations
 
+import functools
 import math
 import os
 import re
@@ -245,7 +246,7 @@ def decode_audio(data: bytes, filename: str | None = None) -> tuple[np.ndarray, 
     duration = frames.shape[0] / float(rate)
     # Averaging channels is what the reference loader does (librosa mono=True).
     mono = frames.mean(axis=1) if frames.shape[1] > 1 else frames[:, 0]
-    mono = np.clip(mono.astype(np.float32), -1.0, 1.0)
+    mono = np.clip(mono.astype(np.float32, copy=False), -1.0, 1.0)
     return resample(mono, rate, SAMPLE_RATE), duration
 
 
@@ -271,8 +272,6 @@ _BETA = 10.0
 #: difference at 8 kHz, where the images above 4 kHz would otherwise land in
 #: bands the mel bank weights heavily.
 _ROLLOFF = 0.95
-#: Output samples per block, so the gather stays cache-sized or smaller.
-_BLOCK = 65536
 
 #: (sr_in, sr_out) -> (phase table [up, taps], half width, up, down)
 _resample_tables: dict[tuple[int, int], tuple[np.ndarray, int, int, int]] = {}
@@ -326,36 +325,29 @@ def resample(x: np.ndarray, sr_in: int, sr_out: int = SAMPLE_RATE) -> np.ndarray
     front end (see ``tools/asr/make_golden.py`` for the measured error); no
     scipy, no soxr, no C extension.
     """
-    x = np.asarray(x, dtype=np.float64).ravel()
+    x = np.asarray(x).ravel()
     sr_in = int(sr_in)
     sr_out = int(sr_out)
     if sr_in <= 0 or sr_out <= 0:
         raise ValueError(f"采样率必须为正：{sr_in} -> {sr_out}")
     if sr_in == sr_out or x.size == 0:
-        return x.astype(np.float32)
+        return x.astype(np.float32, copy=False)
 
     table, half, up, down = _phase_table(sr_in, sr_out)
     n_out = int(math.ceil(x.size * up / down))
 
-    # Zero padding keeps the kernel fed past both ends. The right pad has to
-    # cover the longest kernel, which is ``2*half`` wide, not just ``half``:
-    # the last output sample's kernel reaches ``half`` past its input sample.
-    padded = np.pad(x, (half, 2 * half), mode="constant")
-
-    positions = np.arange(n_out, dtype=np.int64) * down
-    # ``positions // up`` is the input sample the kernel is centred near; the
-    # leading pad shifts it into ``padded`` coordinates.
-    base = positions // up + half
-    phase = (positions % up).astype(np.int64)
-    # Same tap layout the table was built with: -half+1 .. half.
-    offsets = np.arange(-half + 1, half + 1, dtype=np.int64)
-
-    out = np.empty(n_out, dtype=np.float64)
-    for start in range(0, n_out, _BLOCK):
-        stop = min(start + _BLOCK, n_out)
-        idx = base[start:stop, None] + offsets[None, :]
-        out[start:stop] = np.einsum("ij,ij->i", padded[idx], table[phase[start:stop]])
-    return out.astype(np.float32)
+    # Each phase repeats every up outputs and advances exactly down input
+    # samples. A strided view avoids materialising (outputs, taps) indices,
+    # samples and per-row filters, especially costly on a 48 kHz upload.
+    padded = np.pad(x.astype(np.float64, copy=False), (half, half))
+    windows = np.lib.stride_tricks.sliding_window_view(padded, 2 * half)
+    out = np.empty(n_out, dtype=np.float32)
+    for first in range(min(up, n_out)):
+        base, phase = divmod(first * down, up)
+        dst = out[first::up]
+        rows = windows[base + 1::down][:dst.size]
+        dst[:] = np.einsum("ij,j->i", rows, table[phase])
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -418,6 +410,18 @@ def _hann_periodic(n: int) -> np.ndarray:
     return np.hanning(n + 1)[:n]
 
 
+@functools.lru_cache(maxsize=1)
+def _mel_plan():
+    # Slaney triangles have only a handful of nonzero bins per band.
+    # Store the contiguous spans so reductions run across adjacent frames.
+    rows = []
+    for band in mel_filter_bank().T:
+        nz = np.flatnonzero(band)
+        lo, hi = int(nz[0]), int(nz[-1]) + 1
+        rows.append((lo, hi, np.ascontiguousarray(band[lo:hi])))
+    return _hann_periodic(N_FFT), rows
+
+
 def log_mel(audio: np.ndarray) -> np.ndarray:
     """Whisper-style log-mel features for 16 kHz mono audio, valid frames only.
 
@@ -434,29 +438,32 @@ def log_mel(audio: np.ndarray) -> np.ndarray:
     if audio.size == 0:
         raise UnsupportedAudio("音频为空")
 
-    frames_out = int(math.ceil(audio.size / HOP_LENGTH))
-    # The extractor pads/truncates to a full 30 s before it starts, and the
-    # trailing all-zero frames only ever feed the frames we then drop.
-    full = np.zeros(N_SAMPLES, dtype=np.float64)
     keep = min(audio.size, N_SAMPLES)
-    full[:keep] = audio[:keep]
-    frames_out = min(frames_out, N_SAMPLES // HOP_LENGTH)
-
+    frames_out = (keep + HOP_LENGTH - 1) // HOP_LENGTH
     pad = N_FFT // 2
-    # np.pad(..., mode="reflect") needs len > pad; 480000 samples always are.
-    padded = np.pad(full, (pad, pad), mode="reflect")
-
-    # 1 + (480000 - 400)//160 + 1 window starts, minus the frame HF drops.
-    n_frames = 1 + (padded.size - N_FFT) // HOP_LENGTH
-    window = _hann_periodic(N_FFT)
-    index = np.arange(N_FFT)[None, :] + HOP_LENGTH * np.arange(n_frames)[:, None]
-    # complex64 is what HF's spectrogram buffer holds, so keep the same rounding.
-    spec = np.fft.rfft(padded[index] * window[None, :], axis=1).astype(np.complex64)
-    power = np.abs(spec, dtype=np.float64) ** 2.0
-    power = power[:-1]  # HF drops the last frame
-
-    mel = power @ mel_filter_bank()
-    log_spec = np.log10(np.maximum(mel, MEL_FLOOR)).T  # [128, frames]
-    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
-    log_spec = (log_spec + 4.0) / 4.0
-    return log_spec[:, :frames_out].astype(np.float32)
+    # HF clips against the peak of the *entire* padded spectrogram. Even
+    # frames just outside the returned slice can see a loud final sample.
+    frames = min((keep + pad + HOP_LENGTH - 1) // HOP_LENGTH,
+                 N_SAMPLES // HOP_LENGTH)
+    end = min(N_SAMPLES, (frames - 1) * HOP_LENGTH + pad)
+    full = np.zeros(end, dtype=np.float64)
+    full[:keep] = audio[:keep]
+    padded = np.pad(full, (pad, pad if end == N_SAMPLES else 0), mode="reflect")
+    view = np.lib.stride_tricks.sliding_window_view(padded, N_FFT)[::HOP_LENGTH][:frames]
+    window, filters = _mel_plan()
+    mel = np.empty((FEATURE_SIZE, frames), dtype=np.float64)
+    # Bound FFT temporaries independently of the clip duration.
+    for start in range(0, frames, 512):
+        block = view[start:start + 512]
+        spec = np.fft.rfft(block * window, axis=1).astype(np.complex64)
+        power = np.abs(spec, dtype=np.float64)
+        np.square(power, out=power)
+        power = np.ascontiguousarray(power.T)
+        for i, (lo, hi, weights) in enumerate(filters):
+            mel[i, start:start + len(block)] = np.einsum("i,ij->j", weights, power[lo:hi])
+    np.maximum(mel, MEL_FLOOR, out=mel)
+    np.log10(mel, out=mel)
+    np.maximum(mel, mel.max() - 8.0, out=mel)
+    mel += 4.0
+    mel *= 0.25
+    return mel[:, :frames_out].astype(np.float32)

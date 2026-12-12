@@ -1,29 +1,7 @@
-// Public interface of the ASR engine (Qwen3-ASR on CV84X6).
-//
-// Same contract as aux_engine.h: no Sophon type in the signature, errors come
-// back as a bool plus a message, and the Python worker drives this through the
-// flat C ABI in c_api.cpp. The class is a port of LLM-TPU's
-// models/Qwen3_ASR/python_demo/chat.cpp with the pybind11 layer removed -- the
-// numerics are the reference's, deliberately unchanged.
-//
-// The engine is a *generative* one (unlike embedding/rerank): it owns a KV
-// cache and therefore a session's history. The service uses it as a single-shot
-// machine -- one request = one clear/forward_first/forward_next... sequence --
-// because holding context across requests would make one client's transcript
-// depend on another's. ``clear`` is what makes that a fact rather than a
-// convention.
-//
-// Three entry points mirror the reference's dataflow:
-//
-//   forward_audio(feats, n_chunks, offsets)   audio tower -> audio embeddings
-//   forward_first(ids, n)                     text embedding (+ audio splice),
-//                                             prefill, returns the first token
-//   forward_next()                            one decode step, returns a token
-//
-// The reference's ``forward_embed`` is folded into ``forward_first`` so a
-// caller cannot run the audio tower after the text embedding has overwritten
-// the buffer the audio has to be spliced into; see the .cpp for why that is
-// numerically identical to the reference's order.
+// Qwen3-ASR on CV84X6, four-core static IO_TAG graphs.
+// Each worker serialises the whole clear/audio/first/next sequence. The
+// audio chunk size is the convolution stride exposed to Python, independent
+// of the larger static encoder buckets.
 
 #pragma once
 
@@ -42,17 +20,17 @@ class AsrEngine {
   // ``dev_id`` is the NPU index (0 on CV84X6). False on failure; see last_error.
   bool load(const std::string& model_path, int dev_id);
 
-  int seq_len() const;         // SEQLEN from the decode graphs (KV capacity)
+  int seq_len() const;           // SEQLEN from the decode graphs (KV capacity)
   int max_input_length() const;  // MAX_INPUT_LENGTH: prefill graph capacity
-  int audio_length() const;    // mel frames per audio-tower call (AUDIO_LENGTH)
+  int audio_length() const;      // mel frames per one-second chunk (AUDIO_LENGTH)
   int hidden_size() const;
   int num_layers() const;
-  int tokens_per_chunk() const;  // audio tokens the tower emits per call (13)
+  int tokens_per_chunk() const;  // audio tokens per chunk (13)
 
   // Runs the audio tower over ``n_chunks`` feature blocks of
   // [1, 128, audio_length] floats (chunk-major: chunk 0's 128 rows, then chunk
   // 1's, ...). ``offsets[i]`` is the absolute prompt position the i-th chunk's
-  // tokens occupy; they are applied by forward_first.
+  // tokens occupy. Chunks must form a contiguous run (at most 38).
   //
   // The features are log-mel values (the Python front end produced them); no
   // scaling happens here, exactly as in the reference.
@@ -71,16 +49,14 @@ class AsrEngine {
   // last, and returns the next one, or -1 on failure.
   int forward_next();
 
-  // Drops the KV state of the previous request. Called before every
-  // transcription; see the .cpp for why this zeroes only the rows a previous
-  // request actually wrote rather than the whole cache.
+  // Clear every KV row before the next segment, including unused tails.
   void clear();
 
   std::string last_error() const;
 
   // The token the caller must stop on and the vocabulary size, so the engine
   // can reject an out-of-range id before it hands it to the embedding graph.
-  // 0 disables the check; -1 means "no stop token known".
+  // 0 uses the model vocabulary alone. -1 means no known stop token.
   void set_vocab(int vocab_size, int im_end_id);
   int im_end_id() const;
   int vocab_size() const;
