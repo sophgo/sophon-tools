@@ -33,6 +33,7 @@
 #include <new>
 #include <numeric>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -3047,7 +3048,44 @@ struct FastEngine {
                               [&]() { return warmup_done.load(std::memory_order_acquire); });
   }
 
+  // Host PLE is an immutable file mapping. An optional sequential reader
+  // warms the same inode while random foreground misses fault only one page.
+  // On success the reader owns fd. It never touches the mapping or the TPU.
+  bool start_host_ple_warmup(int fd, uint64_t bytes) {
+    static constexpr size_t chunk = 256u << 10;
+    std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[chunk]);
+    if (!scratch) return false;
+    try {
+      warmup_thread = std::thread([this, fd, bytes, buf = std::move(scratch)] {
+        uint64_t off = 0;
+        while (off < bytes && !warmup_stop.load(std::memory_order_acquire)) {
+          const size_t n = std::min<uint64_t>(bytes - off, chunk);
+          if (!pread_all(fd, buf.get(), n, off)) {
+            std::fprintf(stderr, "[q4f] host PLE warmup stopped at %llu bytes\n",
+                         static_cast<unsigned long long>(off));
+            break;
+          }
+          off += n;
+        }
+        ::close(fd);
+        if (off > ple_hdr.data_offset) {
+          warmup_loaded_rows.store((off - ple_hdr.data_offset) / ple_hdr.row_stride,
+                                   std::memory_order_release);
+        }
+        {
+          std::lock_guard<std::mutex> lk(warmup_mu);
+          warmup_done.store(true, std::memory_order_release);
+        }
+        warmup_cv.notify_all();
+      });
+    } catch (const std::system_error&) {
+      return false;
+    }
+    return true;
+  }
+
   void start_warmup_thread_if_present() {
+    if (warmup_thread.joinable()) return;  // Host reader already started at mmap.
     if (ple_mem_mode != PleMemMode::EmmcDirect || !ple_row_cache.enabled() || hot_cache_path.empty()) {
       warmup_done.store(true, std::memory_order_release);
       return;
@@ -3280,7 +3318,10 @@ struct FastEngine {
       return false;
     }
     if (mode == PleMemMode::Host) {
-      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+      const char* async = std::getenv("CV_Q4F_PLE_ASYNC_WARMUP");
+      const bool lazy = async && std::strcmp(async, "1") == 0;
+      const int flags = lazy ? MAP_PRIVATE : MAP_PRIVATE | MAP_POPULATE;
+      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, flags, fd, 0);
       if (p == MAP_FAILED) {
         p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE, fd, 0);
         if (p == MAP_FAILED) {
@@ -3291,7 +3332,11 @@ struct FastEngine {
         }
         ::madvise(p, static_cast<size_t>(fbytes), MADV_WILLNEED);
       }
-      ::close(fd);
+      if (lazy) ::madvise(p, static_cast<size_t>(fbytes), MADV_RANDOM);
+      if (!lazy || !start_host_ple_warmup(fd, fbytes)) {
+        if (lazy) ::madvise(p, static_cast<size_t>(fbytes), MADV_WILLNEED);
+        ::close(fd);
+      }
       ple_host_mmap = p;
       ple_host_mmap_size = static_cast<size_t>(fbytes);
       const uint8_t* data_base = static_cast<const uint8_t*>(p) + ple_hdr.data_offset;
@@ -4547,7 +4592,7 @@ struct FastEngine {
     cpu_dsb_sy();
   }
 
-  bool launch_qsa_group_bank(int s, int bk) {
+  bool launch_qsa_group_batch(int s, int bk, bm_device_mem_t hidden, bm_device_mem_t keys) {
     const auto* net = qsa_group_net[s];
     const auto& st = net->stages[1];
     const size_t elem_b = qsa_group_is_bf16 ? 2u : 4u;
@@ -4555,15 +4600,57 @@ struct FastEngine {
     const size_t N = size_t(qsa_group_batch_len);
     const size_t G = N / size_t(kQsaGroup);
     bm_tensor_t ins[3] = {
-        make_t(view_mem(pf_qsa_h_buf[bk], 0, N * kHidden * elem_b), net->input_dtypes[0], st.input_shapes[0]),
+        make_t(view_mem(hidden, 0, N * kHidden * elem_b), net->input_dtypes[0], st.input_shapes[0]),
         make_t(view_mem(pf_qsa_cos_buf[bk], 0, N * kRopeDim * cs_elem_b), net->input_dtypes[1], st.input_shapes[1]),
         make_t(view_mem(pf_qsa_sin_buf[bk], 0, N * kRopeDim * cs_elem_b), net->input_dtypes[2], st.input_shapes[2]),
     };
     bm_tensor_t outs[2] = {
         make_t(view_mem(pf_qsa_q_buf, 0, N * 4u * 128u * elem_b), net->output_dtypes[0], st.output_shapes[0]),
-        make_t(view_mem(pf_qsa_k_buf[bk], 0, G * 128u * elem_b), net->output_dtypes[1], st.output_shapes[1]),
+        make_t(view_mem(keys, 0, G * 128u * elem_b), net->output_dtypes[1], st.output_shapes[1]),
     };
     return launch(net, ins, outs);
+  }
+
+  bool launch_qsa_group_bank(int s, int bk) {
+    return launch_qsa_group_batch(s, bk, pf_qsa_h_buf[bk], pf_qsa_k_buf[bk]);
+  }
+
+  // The first QSA block follows a dense 2048-token prefix. Without a snapshot
+  // restore the BF16 mixed states are already contiguous on device. Compress
+  // straight into the per-slot key archive, reusing the same RoPE across layers.
+  bool prepare_ion_qsa_history() {
+    const int rows = (length / kQsaGroup) * kQsaGroup;
+    if (qsa_groups_done >= rows / kQsaGroup) return true;
+    if (!has_batched_qsa || !use_cpu_rope || !qsa_group_is_bf16 || qsa_group_cs_is_bf16 ||
+        qsa_group_batch_len <= 0 || rows != kQsaBudget || rows % qsa_group_batch_len != 0 ||
+        rows > max_stage_win || ion_qsa_keys_cap < rows / kQsaGroup ||
+        hist_base != 0 || host_hist_synced != 0 || qsa_groups_done != 0) {
+      return ensure_host_hist_synced() && ensure_qsa_compressed_upto(length);
+    }
+    if (cos_hist.size() < size_t(rows) * kRopeDim || sin_hist.size() < size_t(rows) * kRopeDim) {
+      return false;
+    }
+    const size_t cs_bytes = size_t(qsa_group_batch_len) * kRopeDim * sizeof(float);
+    const size_t h_bytes = size_t(qsa_group_batch_len) * kHidden * 2;
+    const size_t k_bytes = size_t(qsa_group_batch_len / kQsaGroup) * 128 * 2;
+    for (int off = 0; off < rows; off += qsa_group_batch_len) {
+      std::memcpy(pf_qsa_cos_vaddr[0], cos_hist.data() + size_t(off) * kRopeDim, cs_bytes);
+      std::memcpy(pf_qsa_sin_vaddr[0], sin_hist.data() + size_t(off) * kRopeDim, cs_bytes);
+      cpu_dsb_sy();
+      for (int s = 0; s < kNumStages; ++s) {
+        auto hidden = view_mem(dev_mixed_hist[s], size_t(off) * kHidden * 2, h_bytes);
+        auto keys = view_mem(ion_qsa_keys[s], size_t(off / kQsaGroup) * 128 * 2, k_bytes);
+        if (!launch_qsa_group_batch(s, 0, hidden, keys)) return false;
+      }
+      // Ten ordered launches share the discarded query scratch and fit the 16-entry FIFO.
+      if (!sync_dev()) return false;
+    }
+    qsa_groups_done = ion_qsa_keys_synced = rows / kQsaGroup;
+    hist_base = host_hist_synced = rows;
+    cos_hist.erase(cos_hist.begin(), cos_hist.begin() + size_t(rows) * kRopeDim);
+    sin_hist.erase(sin_hist.begin(), sin_hist.begin() + size_t(rows) * kRopeDim);
+    // Only the incomplete group (up to three rows) can still need host staging.
+    return ensure_host_hist_synced();
   }
 
   // Run 2-stage batched qsa_group_{s} (Stage 1: N=256 tokens -> 256x4x128 queries on device + 64x128 keys)
@@ -8169,7 +8256,7 @@ struct FastEngine {
     }
     if (use_ion_qsa_pf) {
       if (qsa_groups_done < length / kQsaGroup) {
-        if (!ensure_host_hist_synced() || !ensure_qsa_compressed_upto(length)) return false;
+        if (!prepare_ion_qsa_history()) return false;
       }
       if (!ensure_ion_qsa_keys_synced()) return false;
     } else {
@@ -9002,7 +9089,7 @@ struct FastEngine {
     if (use_ion_fast) {
       // Compress any pending causal groups [qsa_groups_done .. pos/4) and sync into ION keys + tail buffer
       if (qsa_groups_done < pos / kQsaGroup) {
-        if (!ensure_host_hist_synced() || !ensure_qsa_compressed_upto(pos)) return false;
+        if (!prepare_ion_qsa_history()) return false;
       } else if (grp_row > 0 && (qsa_tail_valid_start != grp_start || qsa_tail_valid_rows < grp_row)) {
         if (!ensure_host_hist_synced()) return false;
       }
@@ -9300,6 +9387,9 @@ struct FastEngine {
         qsa_groups_done = grp_idx + 1;
         ion_qsa_keys_synced = qsa_groups_done;
         hist_base = qsa_groups_done * kQsaGroup;
+        // The whole group is in the key archive. As after batched prefill,
+        // no mixed rows remain to fetch from the bounded dense history.
+        host_hist_synced = hist_base;
         cos_hist.clear();
         sin_hist.clear();
         for (int s = 0; s < kNumStages; ++s) mixed_hist[s].clear();
