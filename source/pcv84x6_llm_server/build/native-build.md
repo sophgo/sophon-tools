@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.62 Qwen3-Embedding-0.6B 与 Valen-Decision-1.5-0.8B 四核静态多桶融合优化（cef1f2df，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`cef1f2dfe9256fff32053793ea62064888c02e7e` 的完整 `native/` 目录，
+子树为 `bb4fa810d385134ff1d7c3190803458dfd2c6405`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `6420ac542a8b9ae5e0807a8d23ef1456e2c4c93b3c7e09bfd81577f1be1bba14`（2235872 字节）。
+
+同步 MYS-3481（`cv84x6-llm-server` PR #175/#178、`tpu-mlir` PR #17）：新增 `native/include/embed_engine.h`、`app/engine/embed_fused.py`、`app/engine/valen_fused.py`，扩展 `native/src/net_engine.cpp`、`native/src/embed_engine.cpp`、`app/engine/aux_backend.py`（仅 `AuxEmbedBackend`）与 `app/engine/valen.py`，接入 `Qwen3-Embedding-0.6B` 四核静态多桶批处理（`seq32..2048`，`<=128` 原生 `batch=1/4/8`，合并替代旧 `seq2048`/`seq512`）与 `Valen-Decision-1.5-0.8B` 四核静态多桶融合（MIXED W8/BF16 + FP16→BF16 ViT）。完整保留全部 187 个既有 C API 导出符号并新增 5 个 `cv_fused_*` 入口（共 191 个 `llm_*`/`cv_*` 符号）；两份新 BModel 已原地原子替换 DFSS 并通过 `python3 -m dfss` 公网回下校验。宿主机原生 C++ 单测 2551/2551 + 显式 ASan/UBSan、Python `pytest` 及 EVB 10.42.0.63 同板 A/B 实测（Embedding 32-tok 单条 13.16 ms `21.93×`/`6.39×`、`batch=8` 222.96 条/s、FP32 最低余弦 0.999387；Valen 9 例中位提速 3.01×、ION 降 111.98 MiB、12/12 决策与 FP32/旧版全一致、384 MiB NaN 投毒逐位一致、HTTP E2E 200 与卸载归 `0 B`）全通过。
+
 ## v0.6.61 MiniCPM-V-4.7-35B-A3B 14 档 +256 窗口与 4 核 Split-K Decode FA 优化（9ce79574，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
