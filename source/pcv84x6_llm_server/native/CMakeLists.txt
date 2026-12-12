@@ -19,6 +19,7 @@ add_library(cv84x6_llm SHARED src/llm_engine.cpp src/c_api.cpp src/tokenizer.cpp
                           src/net_engine.cpp src/vl_engine.cpp
                           src/vl_embed_engine.cpp src/vl_embed_c_api.cpp src/qwen4_runtime.cpp
                           src/qwen4_fast_engine.cpp src/qwen35_fast_engine.cpp
+                          src/qwen36_moe_fast_engine.cpp
                           src/minicpmv47_fast_engine.cpp)
 target_compile_options(cv84x6_llm PRIVATE -Wall -Wextra)
 

@@ -163,6 +163,16 @@ def build_backend(
                 lib_path=lib_path,
                 dev_id=dev_id,
             )
+        from .qwen36.layout import volume_manifest as qwen36_volume_manifest
+        if qwen36_volume_manifest(model_path):
+            from .qwen36.backend import Qwen36MoeBackend
+            return Qwen36MoeBackend(
+                model_path,
+                model_id,
+                tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
+                lib_path=lib_path,
+                dev_id=dev_id,
+            )
         return NativeBackend(
             model_path,
             tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),

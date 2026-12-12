@@ -290,13 +290,14 @@ def test_catalog_lists_the_release_models(client):
     ]
     assert {m["context"] for m in chat} == {131072}
     chat_by_id = {m["id"]: m for m in chat}
-    assert chat_by_id["qwen3.6-35b-a3b-128k"]["md5"] == "76b3795892a6debc1159630c879ed05b", "the mask128 build (MYS-2588)"
+    assert chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]["md5"] == "24868e136512253f8d04e703db1713c6", "the fused4 Split-K build (MYS-3464)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True
         assert m["size_bytes"]
         if m["id"] in (
             "qwen4-35b-a3b-128k",
+            "qwen3.6-35b-a3b-128k",
             "huihui-qwen3.6-35b-a3b-128k-r10",
             "qwen3.5-9b-128k",
             "qwen3.5-4b-128k",
