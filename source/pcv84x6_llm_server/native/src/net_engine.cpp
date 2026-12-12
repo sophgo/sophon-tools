@@ -8,6 +8,11 @@
 // has exactly one network and its name is whatever the compiler chose.
 
 #include "net_engine.h"
+#include "embed_engine.h"
+#include <algorithm>
+#include <cmath>
+#include <map>
+#include <type_traits>
 
 #include "aux_common.h"
 #include "bmruntime_interface.h"
@@ -388,19 +393,22 @@ bool NetEngine::run(int stage, const float* const* in, float* const* out) {
     const bm_device_mem_t mem = e.in_mem(i);
     const long long n = Impl::elements(e.net->stages[stage].input_shapes[i]);
     const bm_data_type_t dt = e.net->input_dtypes[i];
+    // BMRT may align a device slot beyond the host tensor's byte length.
+    const int width = e.dtype_bytes(dt);
+    if (n <= 0 || n > bm_mem_get_device_size(mem) / width)
+      return e.fail("tensor exceeds its device allocation");
+    const auto bytes = static_cast<unsigned>(n * width);
     if (dt == BM_FLOAT32) {
-      if (bm_memcpy_s2d(e.handle, mem, const_cast<float*>(in[i])) != BM_SUCCESS) {
+      if (bm_memcpy_s2d_partial(e.handle, mem, const_cast<float*>(in[i]), bytes) != BM_SUCCESS) {
         return e.fail("copying input " + std::to_string(i) + " to the device failed");
       }
       continue;
     }
-    const int width = e.dtype_bytes(dt);
-    const size_t bytes = static_cast<size_t>(n) * static_cast<size_t>(width);
     if (e.host_in.size() < bytes) e.host_in.resize(bytes);
     for (long long k = 0; k < n; k++) {
       write_element(e.host_in.data(), k, in[i][k], dt);
     }
-    if (bm_memcpy_s2d(e.handle, mem, e.host_in.data()) != BM_SUCCESS) {
+    if (bm_memcpy_s2d_partial(e.handle, mem, e.host_in.data(), bytes) != BM_SUCCESS) {
       return e.fail("copying converted input " + std::to_string(i) + " failed");
     }
   }
@@ -418,15 +426,19 @@ bool NetEngine::run(int stage, const float* const* in, float* const* out) {
     const bm_device_mem_t mem = e.out_mem(i);
     const long long n = Impl::elements(e.net->stages[stage].output_shapes[i]);
     const bm_data_type_t dt = e.net->output_dtypes[i];
+    // BMRT may align a device slot beyond the host tensor's byte length.
+    const int width = e.dtype_bytes(dt);
+    if (n <= 0 || n > bm_mem_get_device_size(mem) / width)
+      return e.fail("tensor exceeds its device allocation");
+    const auto bytes = static_cast<unsigned>(n * width);
     if (dt == BM_FLOAT32) {
-      if (bm_memcpy_d2s(e.handle, out[i], mem) != BM_SUCCESS) {
+      if (bm_memcpy_d2s_partial(e.handle, out[i], mem, bytes) != BM_SUCCESS) {
         return e.fail("copying output " + std::to_string(i) + " back failed");
       }
       continue;
     }
-    const size_t bytes = static_cast<size_t>(n) * static_cast<size_t>(e.dtype_bytes(dt));
     if (e.host_out.size() < bytes) e.host_out.resize(bytes);
-    if (bm_memcpy_d2s(e.handle, e.host_out.data(), mem) != BM_SUCCESS) {
+    if (bm_memcpy_d2s_partial(e.handle, e.host_out.data(), mem, bytes) != BM_SUCCESS) {
       return e.fail("copying output " + std::to_string(i) + " back failed");
     }
     for (long long k = 0; k < n; k++) {
@@ -437,3 +449,469 @@ bool NetEngine::run(int stage, const float* const* in, float* const* out) {
 }
 
 }  // namespace cv84x6
+
+namespace cv84x6::aux {
+namespace {
+constexpr int kHidden = 1024;
+constexpr int kLimit = 2048;
+constexpr uint16_t kMasked = 0xc61c;  // BF16 -9984, same as rounded -10000
+
+void require(bool ok, const char* reason) {
+  if (!ok) throw std::invalid_argument(reason);
+}
+
+void device(bool ok, const char* reason) {
+  if (!ok) throw std::runtime_error(reason);
+}
+
+int bucket(int n, int minimum) {
+  require(n > 0 && n <= kLimit, "sequence length outside 1..2048");
+  while (minimum < n) minimum *= 2;
+  return minimum;
+}
+
+uint16_t bf16(float x) {
+  uint32_t u;
+  std::memcpy(&u, &x, 4);
+  return static_cast<uint16_t>((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+}
+
+struct Spec {
+  bm_data_type_t type;
+  std::vector<int> dims;
+  bool matches(bm_data_type_t dtype, const bm_shape_t& shape) const {
+    return type == dtype && shape.num_dims == static_cast<int>(dims.size()) &&
+           std::equal(dims.begin(), dims.end(), shape.dims);
+  }
+};
+
+// Resolve each graph's stages by shape. Their order in a combined file need
+// not match the compile order, or even the order in the next group.
+struct Graph {
+  const bm_net_info_t* net;
+  int stage;
+
+  void launch(void* rt, std::initializer_list<bm_device_mem_t> inputs,
+              bm_device_mem_t output) const {
+    bm_tensor_t in[10]{}, out{};
+    const auto& st = net->stages[stage];
+    require(static_cast<int>(inputs.size()) == net->input_num, "unexpected input count");
+    for (int i = 0; i < net->input_num; ++i)
+      bmrt_tensor_with_device(&in[i], inputs.begin()[i], net->input_dtypes[i], st.input_shapes[i]);
+    bmrt_tensor_with_device(&out, output, net->output_dtypes[0], st.output_shapes[0]);
+    device(bmrt_launch_tensor_ex(rt, net->name, in, net->input_num, &out, 1, true, false),
+           "fused graph launch failed");
+  }
+};
+
+Graph resolve(void* rt, const std::string& name, const std::vector<Spec>& inputs, Spec output) {
+  const auto* net = bmrt_get_network_info(rt, name.c_str());
+  if (net && net->addr_mode == ADDR_MODE_IO_TAG && !net->is_dynamic && net->output_num == 1 &&
+      net->input_num == static_cast<int>(inputs.size()) && net->input_num <= 10) {
+    for (int s = 0; s < net->stage_num; ++s) {
+      const auto& st = net->stages[s];
+      if (!output.matches(net->output_dtypes[0], st.output_shapes[0])) continue;
+      int i = 0;
+      while (i < net->input_num && inputs[i].matches(net->input_dtypes[i], st.input_shapes[i])) ++i;
+      if (i == net->input_num) return {net, s};
+    }
+  }
+  throw std::runtime_error("missing or incompatible fused stage: " + name);
+}
+
+struct Buffer {
+  bm_handle_t h = nullptr;
+  bm_device_mem_t mem{};
+  Buffer() = default;
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
+  ~Buffer() { if (h) bm_free_device(h, mem); }
+
+  void allocate(bm_handle_t handle, unsigned bytes) {
+    device(bm_malloc_device_byte_heap_mask(handle, &mem, 3, bytes) == BM_SUCCESS,
+           "fused I/O allocation failed");
+    h = handle;
+  }
+  void upload(const void* src, unsigned bytes) const {
+    require(src && bytes <= bm_mem_get_device_size(mem), "invalid upload");
+    device(bm_memcpy_s2d_partial(h, mem, const_cast<void*>(src), bytes) == BM_SUCCESS,
+           "fused input copy failed");
+  }
+  template<class T> void put(const std::vector<T>& data) const {
+    upload(data.data(), data.size() * sizeof(T));
+  }
+  bm_device_mem_t slice(unsigned offset, unsigned bytes) const {
+    const unsigned capacity = bm_mem_get_device_size(mem);
+    require(offset <= capacity && bytes <= capacity - offset, "invalid device slice");
+    return bm_mem_from_device(bm_mem_get_device_addr(mem) + offset, bytes);
+  }
+};
+
+using Key = std::pair<int, int>;
+
+struct Pipeline {
+  bm_handle_t handle;
+  void* rt;
+  Graph lookup;
+  std::map<Key, std::vector<Graph>> stages;
+  Buffer ids, hidden[2], cos_mem, sin_mem, mask;
+  std::vector<int32_t> input;
+  std::vector<uint16_t> cos_table, sin_table;
+
+  Pipeline(bm_handle_t h, void* runtime, bool valen)
+      : handle(h), rt(runtime),
+        lookup(resolve(rt, valen ? "valen_tokens" : "embed_tokens", {{BM_INT32, {1, kLimit}}},
+                       {BM_BFLOAT16, {1, kLimit, kHidden}})),
+        input(kLimit), cos_table(kLimit * 128), sin_table(kLimit * 128) {
+    for (int b : {1, 4, 8}) {
+      if (valen && b > 1) continue;
+      for (int n = valen ? 64 : 32; n <= (b == 1 ? kLimit : 128); n *= 2) {
+        Spec x{BM_BFLOAT16, {b, n, kHidden}};
+        Spec rope{BM_BFLOAT16, {1, b*n, 1, valen ? 64 : 128}};
+        Spec visibility{BM_BFLOAT16, {b, 1, n, n}};
+        std::vector<Spec> in{x, rope, rope, visibility};
+        if (valen)
+          in = {x, {BM_BFLOAT16, {1, 4, 6144}}, {BM_BFLOAT16, {1, 16, 128, 128}},
+                rope, rope, visibility, {BM_BFLOAT16, {32, 32}}, {BM_FLOAT32, {1, 1, 32, 32}},
+                {BM_BFLOAT16, {4, 1, 32, 32}}, {BM_FLOAT32, {1, 1, 32, 32}}};
+        const std::string prefix = valen ? "valen_group_" : "embed_b" + std::to_string(b) + "_";
+        for (int i = 0; i < (valen ? 6 : 4); ++i)
+          stages[{b,n}].push_back(resolve(rt, prefix + std::to_string(i), in, x));
+      }
+    }
+    ids.allocate(h, kLimit*4);
+    for (auto& buf : hidden) buf.allocate(h, kLimit*kHidden*2);
+    cos_mem.allocate(h, kLimit*128*2);
+    sin_mem.allocate(h, kLimit*128*2);
+    mask.allocate(h, kLimit*kLimit*2);
+    const int half = valen ? 32 : 64;
+    for (int i = 0; i < half; ++i) {
+      const float freq = 1.0 / std::pow(valen ? 1e7 : 1e6, double(i) / half);
+      for (int n = 0; n < kLimit; ++n) {
+        const int k = n * half * 2 + i;
+        cos_table[k] = cos_table[k+half] = bf16(std::cos(n * freq));
+        sin_table[k] = sin_table[k+half] = bf16(std::sin(n * freq));
+      }
+    }
+  }
+  ~Pipeline() { bm_thread_sync(handle); }
+
+  void gather() {
+    ids.put(input);
+    lookup.launch(rt, {ids.mem}, hidden[0].mem);
+    // A graph group reuses both the BMRT workspace and hardware message
+    // slots. Retire it before launching another group on the same cores.
+    sync();
+  }
+  void sync() { device(bm_thread_sync(handle) == BM_SUCCESS, "fused graph sync failed"); }
+};
+}  // namespace
+
+std::vector<Batch> plan_batches(const std::vector<int>& lengths) {
+  std::map<int, std::vector<int>> groups;
+  for (size_t i = 0; i < lengths.size(); ++i) groups[bucket(lengths[i], 32)].push_back(i);
+  std::vector<Batch> result;
+  for (const auto& [length, rows] : groups) {
+    for (auto it = rows.begin(); it != rows.end();) {
+      int n = 1;
+      if (length <= 128) n = rows.end()-it >= 8 ? 8 : rows.end()-it >= 4 ? 4 : 1;
+      result.push_back({length, {it, it+n}});
+      it += n;
+    }
+  }
+  return result;
+}
+
+std::vector<uint16_t> pad_visibility(const uint8_t* visible, int n, int length) {
+  require(visible && n > 0 && n <= length && length <= kLimit, "invalid attention mask");
+  std::vector<uint16_t> out(length * length, kMasked);
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < n; ++j)
+      if (visible[i*n+j]) out[i*length+j] = 0;
+  for (int i = n; i < length; ++i) out[i*length] = 0;
+  return out;
+}
+
+int rope_axis(int i) { return i % 3; }
+
+struct FusedEmbed::Impl : Pipeline {
+  Key cached{};
+  Impl(bm_handle_t h, void* rt) : Pipeline(h, rt, false) {}
+
+  void prepare(int b, int n) {
+    if (cached == Key{b,n}) return;
+    cached = {};
+    std::vector<uint16_t> m(b*n*n, kMasked), co(b*n*128), si(b*n*128);
+    for (int i = 0; i < b; ++i) {
+      std::copy_n(cos_table.begin(), n*128, co.begin()+i*n*128);
+      std::copy_n(sin_table.begin(), n*128, si.begin()+i*n*128);
+      for (int r = 0; r < n; ++r)
+        std::fill_n(m.begin()+(i*n+r)*n, r+1, 0);
+    }
+    cos_mem.put(co);
+    sin_mem.put(si);
+    mask.put(m);
+    cached = {b,n};
+  }
+};
+
+FusedEmbed::FusedEmbed(bm_handle_t h, void* rt) : impl_(new Impl(h, rt)) {}
+FusedEmbed::~FusedEmbed() = default;
+
+void FusedEmbed::forward(const int32_t* const* tokens, const int* lengths, int count,
+                         int dim, float* output) {
+  auto& p = *impl_;
+  require(tokens && lengths && output && count > 0 && count <= 65536 &&
+          dim > 0 && dim <= kHidden, "invalid embedding batch");
+  auto plan = plan_batches({lengths, lengths+count});
+  for (int i = 0; i < count; ++i) {
+    require(tokens[i], "null token row");
+    for (int j = 0; j < lengths[i]; ++j)
+      require(tokens[i][j] >= 0 && tokens[i][j] < 151669, "token outside embedding vocabulary");
+  }
+  for (const auto& batch : plan) {
+    int n = batch.length, b = batch.indices.size();
+    p.prepare(b, n);
+    std::fill(p.input.begin(), p.input.end(), 0);
+    for (int i = 0; i < b; ++i) {
+      int row = batch.indices[i];
+      std::copy_n(tokens[row], lengths[row], p.input.begin()+i*n);
+    }
+    p.gather();
+    int src = 0;
+    for (const Graph& g : p.stages.at({b,n})) {
+      g.launch(p.rt, {p.hidden[src].mem, p.cos_mem.mem, p.sin_mem.mem, p.mask.mem},
+               p.hidden[src^1].mem);
+      p.sync();
+      src ^= 1;
+    }
+    for (int i = 0; i < b; ++i) {
+      int row = batch.indices[i];
+      auto last = p.hidden[src].slice((i*n+lengths[row]-1)*kHidden*2, dim*2);
+      uint16_t data[kHidden];
+      device(bm_memcpy_d2s_partial(p.handle, data, last, dim*2) == BM_SUCCESS,
+             "last-token read failed");
+      for (int k = 0; k < dim; ++k) output[row*dim+k] = bf16_to_f32(data[k]);
+    }
+  }
+}
+
+namespace {
+struct Valen : Pipeline {
+  Buffer conv, rec, tri, lower, blocks, eye;
+  Buffer pixels, positions, indices, weights, padding;
+  std::map<int, Graph> vision;
+
+  Valen(bm_handle_t h, void* runtime) : Pipeline(h, runtime, true) {
+    for (int n : {256, 512, 1024, 1536, 2304}) {
+      vision.emplace(n, resolve(rt, "vit", {{BM_FLOAT32, {n, 1536}}, {BM_INT32, {n, 2}},
+                                            {BM_INT32, {n, 4}}, {BM_FLOAT32, {n, 4, 1}},
+                                            {BM_FLOAT32, {1, 1, n, n}}},
+                                {BM_BFLOAT16, {n/4, kHidden}}));
+    }
+    // Read-only initial state, including all tail rows, is defined even if
+    // this allocation reuses a page filled with NaNs by a previous process.
+    auto init = [h](Buffer& buf, const auto& data) {
+      buf.allocate(h, data.size() * sizeof(data[0]));
+      buf.put(data);
+    };
+    init(conv, std::vector<uint16_t>(4*6144));
+    init(rec, std::vector<uint16_t>(16*128*128));
+    std::vector<uint16_t> upper(1024), schur(4096);
+    std::vector<float> l(1024), identity(1024);
+    for (int r = 0; r < 32; ++r) {
+      identity[r*32+r] = 1;
+      for (int c = 0; c <= r; ++c) {
+        l[r*32+c] = 1;
+        upper[c*32+r] = bf16(1);
+        for (int s = 0; s < 4; ++s)
+          if (((r >> s) & 1) && (c >> s) == (r >> s)-1)
+            schur[s*1024+r*32+c] = bf16(1);
+      }
+    }
+    init(tri, upper);
+    init(lower, l);
+    init(blocks, schur);
+    init(eye, identity);
+    pixels.allocate(h, 2304 * 1536 * 4);
+    positions.allocate(h, 2304 * 2 * 4);
+    indices.allocate(h, 2304 * 4 * 4);
+    weights.allocate(h, 2304 * 4 * 4);
+    padding.allocate(h, 2304 * 2304 * 4);
+  }
+
+  void image(const CvFusedImage& im) {
+    auto it = vision.lower_bound(im.patches);
+    const int n = it->first;
+    // Native staging also avoids the SDK's rejection of large non-contiguous
+    // user pages. The valid patches alone participate in self-attention.
+    auto upload = [n, &im](Buffer& buf, const auto* src, int stride) {
+      using T = std::remove_cv_t<std::remove_reference_t<decltype(*src)>>;
+      if (im.patches == n) {
+        buf.upload(src, n * stride * sizeof(T));
+        return;
+      }
+      std::vector<T> tmp(n * stride);
+      std::copy_n(src, im.patches * stride, tmp.begin());
+      buf.put(tmp);
+    };
+    upload(pixels, im.pixels, 1536);
+    upload(positions, im.positions, 2);
+    upload(indices, im.indices, 4);
+    upload(weights, im.weights, 4);
+    std::vector<float> pad(n*n);
+    if (n != im.patches)
+      for (int i = 0; i < n; ++i)
+        std::fill(pad.begin()+i*n+im.patches, pad.begin()+(i+1)*n, -10000.0f);
+    padding.put(pad);
+    it->second.launch(rt, {pixels.mem, positions.mem, indices.mem, weights.mem, padding.mem},
+                      hidden[1].mem);
+    sync();
+    // Never write the padded ViT output across following text or the next image.
+    device(bm_memcpy_d2d_byte(handle, hidden[0].mem, im.offset*kHidden*2,
+                              hidden[1].mem, 0, im.patches/4*kHidden*2) == BM_SUCCESS,
+           "visual row copy failed");
+    sync();
+  }
+
+  void decide(const int32_t* tokens, int n, const int32_t* pos, const uint8_t* visible,
+              const CvFusedImage* images, int count, uint16_t* rows) {
+    const int length = bucket(n, 64);
+    require(tokens && pos && visible && rows && count >= 0 && count <= n &&
+            (!count || images), "invalid decision inputs");
+    int end = 0;
+    for (int i = 0; i < count; ++i) {
+      const auto& im = images[i];
+      require(im.patches > 0 && im.patches <= 2304 && im.patches%4 == 0 &&
+              im.offset >= end && im.offset <= n-im.patches/4 &&
+              im.pixels && im.positions && im.indices && im.weights, "invalid image span");
+      end = im.offset + im.patches/4;
+      for (int j = im.offset; j < end; ++j)
+        require(tokens[j] == 248056, "image does not cover image pad rows");
+      for (int j = 0; j < im.patches*4; ++j)
+        require(im.indices[j] >= 0 && im.indices[j] < 2304, "invalid vision index");
+      for (int j = 0; j < im.patches*2; ++j)
+        require(im.positions[j] >= 0 && im.positions[j] < 2304, "invalid vision position");
+    }
+    std::fill(input.begin(), input.end(), 0);
+    std::vector<uint16_t> co(length*64), si(length*64);
+    for (int i = 0; i < n; ++i) {
+      require(tokens[i] >= 0 && tokens[i] < 248320, "invalid decision token");
+      input[i] = tokens[i];
+      for (int j = 0; j < 32; ++j) {
+        const int position = pos[rope_axis(j)*n+i];
+        require(position >= 0 && position < kLimit, "invalid M-RoPE position");
+        co[i*64+j] = co[i*64+j+32] = cos_table[position*64+j];
+        si[i*64+j] = si[i*64+j+32] = sin_table[position*64+j];
+      }
+    }
+    cos_mem.put(co);
+    sin_mem.put(si);
+    mask.put(pad_visibility(visible, n, length));
+    gather();
+    for (int i = 0; i < count; ++i) image(images[i]);
+    int src = 0;
+    for (const Graph& g : stages.at({1,length})) {
+      g.launch(rt, {hidden[src].mem, conv.mem, rec.mem, cos_mem.mem, sin_mem.mem,
+                    mask.mem, tri.mem, lower.mem, blocks.mem, eye.mem}, hidden[src^1].mem);
+      sync();
+      src ^= 1;
+    }
+    device(bm_memcpy_d2s_partial(handle, rows, hidden[src].mem, n*kHidden*2) == BM_SUCCESS,
+           "decision read failed");
+  }
+};
+
+struct Session {
+  bm_handle_t h = nullptr;
+  void* rt = nullptr;
+  bool fault = false;
+  std::unique_ptr<FusedEmbed> embed;
+  std::unique_ptr<Valen> valen;
+  ~Session() {
+    if (h) bm_thread_sync(h);
+    embed.reset();
+    valen.reset();
+    if (rt) {
+      try { bmrt_destroy(rt); }
+      catch (...) { std::fprintf(stderr, "fused BMRT teardown failed\n"); }
+    }
+    if (h) bm_dev_free(h);
+  }
+};
+
+void set_message(const char** error, const char* msg) {
+  if (!error) return;
+  thread_local char buffer[512];
+  std::snprintf(buffer, sizeof(buffer), "%s", msg);
+  *error = buffer;
+}
+
+template<class Fn>
+int invoke(void* handle, const char** error, Fn fn) {
+  auto* session = static_cast<Session*>(handle);
+  try {
+    require(session && !session->fault, "invalid or faulted fused session");
+    fn(*session);
+    return 0;
+  } catch (const std::invalid_argument& ex) {
+    set_message(error, ex.what());
+    return -1;
+  } catch (const std::exception& ex) {
+    set_message(error, ex.what());
+  } catch (...) {
+    set_message(error, "unknown fused inference failure");
+  }
+  if (session) session->fault = true;
+  return -1;
+}
+}  // namespace
+}  // namespace cv84x6::aux
+
+extern "C" void* cv_fused_open(const char* path, int dev_id, int valen, const char** error) {
+  using namespace cv84x6::aux;
+  try {
+    require(path && *path, "missing model path");
+    auto session = std::make_unique<Session>();
+    device(bm_dev_request(&session->h, dev_id) == BM_SUCCESS, "cannot open device");
+    session->rt = bmrt_create(session->h);
+    device(session->rt, "cannot create BMRT");
+    bmrt_set_flags(session->rt, BM_RUNTIME_SHARE_MEM);
+    device(bmrt_load_bmodel(session->rt, path), "cannot load fused model");
+    if (valen) session->valen = std::make_unique<Valen>(session->h, session->rt);
+    else session->embed = std::make_unique<FusedEmbed>(session->h, session->rt);
+    return session.release();
+  } catch (const std::exception& ex) {
+    set_message(error, ex.what());
+  } catch (...) {
+    set_message(error, "fused load failed");
+  }
+  return nullptr;
+}
+
+extern "C" void cv_fused_close(void* handle) {
+  delete static_cast<cv84x6::aux::Session*>(handle);
+}
+
+extern "C" int cv_fused_fault(void* handle) {
+  return !handle || static_cast<cv84x6::aux::Session*>(handle)->fault;
+}
+
+extern "C" int cv_fused_embed(void* handle, const int32_t* const* ids, const int* lengths,
+                               int count, int dim, float* output, const char** error) {
+  using namespace cv84x6::aux;
+  return invoke(handle, error, [&](Session& session) {
+    require(session.embed != nullptr, "expected embedding model");
+    session.embed->forward(ids, lengths, count, dim, output);
+  });
+}
+
+extern "C" int cv_fused_decide(void* handle, const int32_t* ids, int n, const int32_t* pos,
+                                const uint8_t* visible, const CvFusedImage* images, int count,
+                                uint16_t* rows, const char** error) {
+  using namespace cv84x6::aux;
+  return invoke(handle, error, [&](Session& session) {
+    require(session.valen != nullptr, "expected Valen model");
+    session.valen->decide(ids, n, pos, visible, images, count, rows);
+  });
+}

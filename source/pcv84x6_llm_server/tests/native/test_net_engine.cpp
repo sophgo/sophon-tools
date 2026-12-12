@@ -16,6 +16,8 @@
 
 #include "fake_bm.h"
 #include "net_engine.h"
+#include "embed_engine.h"
+#include <stdexcept>
 
 #include <cmath>
 #include <cstdio>
@@ -69,8 +71,8 @@ void test_info_reports_the_graphs_tensors() {
   check(rec.input_dtype(0) == BM_FLOAT32, "rec input reports float32");
 
   // Out-of-range indices are -1, not a read past the array.
-  check(eng.input_dims(3, dims, 8) == -1, "an out-of-range input is refused");
-  check(eng.input_elements(3) == -1, "an out-of-range input has no element count");
+  check(rec.input_dims(3, dims, 8) == -1, "an out-of-range input is refused");
+  check(rec.input_elements(3) == -1, "an out-of-range input has no element count");
 }
 
 // -- 2: a multi-graph bmodel is refused ------------------------------------
@@ -277,9 +279,153 @@ void test_teardown_waits_for_an_in_flight_launch() {
         "the destructor synced before freeing (a launch could still be in flight)");
 }
 
+void test_fused_planner() {
+  using cv84x6::aux::plan_batches;
+  auto plan = plan_batches({17, 900, 20, 32, 1, 33, 34, 37, 56, 2, 7, 31, 32});
+  check(plan.size() == 3, "equal length buckets pack together");
+  if (plan.size() == 3) {
+    check(plan[0].length == 32 && plan[0].indices == std::vector<int>({0, 2, 3, 4, 9, 10, 11, 12}),
+          "eight short inputs retain their original output slots");
+    check(plan[1].length == 64 && plan[1].indices.size() == 4, "four independent 64-token rows");
+    check(plan[2].length == 1024 && plan[2].indices[0] == 1, "isolate long input");
+  }
+  check(plan_batches({32, 32, 32}).size() == 3, "no uninitialised row in partial batch");
+  check(plan_batches({128, 128, 128, 128, 128}).size() == 2, "batch four plus tail");
+  check(plan_batches({129, 129, 129, 129}).size() == 4, "long rows run singly");
+  for (int n : {1, 32, 64, 128, 256, 512, 1024, 2048}) {
+    auto single = plan_batches({n});
+    check(single.size() == 1 && single.front().length == std::max(n, 32),
+          "exact bucket boundary");
+  }
+  for (int n : {-1, 0, 2049}) {
+    bool failed = false;
+    try {
+      plan_batches({32, n});
+    } catch (const std::invalid_argument&) {
+      failed = true;
+    }
+    check(failed, "reject malformed input before launching");
+  }
+}
+
+void test_fused_masks() {
+  const uint8_t visible[] = {1, 1, 0, 1, 0, 1, 1, 0, 0};
+  auto m = cv84x6::aux::pad_visibility(visible, 3, 4);
+  check(m == std::vector<uint16_t>({0, 0, 0xc61c, 0xc61c, 0, 0xc61c, 0, 0xc61c,
+                                    0, 0xc61c, 0xc61c, 0xc61c, 0, 0xc61c, 0xc61c, 0xc61c}),
+        "bidirectional mask and padding, no fully masked row");
+  auto pos = cv84x6::aux::rope_axis;
+  check(pos(1) == 1 && pos(2) == 2 && pos(3) == 0 && pos(29) == 2 && pos(31) == 1,
+        "interleaved M-RoPE height and width boundaries");
+}
+
+void test_fused_rejects_incomplete_model() {
+  fake_bm::build_single_graph("embed_tokens", {1, 2048}, {1, 2048, 1024}, true, ADDR_MODE_IO_TAG);
+  const char* err = nullptr;
+  void* handle = cv_fused_open(kPath, 0, 0, &err);
+  check(!handle && err && *err, "malformed fused model must fail before any launch");
+  check(fake_bm::active_allocs.empty(), "bad graph leaves no device buffers");
+  cv_fused_close(handle);
+  check(cv_fused_embed(nullptr, nullptr, nullptr, 0, 0, nullptr, &err) < 0 && err,
+        "null batch handle does not cross the C boundary");
+}
+
+// Multi-stage fixture with reverse stage order. Every last token has a
+// different value, so selecting the padded row or sorting outputs is visible.
+void test_fused_packed_rows() {
+  using namespace fake_bm;
+  for (auto* net : nets) delete net;
+  nets.clear();
+  reset();
+  poison_alloc_u16 = 0x7fc0;
+  std::map<std::string, std::vector<bm_stage_info_t>> stages;
+  auto add = [&](std::string name, int b) {
+    auto* net = new FakeNet();
+    nets.push_back(net);
+    net->name = name;
+    if (b == 0) {
+      net->in_dt = {BM_INT32};
+      net->in_shape = {shape2(1, 2048)};
+      net->out_shape = {shape3(1, 2048, 1024)};
+    } else {
+      net->in_dt = {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16};
+      for (int s = b == 1 ? 2048 : 128; s >= 32; s /= 2) {
+        auto rope = shape4(1, b*s, 1, 128);
+        auto x = shape3(b, s, 1024);
+        net->in_shape.insert(net->in_shape.end(), {x, rope, rope, shape4(b, 1, s, s)});
+        net->out_shape.push_back(x);
+      }
+    }
+    net->out_dt = {BM_BFLOAT16};
+    auto& info = net->info;
+    info.name = net->name.c_str();
+    info.addr_mode = ADDR_MODE_IO_TAG;
+    info.input_num = net->in_dt.size();
+    info.output_num = 1;
+    info.input_dtypes = net->in_dt.data();
+    info.output_dtypes = net->out_dt.data();
+    info.stage_num = net->out_shape.size();
+    stages[name].resize(info.stage_num);
+    info.stages = stages[name].data();
+    for (int j = 0; j < info.stage_num; ++j) {
+      info.stages[j].input_shapes = net->in_shape.data() + j*info.input_num;
+      info.stages[j].output_shapes = net->out_shape.data() + j;
+    }
+  };
+  add("embed_tokens", 0);
+  for (int b : {1, 4, 8})
+    for (int i = 0; i < 4; ++i)
+      add("embed_b" + std::to_string(b) + "_" + std::to_string(i), b);
+
+  on_launch = [](const char*, const bm_tensor_t* input, int count, bm_tensor_t* out, int) {
+    auto* src = host_ptr(input[0].device_mem.u.device.device_addr);
+    auto* dst = static_cast<uint16_t*>(host_ptr(out[0].device_mem.u.device.device_addr));
+    if (count == 1) {
+      auto* ids = static_cast<int32_t*>(src);
+      for (int j = 0; j < 2048; ++j) dst[j*1024] = 0x3f80 + ids[j];
+    } else {
+      std::memcpy(dst, src, elements_of(out->shape)*2);
+    }
+  };
+  const char* err = nullptr;
+  void* model = cv_fused_open("model", 0, 0, &err);
+  check(model != nullptr, "accept the entire fused shape family");
+  if (model) {
+    std::vector<int32_t> ids(70);
+    const int32_t* rows[] = {ids.data(), ids.data(), ids.data(), ids.data(), ids.data()};
+    int lengths[] = {2, 70, 1, 32, 3};
+    float result[5]{};
+    for (int n : lengths) ids[n-1] = n;
+    ids[69] = 151669;
+    check(cv_fused_embed(model, rows, lengths, 5, 1, result, &err) < 0 &&
+          !cv_fused_fault(model) && launches.empty(), "validate even the last bucket before launch");
+    ids[69] = 70;
+    check(cv_fused_embed(model, rows, lengths, 5, 1, result, &err) == 0, "run two buckets");
+    for (int i = 0; i < 5; ++i)
+      check(result[i] == 1.f + lengths[i]/128.f, "scatter the final unpadded token in input order");
+    check(launches_of("embed_tokens") == 2 && launches_of("embed_b4_3") == 1 &&
+          launches_of("embed_b1_3") == 1, "four short rows and one 128-token stage");
+    check(!pending && !overlap_launches, "retire each group before submitting the next one");
+    fail_sync = true;
+    check(cv_fused_embed(model, rows, lengths, 5, 1, result, &err) < 0 &&
+          cv_fused_fault(model), "a failed fence makes further submissions unsafe");
+    const size_t before = launches.size();
+    check(cv_fused_embed(model, rows, lengths, 5, 1, result, &err) < 0 &&
+          launches.size() == before, "faulted session refuses a retry");
+    cv_fused_close(model);
+    check(!pending && active_allocs.empty(), "free all fused buffers after a failed fence");
+  }
+  reset();
+}
+
+
 }  // namespace
 
 int main() {
+  test_fused_packed_rows();
+  test_fused_planner();
+  test_fused_masks();
+  test_fused_rejects_incomplete_model();
   test_info_reports_the_graphs_tensors();
   test_a_multi_graph_bmodel_is_refused();
   test_f32_input_reaches_the_graph_and_output_returns();
@@ -290,6 +436,8 @@ int main() {
   test_an_empty_bmodel_is_refused();
   test_a_throwing_bmrt_destroy_does_not_escape_the_destructor();
   test_teardown_waits_for_an_in_flight_launch();
+  for (auto* n : fake_bm::nets) delete n;
+  fake_bm::nets.clear();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -71,3 +71,26 @@ class NetEngine {
 };
 
 }  // namespace cv84x6
+
+// Separate static multi-network interface. cv_net_* continues to accept only
+// one graph. Callers serialize access to each handle and own all host arrays.
+struct CvFusedImage {
+  int offset, patches;
+  const float* pixels;      // [patches, 1536]
+  const int32_t* positions; // [patches, 2]
+  const int32_t* indices;   // [patches, 4]
+  const float* weights;     // [patches, 4]
+};
+
+extern "C" {
+void* cv_fused_open(const char* path, int dev_id, int valen, const char** error);
+void cv_fused_close(void* handle);
+int cv_fused_fault(void* handle);
+// Output is row-major [count, dim], before L2 normalization.
+int cv_fused_embed(void* handle, const int32_t* const* tokens, const int* lengths,
+                   int count, int dim, float* output, const char** error);
+// positions is [3, n], visible is [n, n], rows receives n * 1024 BF16 words.
+int cv_fused_decide(void* handle, const int32_t* ids, int n, const int32_t* positions,
+                    const uint8_t* visible, const CvFusedImage* images, int image_count,
+                    uint16_t* rows, const char** error);
+}

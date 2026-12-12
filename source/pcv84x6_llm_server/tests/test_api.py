@@ -309,7 +309,7 @@ def test_catalog_lists_the_release_models(client):
 
     aux = {m["id"]: m for m in models if m.get("kind") != "chat"}
     assert set(aux) == {
-        "qwen3-embedding-0.6b", "qwen3-embedding-0.6b-seq512",
+        "qwen3-embedding-0.6b",
         "wemm-embedding-2b",
         "bge-reranker-v2-m3",
         "qwen3-asr-0.6b", "qwen3-asr-1.7b", "fireredasr2-aed", "ppocrv6-medium",
@@ -320,7 +320,6 @@ def test_catalog_lists_the_release_models(client):
         "valen-decision-1.5-0.8b",
     }
     assert aux["qwen3-embedding-0.6b"]["kind"] == "embedding"
-    assert aux["qwen3-embedding-0.6b-seq512"]["kind"] == "embedding"
     assert aux["bge-reranker-v2-m3"]["kind"] == "rerank"
     assert aux["qwen3-asr-0.6b"]["kind"] == "asr"
     assert aux["qwen3-asr-1.7b"]["kind"] == "asr"
@@ -347,25 +346,9 @@ def test_catalog_lists_the_release_models(client):
         "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel")
     assert embed["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b"
     assert embed["context"] == 2048, "the bmodel's SEQLEN, which is what /v1 refuses on"
-    assert embed["md5"] == "b68c2f784b8c93d82c35334d5451cac2"
-    # The optional short-text build (MYS-2706): same weights at seq512, its own
-    # download tag, and the **same** vector_family -- that field is what lets one
-    # knowledge base move between the two without a rebuild.
-    short = aux["qwen3-embedding-0.6b-seq512"]
-    assert short["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-    assert short["dfss"].endswith(
-        "qwen3-embedding-0.6b_bf16_seq512_bm1684x2_4core_static_20261108_045357.bmodel")
-    assert short["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b-seq512", (
-        "its own tag: repointing the seq2048 tag must not silently move a board "
-        "onto the shorter graph")
-    assert short["context"] == 512
-    assert short["md5"] == "864f09b7e7e2a37d420243d8be7a8346"
-    assert short["size_bytes"] == 1205460992
-    assert short["verified"] is True and short["prefix_cache"] is False
-    assert short["vector_family"] == embed["vector_family"] == "qwen3-embedding-0.6b"
-    assert "seq512" in short["title"] and "seq2048" in short["title"], (
-        "the card has to say both which档 it is and that the vectors interoperate")
-    assert "seq512" in embed["title"] or embed["context"] == 2048
+    assert embed["md5"] == "b9dd6076e38b630afb7b6c2a0f5c3e1b"
+    assert embed["size_bytes"] == 1240612864
+    assert embed["vector_family"] == "qwen3-embedding-0.6b"
     assert aux["bge-reranker-v2-m3"]["dfss"].startswith(
         "open@sophgo.com:/ext_model_information/LLM/LLM-TPU/")
     assert "dflag" not in aux["bge-reranker-v2-m3"]

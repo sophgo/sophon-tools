@@ -161,14 +161,14 @@ def test_the_sizes_and_addresses_are_the_verified_ones(client):
     row = {r["id"]: r for r in client.get("/api/catalog").json()["models"]}[MODEL_ID]
     files = {Path(f["dfss"]).name: f for f in row["files"]}
     assert set(files) == {BMODEL, "heads.npz", "tokenizer.json"}
-    assert files[BMODEL]["md5"] == "0f875663c912fc575b5358493cd19ab2"
-    assert files[BMODEL]["size_bytes"] == 1715707904
+    assert files[BMODEL]["md5"] == "d322fef9d5de30b2047a05e402466b34"
+    assert files[BMODEL]["size_bytes"] == 1532760064
     assert files["heads.npz"]["md5"] == "cf93a8b3f10b91f5a31321282bfc4149"
     assert files["heads.npz"]["size_bytes"] == 17927586
     assert files["tokenizer.json"]["md5"] == "4010c9c068169f29bca5d89c5d8e967c"
     assert files["tokenizer.json"]["size_bytes"] == 19989325
     # The whole set, which is what the disk check and the progress bar use.
-    assert row["size_bytes"] == 1715707904 + 17927586 + 19989325
+    assert row["size_bytes"] == 1532760064 + 17927586 + 19989325
     for item in row["files"]:
         assert item["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
 

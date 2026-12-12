@@ -527,50 +527,25 @@ CATALOG: list[dict] = [
     {
         "id": "qwen3-embedding-0.6b",
         "kind": "embedding",
-        "title": "Qwen3-Embedding-0.6B 文本向量 (bf16, seq2048, 1024 维)",
+        "title": "Qwen3-Embedding-0.6B 文本向量 (BF16 四核多桶融合, seq32–2048 + 批处理, 1024 维)",
         # 1024 dims, last-token pooling + L2, MRL truncation down to 32.
         #
-        # Our own build (tpu-mlir 1.30.2, bm1684x2 4core static), parameter-
-        # identical to the vendor's ext_model_information seq8192 file apart from
-        # -s 2048. A static graph runs its whole compiled length on every
-        # forward, so the compiled length *is* the per-text cost: 2811 ms at
-        # 8192, 291 ms at 2048 on `.157` (MYS-2696). Padding is masked, so the
-        # vectors are the same -- min cosine 0.99963 over 24 texts, 1..1932
-        # tokens -- which is why an existing knowledge base does not need a
-        # rebuild.
+        # 4-core static multi-bucket fused build (MYS-3481, tpu-mlir 1.30.2,
+        # addr_mode=2, host_mem=0) covering seq 32..2048 with native batch 1/4/8
+        # for <=128 tokens in a single weight-shared bmodel, replacing both the
+        # legacy seq2048 and seq512 single-bucket builds in place on DFSS.
+        # EVB 10.42.0.63 A/B: 32-tok single 13.16 ms (21.93x vs legacy seq2048,
+        # 6.39x vs legacy seq512), 32-tok batch=8 222.96 texts/s; min cosine
+        # 0.999387 >= 0.999 vs PyTorch FP32 across 7 lengths x 3 batches x 993
+        # MRL prefixes, so existing knowledge bases need no rebuild.
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel",
         "dflag": "cv84x6_llm_qwen3-embedding-0.6b",
-        "md5": "b68c2f784b8c93d82c35334d5451cac2",
-        "size_bytes": 1230409728,
+        "md5": "b9dd6076e38b630afb7b6c2a0f5c3e1b",
+        "size_bytes": 1240612864,
         "vision": False,
         "verified": True,
         "context": 2048,
-        "prefix_cache": False,
-        "vector_family": EMBED_FAMILY,
-    },
-    {
-        "id": "qwen3-embedding-0.6b-seq512",
-        "kind": "embedding",
-        "title": "Qwen3-Embedding-0.6B 文本向量 (bf16, seq512, 短文本, 与 seq2048 版向量互通)",
-        # The same weights at `-s 512`, so a shorter text costs 83 ms instead of
-        # 291 ms (MYS-2702, docs/research/aux-dynamic-seq.md §3). Padding is
-        # masked, so the vectors agree with the seq2048 build to 7 decimals --
-        # which is why `vector_family` exists: a library built with either build
-        # can be appended to and searched with the other.
-        #
-        # **Not a default.** It is not downloaded and not loaded unless an
-        # operator asks for it: the chat-shaped defaults must not silently move
-        # a deployment onto the shorter graph, where a 1000-character chunk goes
-        # through the split-and-pool path instead of one forward.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3-embedding-0.6b_bf16_seq512_bm1684x2_4core_static_20261108_045357.bmodel",
-        "dflag": "cv84x6_llm_qwen3-embedding-0.6b-seq512",
-        "md5": "864f09b7e7e2a37d420243d8be7a8346",
-        "size_bytes": 1205460992,
-        "vision": False,
-        "verified": True,
-        "context": 512,
         "prefix_cache": False,
         "vector_family": EMBED_FAMILY,
     },
@@ -787,15 +762,15 @@ CATALOG: list[dict] = [
     {
         "id": "valen-decision-1.5-0.8b",
         "kind": "decisions",
-        "title": "Valen-Decision-1.5-0.8B 决策模型 (bf16, seq2048, 视觉 + 决策头，不产生 token)",
+        "title": "Valen-Decision-1.5-0.8B 决策模型 (四核静态多桶融合 MIXED W8/BF16, seq2048, 视觉 + 决策头)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
         "files": [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
-                "md5": "0f875663c912fc575b5358493cd19ab2",
-                "size_bytes": 1715707904,
+                "md5": "d322fef9d5de30b2047a05e402466b34",
+                "size_bytes": 1532760064,
                 # No ``dflag``: this build is not published behind a download
                 # tag, so the fixed address *is* the current file. An entry
                 # without tags is deliberately never offered "有新版本" -- see
@@ -819,9 +794,8 @@ CATALOG: list[dict] = [
         "required_files": list(REQUIRED_FILES["valen-decision-1.5-0.8b"]),
         # The sums of the three files above, so the disk check and the console's
         # "已下载 / 总计" bar mean what they mean elsewhere. This is *not* the
-        # model's device footprint: loading it takes 1.6 GB of NPU plus a
-        # working buffer (mem_limit.AUX_WORKING_BYTES["decisions"]).
-        "size_bytes": 1715707904 + 17927586 + 19989325,
+        # model's device footprint: loading it takes ~1.92 GiB of NPU (MYS-3481).
+        "size_bytes": 1532760064 + 17927586 + 19989325,
         "vision": True,
         "verified": True,
         "context": 2048,
