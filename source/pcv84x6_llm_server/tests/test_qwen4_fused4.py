@@ -260,6 +260,81 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert info.supports_vision is True
 
 
+def test_huihui_qwen4_128k_catalog_entry_and_discover(tmp_path):
+    from app.core.downloader import (
+        HUIHUI_QWEN4_128K_ARTIFACTS,
+        HUIHUI_QWEN4_128K_ID,
+        HUIHUI_QWEN4_128K_PREFIX,
+        REQUIRED_FILES,
+        catalog_entry,
+        catalog_file_set,
+        catalog_files,
+        install_incomplete,
+    )
+    from app.core.models import discover_models
+
+    entry = catalog_entry(HUIHUI_QWEN4_128K_ID)
+    assert entry is not None
+    assert entry["kind"] == "chat"
+    assert entry["context"] == 131072
+    assert entry["vision"] is True
+    assert entry["verified"] is True
+    assert entry["prefix_cache"] is True
+    assert HUIHUI_QWEN4_128K_PREFIX == (
+        "open@sophgo.com:/tools/cv84x6_llm_server/huihui-qwen4-35b-a3b-128k/"
+    )
+    assert len(entry["files"]) == 10
+    assert entry["required_files"] == list(REQUIRED_FILES[HUIHUI_QWEN4_128K_ID])
+    assert {"ple_w4.bin", "embed_w8.bin", "ple_trans_v1.bin"} <= set(entry["required_files"])
+    file_set = catalog_file_set(entry)
+    assert len(file_set) == 10
+    assert [f["install_as"] for f in file_set] == [p for p, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS]
+    assert catalog_files(HUIHUI_QWEN4_128K_ID, entry["dfss"]) == file_set
+
+    model_dir = tmp_path / HUIHUI_QWEN4_128K_ID
+    cfg_dir = model_dir / "config"
+    cfg_dir.mkdir(parents=True)
+    bmodel_name = HUIHUI_QWEN4_128K_ARTIFACTS[0][0]
+    (model_dir / bmodel_name).write_bytes(b"stub")
+    (model_dir / "model-manifest.json").write_text(json.dumps({
+        "model": bmodel_name,
+        "capacity": 131072,
+        "tile": 1,
+        "grid": [16, 16],
+        "logits_slab": 62080,
+        "indexer": "tpu-qsa-fused4",
+        "stages": 10,
+        "windows": [64, 128, 512, 2304],
+        "network_count": 141,
+        "batched_prefill": True,
+        "shift_stage": True,
+        "prefill_lens": [4, 16, 64, 256, 512, 1024, 2048],
+        "ple_layout": "cpu_w4",
+        "ple_file": "ple_w4.bin",
+        "embed_layout": "cpu_w8",
+        "embed_file": "embed_w8.bin",
+        "rope_layout": "cpu",
+        "lm_head_argmax": True,
+    }))
+    (cfg_dir / "config.json").write_text(json.dumps(_sample_config()))
+    (cfg_dir / "generation_config.json").write_text("{}")
+    (cfg_dir / "preprocessor_config.json").write_text("{}")
+    (cfg_dir / "tokenizer_config.json").write_text("{}")
+    (cfg_dir / "tiktoken.model").write_bytes(b"tok")
+    (model_dir / "ple_w4.bin").write_bytes(b"ple")
+    (model_dir / "embed_w8.bin").write_bytes(b"emb")
+    assert install_incomplete(HUIHUI_QWEN4_128K_ID, model_dir) == ["ple_trans_v1.bin"]
+    (model_dir / "ple_trans_v1.bin").write_bytes(b"tr")
+    assert install_incomplete(HUIHUI_QWEN4_128K_ID, model_dir) == []
+
+    info, = discover_models(tmp_path)
+    assert info.model_id == HUIHUI_QWEN4_128K_ID
+    assert info.qwen4_volume is True
+    assert info.has_config is True
+    assert info.context_length == 131072
+    assert info.supports_vision is True
+
+
 def test_qwen4_cpu_ple_51_net_inventory_and_memory_plan(tmp_path, monkeypatch):
     from app.core.mem_limit import estimate_static_bytes
     from app.core.models import discover_models

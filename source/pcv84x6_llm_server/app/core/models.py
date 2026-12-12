@@ -19,6 +19,7 @@ from . import huihui_memory, procs
 from .downloader import (
     HUIHUI_ARTIFACTS,
     HUIHUI_ID,
+    HUIHUI_QWEN4_128K_ID,
     MINICPMV47_128K_ID,
     QWEN35_4B_128K_ID,
     QWEN35_9B_128K_ID,
@@ -3226,7 +3227,7 @@ class ModelManager:
         """
         model_id = info.model_id
         if (
-            model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID)
+            model_id in (HUIHUI_ID, QWEN4_128K_ID, HUIHUI_QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID)
             or (model_id == QWEN36_128K_ID and info.qwen36_volume)
         ):
             if self.check_catalog_bundle is None:
