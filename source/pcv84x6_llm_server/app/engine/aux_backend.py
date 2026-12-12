@@ -192,7 +192,10 @@ class AuxEmbedBackend:
                  lib_path: str | None = None, dev_id: int = 0,
                  max_queue: int = 16) -> None:
         self._model_id = model_id
-        self._engine = EmbedEngine(model_path, lib_path or _default_lib_path(), dev_id)
+        from .embed_fused import BatchEngine, has_graph
+
+        engine = BatchEngine if has_graph(model_path, "embed_tokens") else EmbedEngine
+        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id)
         try:
             self._tok = AuxTokenizer(config_dir, self._engine.seq_len)
         except BaseException:
@@ -240,6 +243,8 @@ class AuxEmbedBackend:
         return vectors, [len(ids) for ids in encoded]
 
     def _forward_all(self, encoded: list[list[int]], dimensions: int | None):
+        if hasattr(self._engine, "forward_batch"):
+            return self._engine.forward_batch(encoded, dimensions)
         return [self._engine.forward(ids, dimensions) for ids in encoded]
 
     async def close(self) -> None:

@@ -1,26 +1,12 @@
 """Valen-Decision on the NPU: one forward in, typed answers out.
 
-This is the service's wrapper around the executor MYS-3180 validated on the
-board (``tools/valen/``). It deliberately does not reimplement anything: the
-request compiler, the ``bbox_blocks`` mask, the padded M-RoPE and the two
-decision heads are the *same files* the 10184 cross-check ran, imported from
-``tools/valen``. Re-deriving them here would mean the service answers with a
-third implementation of the prompt layout, which is exactly the class of bug
-the acceptance rounds kept finding.
+The dynamic and static runners share the request compiler, bbox_blocks mask,
+M-RoPE indices, checkpoint heads and public answer format from tools/valen.
+The static runner additionally preallocates image inputs and regresses only
+the highest-scoring box. See valen_fused.py for the shape contract.
 
-What this module adds is the three things a service needs and a script does
-not:
-
-* **a loaded engine** that outlives one request (``llm_engine_load`` maps the
-  1.6 GB bmodel once; a per-request load would be 2 s of every request);
-* **serialisation**, because there is one NPU and a Valen forward is one
-  forward: requests queue in front of it like every other auxiliary engine;
-* **the model's own facts** -- context length, hidden width, vit patch budget --
-  read off the loaded graphs rather than hard-coded, so a rebuilt bmodel cannot
-  silently disagree with the code.
-
-The arithmetic itself is ``tools/valen/run_valen.py``'s ``ValenRunner``; see
-``docs/valen-decision.md`` for why the mask and the padding are what they are.
+One loaded engine lives for the lifetime of a worker. The auxiliary gate
+serializes requests and limits the number queued behind a running prefill.
 """
 
 from __future__ import annotations
@@ -163,6 +149,22 @@ class ValenEngine:
         self.heads = valen_heads.load(str(heads_file))
         self.heads_file = heads_file
         self.lib = runner.bind(lib_path)
+        from .embed_fused import has_graph
+
+        self._fused = None
+        if has_graph(model_path, "valen_tokens"):
+            from .valen_fused import FusedValen
+
+            self.tokenizer = self._load_tokenizer(tokenizer_file)
+            begin = time.monotonic()
+            self._fused = FusedValen(self.lib, model_path, dev_id, self.tokenizer,
+                                     self.heads, valen_request, runner, MIN_PIXELS, MAX_PIXELS)
+            self.valen = self._fused
+            self.load_seconds = time.monotonic() - begin
+            # These limits are checked against all graph signatures at open.
+            self.hidden, self.context_length = 1024, 2048
+            self.vocab, self.vit_patches = VOCAB_SIZE, DEFAULT_VIT_PATCHES
+            return
         _bind_engine_facts(self.lib)
         # Before the load: capture_rows reads this once, statically, and a
         # prefill without it returns no rows at all.
@@ -204,10 +206,14 @@ class ValenEngine:
 
     @property
     def fault(self) -> bool:
+        if self._fused is not None:
+            return self._fused.fault
         return bool(self.lib.llm_engine_fault(self.engine))
 
     def close(self) -> None:
-        if getattr(self, "engine", None):
+        if getattr(self, "_fused", None) is not None:
+            self._fused.close()
+        elif getattr(self, "engine", None):
             self.lib.llm_engine_free(self.engine)
             self.engine = None
 

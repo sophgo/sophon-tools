@@ -56,6 +56,27 @@ OTHER_BMODEL = "qwen3-embedding-1.5b_bf16"
 RERANK_BMODEL = "bge-reranker-v2-m3_bf16"
 
 
+@pytest.fixture(autouse=True)
+def _sibling_catalogue_entry(monkeypatch):
+    """MYS-3481 folded seq512 into the single multi-bucket qwen3-embedding-0.6b
+    catalogue entry; inject a synthetic sibling entry sharing the same
+    ``vector_family`` so the cross-build KB interoperability contract remains
+    covered end to end.
+    """
+    from app.core import downloader as dl
+
+    if dl.catalog_entry(SHORT_ID) is None:
+        sibling = {
+            "id": SHORT_ID,
+            "kind": "embedding",
+            "title": "synthetic seq512 sibling",
+            "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/synthetic_seq512.bmodel",
+            "context": 512,
+            "vector_family": LONG_ID,
+        }
+        monkeypatch.setattr(dl, "CATALOG", [*dl.CATALOG, sibling])
+
+
 def make_model(root: Path, name: str, bmodel: str, context: str) -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)

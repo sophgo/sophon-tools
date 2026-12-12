@@ -626,25 +626,15 @@ def test_a_tag_the_index_does_not_know_is_not_a_verdict(tmp_path):
     assert update_status(entry, directory, flags) is None
 
 
-# -- the seq512 short-text档 is a second entry, not an update to the first ---
-def test_the_two_embedding_builds_have_separate_tags(tmp_path):
-    """Repointing one tag must not move a board onto the other build.
-
-    The seq512 档 (MYS-2706) is *optional*, and the failure this guards against
-    is specific: sharing the seq2048 tag would make every board that presses
-    "有新版本" silently swap its embedding model for the shorter graph, which
-    turns every 1000-character chunk into a split-and-pool. Two tags, two
-    entries, and neither is an update of the other.
+# -- an unrelated sibling tag is never treated as an update to qwen3-embedding --
+def test_embedding_tag_ignores_unrelated_sibling_tag(tmp_path):
+    """MYS-3481 merged seq512 into the single multi-bucket qwen3-embedding-0.6b
+    entry; an unrelated seq512 tag still present in a DFSS flag index must not
+    trigger an update for qwen3-embedding-0.6b.
     """
     long_entry = _entry("qwen3-embedding-0.6b")
-    short_entry = _entry("qwen3-embedding-0.6b-seq512")
     assert long_entry["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b"
-    assert short_entry["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b-seq512"
-    assert long_entry["dflag"] != short_entry["dflag"]
 
-    # A board holding the seq2048 build, with the index naming exactly that file
-    # for its own tag, is up to date -- the seq512 tag is not consulted at all
-    # (``update_status`` reads the entry's own tags only).
     directory = _installed(tmp_path, long_entry["id"],
                            "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel")
     flags = DfssFlags()
@@ -652,14 +642,14 @@ def test_the_two_embedding_builds_have_separate_tags(tmp_path):
         long_entry["dflag"]:
             "tools/cv84x6_llm_server/"
             "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel",
-        short_entry["dflag"]:
+        "cv84x6_llm_qwen3-embedding-0.6b-seq512":
             "tools/cv84x6_llm_server/"
             "qwen3-embedding-0.6b_bf16_seq512_bm1684x2_4core_static_20261108_045357.bmodel",
     }
     status = update_status(long_entry, directory, flags)
     assert status is not None
     assert status["update_available"] is False, (
-        "the sibling build must not read as an update")
+        "an unrelated sibling tag must not read as an update")
     assert "seq512" not in (status["latest_file"] or "")
 
 

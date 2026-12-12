@@ -20,6 +20,7 @@
 // sequence dimensions from the real token count.
 
 #include "aux_engine.h"
+#include "embed_engine.h"
 
 #include "bmruntime_interface.h"
 #include "bmlib_runtime.h"
@@ -27,6 +28,7 @@
 
 #include <cstring>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,8 @@ struct EmbedEngine::Impl {
   const bm_net_info_t* net_embed = nullptr;
   std::vector<const bm_net_info_t*> net_blocks;
   bm_device_mem_t dev_buffer{};
+  std::unique_ptr<aux::FusedEmbed> fused;
+  bool fault = false;
   bool has_dev_buffer = false;
 
   int seq_len = 0;
@@ -124,6 +128,7 @@ EmbedEngine::EmbedEngine() : impl_(new Impl()) {}
 
 EmbedEngine::~EmbedEngine() {
   if (!impl_) return;
+  impl_->fused.reset();
   if (impl_->has_dev_buffer && impl_->handle) {
     bm_free_device(impl_->handle, impl_->dev_buffer);
   }
@@ -148,6 +153,19 @@ bool EmbedEngine::load(const std::string& model_path, int dev_id) {
     return e.fail("bmrt_load_bmodel failed (wrong chip or corrupt file?)");
   }
 
+  for (int i = 0; i < bmrt_get_network_number(e.bmrt); ++i) {
+    const char* name = bmrt_get_network_name(e.bmrt, i);
+    if (name && std::strcmp(name, "embed_tokens") == 0) {
+      try {
+        e.fused = std::make_unique<aux::FusedEmbed>(e.handle, e.bmrt);
+        e.seq_len = 2048;
+        e.hidden_size = 1024;
+        return true;
+      } catch (const std::exception& ex) {
+        return e.fail(ex.what());
+      }
+    }
+  }
   e.net_embed = bmrt_get_network_info(e.bmrt, "embedding");
   if (!e.net_embed) return e.fail("bmodel has no 'embedding' graph");
   e.seq_len = e.net_embed->stages[0].input_shapes[0].dims[1];
@@ -206,6 +224,19 @@ bool EmbedEngine::forward(const int32_t* tokens, int n, int dim, float* out) {
   if (n <= 0) return e.fail("forward: empty input");
   if (n > e.seq_len) return e.fail("forward: input longer than SEQLEN");
   if (dim <= 0 || dim > e.hidden_size) return e.fail("forward: bad dim");
+
+  if (!tokens || !out || e.fault) return e.fail("invalid or faulted embedding request");
+  if (e.fused) {
+    try {
+      e.fused->forward(&tokens, &n, 1, dim, out);
+      return true;
+    } catch (const std::invalid_argument& ex) {
+      return e.fail(ex.what());
+    } catch (const std::exception& ex) {
+      e.fault = true;
+      return e.fail(ex.what());
+    }
+  }
 
   // Positions are 0..n-1; the rest of the buffer is ZEROED, which is what the
   // reference does implicitly (`std::vector<int> position_id(SEQLEN, 0)`).
