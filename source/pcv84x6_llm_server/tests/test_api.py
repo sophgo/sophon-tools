@@ -279,6 +279,7 @@ def test_catalog_lists_the_release_models(client):
     chat = [m for m in models if m.get("kind") == "chat"]
     assert [m["id"] for m in chat] == [
         "qwen4-35b-a3b-128k",
+        "huihui-qwen4-35b-a3b-128k",
         "qwen3.6-35b-a3b-128k",
         "huihui-qwen3.6-35b-a3b-128k-r10",
         # MYS-2754: the dense sizes. They exist for the boards that cannot give a
@@ -297,6 +298,7 @@ def test_catalog_lists_the_release_models(client):
         assert m["size_bytes"]
         if m["id"] in (
             "qwen4-35b-a3b-128k",
+            "huihui-qwen4-35b-a3b-128k",
             "qwen3.6-35b-a3b-128k",
             "huihui-qwen3.6-35b-a3b-128k-r10",
             "qwen3.5-9b-128k",

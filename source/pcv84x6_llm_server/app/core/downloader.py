@@ -207,6 +207,33 @@ QWEN4_128K_ARTIFACTS = (
      7_334, "81bbb432d1a7708fc38eb273a14a5c78"),
 )
 
+HUIHUI_QWEN4_128K_ID = "huihui-qwen4-35b-a3b-128k"
+HUIHUI_QWEN4_128K_PREFIX = (
+    f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_QWEN4_128K_ID}/"
+)
+HUIHUI_QWEN4_128K_ARTIFACTS = (
+    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_qsa.bmodel",
+     19_079_708_672, "4061bb3fa228edc897350c03be25eb44"),
+    ("ple_w4.bin",
+     10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
+    ("embed_w8.bin",
+     516_505_664, "479ee01feea20028d4b3e2e79209588d"),
+    ("ple_trans_v1.bin",
+     11_959_744, "17f36938842e4a1c15975646cb38845b"),
+    ("model-manifest.json",
+     2_824, "5dbefa5fecb9639dea17d10f00e1bd9c"),
+    ("config/config.json",
+     3_831, "26ec0111195549914e65e7157cadc425"),
+    ("config/generation_config.json",
+     201, "6fd4e50913d37ccb06f93946aafe57f3"),
+    ("config/preprocessor_config.json",
+     476, "8c363c14c9da5fc25477ae0bf89d5c5d"),
+    ("config/tiktoken.model",
+     4_827_458, "905ca683887a9c8350078b739b0eddb2"),
+    ("config/tokenizer_config.json",
+     8_645, "9e2a651a956032e4cbfd3bbdc076c4d7"),
+)
+
 HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
 HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
 # Fixed DFSS paths for the r10.2 release. Config paths are relative to the model.
@@ -400,6 +427,7 @@ MINICPMV47_128K_ARTIFACTS = (
 #: two cannot disagree about where a file lands.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
+    HUIHUI_QWEN4_128K_ID: tuple(path for path, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
     QWEN36_128K_ID: tuple(path for path, _, _ in QWEN36_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
     QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
@@ -438,6 +466,29 @@ CATALOG: list[dict] = [
         ],
         "required_files": list(REQUIRED_FILES[QWEN4_128K_ID]),
         "size_bytes": sum(size for _, size, _ in QWEN4_128K_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 131072,
+        "prefix_cache": True,
+    },
+    {
+        "id": HUIHUI_QWEN4_128K_ID,
+        "kind": "chat",
+        "title": "Huihui-Qwen4-35B-A3B Abliterated 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
+        # huihui-ai/Huihui-Qwen4-35B-A3B-abliterated (MYS-3486, rev ab982bc9):
+        # 141-net 4-core static fused Tier-2 QSA + CPU PLE W4 + eMMC 2G
+        # (`ple_trans_v1.bin` bundled for default speculative PLE prefetch).
+        # 10160 (64 GB): 39.58 tok/s DDR short, 37.28 tok/s eMMC 2G, 30.42-31.16
+        # tok/s 4K-64K QSA, 29.62 tok/s 120K, 672-681 tok/s 2K-40K prefill,
+        # 12/12 384 MiB NaN-poisoned NIAH, min layer FP32 cosine 0.999667.
+        "dfss": HUIHUI_QWEN4_128K_PREFIX + HUIHUI_QWEN4_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": HUIHUI_QWEN4_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in HUIHUI_QWEN4_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[HUIHUI_QWEN4_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,
