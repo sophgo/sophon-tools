@@ -1,7 +1,7 @@
 """Whole-page PaddleOCR-VL: PP-DocLayout-M -> per-region task prompt -> Markdown.
 
 This is ``mode: "vl"`` of ``/v1/ocr``. A page image goes in; one Markdown page
-comes out, where every region was recognised by PaddleOCR-VL-1.5 with the
+comes out, where every region was recognised by PaddleOCR-VL-1.8 with the
 instruction PaddleX's own pipeline gives that region's class, and a table's
 content is **HTML with its merged cells restored**.
 
@@ -633,10 +633,10 @@ async def run_vl_page(ocr_client, vl_client, image_b64: str, req_id: str) -> dic
 def require_vl_model(request) -> str:
     """The loaded ``ocr_vl`` model a ``vl`` page will use, or a 409 saying which.
 
-    A page needs **two** models: the OCR model's layout detector (PP-DocLayout-M)
-    and PaddleOCR-VL-1.5 itself. They are two workers because the two bmodels
+    A page needs **two** models: the OCR model's layout detector (PP-DocLayoutV4)
+    and PaddleOCR-VL-1.8 itself. They are two workers because the two bmodels
     cannot share a process (``docs/ocr-vl.md`` §6.1), and the VLM is not in
-    ``AUX_KINDS`` -- it is 3.3 GB resident and an operator loads it deliberately,
+    ``AUX_KINDS`` -- an operator loads it deliberately,
     so it is refused rather than auto-loaded.
 
     Raising here rather than in the API keeps the message beside the reason and
@@ -650,8 +650,8 @@ def require_vl_model(request) -> str:
     if info is None:
         raise HTTPException(
             status_code=409,
-            detail='mode="vl" 需要两个模型同时加载：版面模型 PP-DocLayout-M（随 OCR 模型提供）'
-                   "和 PaddleOCR-VL-1.5。现在 PaddleOCR-VL-1.5 没有加载，请在控制台的"
+            detail='mode="vl" 需要两个模型同时加载：版面模型 PP-DocLayoutV4（随 OCR 模型提供）'
+                   "和 PaddleOCR-VL-1.8。现在 PaddleOCR-VL-1.8 没有加载，请在控制台的"
                    "「模型」页加载它；如果只想用版面 + PP-OCR（表格不还原结构），"
                    '可以改用 mode="layout"')
     return info.model_id
@@ -980,7 +980,7 @@ async def recognise_page(
             text = placeholder
         else:
             try:
-                crop = _group_crop(bgr, boxes, head.get("merge_aligns"))
+                crop = _group_crop(bgr, boxes, head.get("merge_aligns"), members)
                 reply = await recognise(crop, task)
                 text = normalize_content(str(reply.get("text") or ""), label)
                 timing = reply.get("timings") or {}
@@ -1033,9 +1033,16 @@ async def recognise_page(
     )
 
 
-def _group_crop(bgr, boxes: Sequence[list[int]], aligns):
+def _group_crop(bgr, boxes: Sequence[list[int]], aligns, members=None):
     """The pixels one group's recognition sees: one crop, or the merged stack."""
-    crops = [bgr[y1:y2, x1:x2] for x1, y1, x2, y2 in boxes]
+    crops = []
+    for i, (x1, y1, x2, y2) in enumerate(boxes):
+        quad = members[i].get("quad") if members else None
+        crop = None
+        if quad is not None:
+            from .ocr_ppocr import crop_quad
+            crop = crop_quad(bgr, quad)
+        crops.append(bgr[y1:y2, x1:x2] if crop is None else crop)
     if len(crops) == 1:
         return crops[0]
     return _merge_crop(crops, list(aligns or []))

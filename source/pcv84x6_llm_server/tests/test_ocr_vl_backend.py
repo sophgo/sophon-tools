@@ -34,7 +34,7 @@ import pytest
 from app.engine import paddle_vl as vl
 
 ROOT = Path(__file__).resolve().parent.parent
-CONFIG = ROOT / "model-config" / "paddleocr_vl_1_5"
+CONFIG = ROOT / "model-config" / "paddleocr_vl_1_8"
 TEMPLATE = CONFIG / "chat_template.jinja"
 GOLDEN = ROOT / "tests" / "data" / "ocr" / "tokenizer_golden_paddleocr_vl.json"
 IMG = ROOT / "tests" / "data" / "ocr" / "img"
@@ -171,7 +171,7 @@ def test_the_cpp_tokenizer_matches_the_reference_on_this_model(checker: Path):
     *this* tokenizer rather than of Qwen's.
     """
     if not _have_tokenizer():
-        pytest.skip("model-config/paddleocr_vl_1_5/tokenizer.json is not present")
+        pytest.skip("model-config/paddleocr_vl_1_8/tokenizer.json is not present")
     assert GOLDEN.is_file(), "the PaddleOCR-VL tokenizer golden is missing"
     proc = subprocess.run([str(checker), str(CONFIG / "tokenizer.json"), str(GOLDEN)],
                           capture_output=True, text=True)
@@ -203,7 +203,7 @@ def test_the_prompt_ids_are_the_ones_the_alignment_used(prompt):
     """
     tokenizers = pytest.importorskip("tokenizers")
     if not _have_tokenizer():
-        pytest.skip("model-config/paddleocr_vl_1_5/tokenizer.json is not present")
+        pytest.skip("model-config/paddleocr_vl_1_8/tokenizer.json is not present")
     tok = tokenizers.Tokenizer.from_file(str(CONFIG / "tokenizer.json"))
 
     text, images = vl.render_prompt(_messages([
@@ -230,7 +230,7 @@ def test_the_serviced_tokenizer_expands_one_placeholder_to_784_rows():
     """
     tokenizers = pytest.importorskip("tokenizers")
     if not _have_tokenizer():
-        pytest.skip("model-config/paddleocr_vl_1_5/tokenizer.json is not present")
+        pytest.skip("model-config/paddleocr_vl_1_8/tokenizer.json is not present")
     tok = tokenizers.Tokenizer.from_file(str(CONFIG / "tokenizer.json"))
     text, _ = vl.render_prompt(_messages([
         {"type": "image_url", "image_url": {"url": _IMAGE_URL}},

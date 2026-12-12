@@ -1,7 +1,7 @@
 {
  "generated_by": "tools/gen_tokenizer_golden_paddleocr_vl.py",
  "tokenizers_version": "0.22.2",
- "tokenizer_json": "model-config/paddleocr_vl_1_5/tokenizer.json",
+ "tokenizer_json": "model-config/paddleocr_vl_1_8/tokenizer.json",
  "specials": {
   "<|IMAGE_PLACEHOLDER|>": 100295,
   "<|IMAGE_START|>": 101305,

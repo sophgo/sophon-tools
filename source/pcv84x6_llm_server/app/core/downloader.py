@@ -646,7 +646,7 @@ CATALOG: list[dict] = [
     {
         "id": "ppocrv6-medium",
         "kind": "ocr",
-        "title": "PP-OCRv6 medium 文字识别 (f16, det 736 + rec 320/640/1600 + 版面 M)",
+        "title": "PP-OCRv6 medium 文字识别 (四核 F16 det 736 + 12 档批处理 rec 320/640/1600 + 四核 BF16 版面 PP-DocLayoutV4)",
         # ``dfss`` on a set entry is its **first** file, not the whole model.
         # Two callers read it that way on purpose: the console's catalogue card
         # enables its download button when ``dfss`` is present (and posts only
@@ -655,85 +655,61 @@ CATALOG: list[dict] = [
         # ``catalog_files`` -- so neither of those paths can download a
         # fragment by accident.
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel",
+                "ppocrv6-medium-det_f16_736_4core.bmodel",
         "files": [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-det",
-                "md5": "eb8e897f3ef318f9e829007f7287ea20",
-                "size_bytes": 74915840,
+                        "ppocrv6-medium-det_f16_736_4core.bmodel",
+                "dflag": "cv84x6_llm_ppocrv6-medium-det-4core",
+                "md5": "692e7ef79400d54147fd0c3551f92f43",
+                "size_bytes": 41873408,
             },
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-rec_f16_48x320_bm1684x2_static_20261103.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-rec-320",
-                "md5": "2fb497f3d76ea80f0b1148a677895173",
-                "size_bytes": 50884608,
+                        "ppocrv6-medium-rec.bmodel",
+                "dflag": "cv84x6_llm_ppocrv6-medium-rec-batched",
+                "md5": "578e3dcecb434a500e5f20be2070c7c9",
+                "size_bytes": 338169856,
+            },
+            # PP-DocLayoutV4 (MYS-3483, replaces PP-DocLayout-M): 4-core BF16
+            # encoder + decoder with quad perspective rectification and D²RO
+            # reading order.
+            {
+                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
+                        "ppdoclayout-v4-encoder.bmodel",
+                "dflag": "cv84x6_llm_ppdoclayout-v4-encoder",
+                "md5": "08f926f5277edead33acbf239a26a074",
+                "size_bytes": 65974272,
             },
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-rec-640",
-                "md5": "d7f29a1f60a29d16fcd4be9fd0739b1a",
-                "size_bytes": 46067712,
-            },
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-rec-1600",
-                "md5": "66820946777c7c01dc8a0ea105439995",
-                "size_bytes": 51089408,
-            },
-            # The layout segmenter, added for `mode: "layout"`. PP-DocLayout-M,
-            # not -S: S classifies a table as `image`, which is exactly the
-            # region the layout mode exists to report (docs/ocr-structure.md §2).
-            #
-            # The name follows this catalogue's own convention (our build, our
-            # ``_f16_<side>_bm1684x2_static_<date>`` shape) rather than the
-            # compiler's internal ``dlM_...``: every other entry here names the
-            # model, the precision, the input side and the chip, and a reader
-            # deciding whether to re-download should not have to decode ``dlM``.
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppdoclayout-m_f16_640_bm1684x2_static_20261104.bmodel",
-                "dflag": "cv84x6_llm_ppdoclayout-m",
-                "md5": "9a898e57059f616380e48904c74eab48",
-                "size_bytes": 18214912,
+                        "ppdoclayout-v4-decoder.bmodel",
+                "dflag": "cv84x6_llm_ppdoclayout-v4-decoder",
+                "md5": "25d2fe16712805f41b02e2aa35738e8e",
+                "size_bytes": 24076288,
             },
         ],
-        # The sums of the five files above, so `size_bytes` keeps its meaning
+        # The sums of the four files above, so `size_bytes` keeps its meaning
         # for the disk check and the console's "已下载 / 总计" bar.
-        "size_bytes": 74915840 + 50884608 + 46067712 + 51089408 + 18214912,
+        "size_bytes": 41873408 + 338169856 + 65974272 + 24076288,
         "vision": False,
         "verified": True,
         "context": 736,
         "prefix_cache": False,
     },
-    # PaddleOCR-VL-1.5: a chat-shaped OCR model, not an auxiliary one. It is a
-    # 2.27 GB bmodel that takes ~3.3 GB of NPU memory and ~7 s to map, so it is
-    # loaded and unloaded by hand like a 35B -- see ``models.AUX_KINDS``.
-    #
-    # `kind: "ocr_vl"` rather than `chat` is what keeps it out of the agents'
-    # model menu and off the knowledge base's answer stage (it answers the same
-    # /v1/chat/completions, but it only knows how to read one image). The file
-    # name carries the facts the rest of the service reads off it: `paddleocr-vl`
-    # gives the kind, `seq2048` the context.
+    # PaddleOCR-VL-1.8 (MYS-3483, replaces PaddleOCR-VL-1.5): 4-core static
+    # mixed-precision build (W8BF16 ViT/prefill + W4BF16 sym g64 decode & TPU
+    # ArgMax head, 3 vision buckets 448/560/784, 7 decode windows 512..2048).
+    # Maps ~1.93 GiB NPU memory; loaded and unloaded by hand like a chat model.
     {
-        "id": "paddleocr-vl-1.5",
+        "id": "paddleocr-vl-1.8",
         "kind": "ocr_vl",
-        "title": "PaddleOCR-VL-1.5 文档识别 (bf16, seq2048, vit 784, 输出 OTSL)",
-        # Straight from dfss's tag index. ``md5`` is the digest of the file that
-        # tag currently resolves to, so an update that swaps the file under the
-        # same tag is caught by the downloader rather than half-installed.
+        "title": "PaddleOCR-VL-1.8 文档识别 (四核混合精度 W8-ViT/PF + W4-Dec, seq2048, 视觉 448/560/784, 输出 OTSL)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "paddleocr-vl-1.5_bf16_seq2048_bm1684x2_4core_static_20261103.bmodel",
-        "dflag": "cv84x6_llm_paddleocr-vl-1.5",
-        "md5": "db604d464924b9a7d87a77924cb432cc",
-        "size_bytes": 2268594176,
-        # The model takes an image; the flag is what ``/v1/models`` and the
-        # console's card read. Read off the bmodel's graphs on the board (the
-        # vit graph is there), not guessed from the name.
+                "paddleocr-vl-1.8_w4bf16_seq2048_bm1684x2_4core_static.bmodel",
+        "dflag": "cv84x6_llm_paddleocr-vl-1.8",
+        "md5": "0c33a29eae21ac990497011cbe8ede68",
+        "size_bytes": 1465069568,
         "vision": True,
         "verified": True,
         "context": 2048,

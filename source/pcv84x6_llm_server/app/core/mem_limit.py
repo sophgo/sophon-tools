@@ -248,6 +248,14 @@ def estimate_static_bytes(info) -> int:
         plan = qwen4_external_memory_plan(paths[0])
         if plan and plan["ion_extra_bytes"] > 0:
             base += int(plan["ion_extra_bytes"])
+    # Batched 12-stage PP-OCRv6 rec (3 widths x 4 batches, 4-core) allocates its
+    # largest batch=16 shared compute workspace at worker load (~2.20-2.31 GiB
+    # measured on EVB vs ~457 MiB reported by bmrt_get_bmodel_info). Reserve the
+    # measured workspace delta so admission never under-budgets multi-model loads.
+    if getattr(info, "kind", "") == "ocr" and any(
+        p.name == "ppocrv6-medium-rec.bmodel" for p in paths
+    ):
+        base += 1900 * 1024 * 1024
     return base
 
 

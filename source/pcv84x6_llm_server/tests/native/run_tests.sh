@@ -122,3 +122,11 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
   -o "$out/test_qwen36_moe_fast_engine" -lpthread
 
 "$out/test_qwen36_moe_fast_engine"
+
+# OCR static-stage routing and KV boundaries.
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/vl_engine.cpp" "$here/fake_bm.cpp" "$here/test_ocr_vl.cpp" \
+  -o "$out/test_ocr_vl" -lpthread
+
+"$out/test_ocr_vl"
