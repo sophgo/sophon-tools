@@ -22,6 +22,7 @@ from .downloader import (
     MINICPMV47_128K_ID,
     QWEN35_4B_128K_ID,
     QWEN35_9B_128K_ID,
+    QWEN36_128K_ID,
     QWEN4_128K_ID,
     catalog_entry,
     missing_required,
@@ -310,6 +311,7 @@ class ModelInfo:
     vector_family: str = ""
     qwen4_volume: bool = False
     qwen35_volume: bool = False
+    qwen36_volume: bool = False
     minicpmv47_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
     # from the loaded worker, since it depends on the bmodel's lm_head.
@@ -627,6 +629,7 @@ def discover_models(root: Path) -> list[ModelInfo]:
                     primary = sorted(ocr_names)[0]
         from ..engine.qwen4.layout import volume_manifest
         from ..engine.qwen35.layout import volume_manifest as qwen35_volume_manifest
+        from ..engine.qwen36.layout import volume_manifest as qwen36_volume_manifest
         try:
             qwen4 = volume_manifest(primary)
         except (OSError, ValueError, AttributeError):
@@ -637,7 +640,11 @@ def discover_models(root: Path) -> list[ModelInfo]:
         except (OSError, ValueError, AttributeError):
             qwen35 = None
         try:
-            mc47 = None if (qwen4 or qwen35) else mc47_manifest(primary)
+            qwen36 = None if (qwen4 or qwen35) else qwen36_volume_manifest(primary)
+        except (OSError, ValueError, AttributeError):
+            qwen36 = None
+        try:
+            mc47 = None if (qwen4 or qwen35 or qwen36) else mc47_manifest(primary)
         except (OSError, ValueError, AttributeError):
             mc47 = None
         meta = read_bmodel_meta(primary)
@@ -657,6 +664,18 @@ def discover_models(root: Path) -> list[ModelInfo]:
             meta.update(
                 context_length=int(qwen35["capacity"]),
                 supports_vision=bool(qwen35.get("has_vit")),
+            )
+        elif qwen36:
+            from ..engine.qwen36.layout import external_weight_files as qwen36_external_weight_files
+            ext_ok = all(p.is_file() for p in qwen36_external_weight_files(qwen36, primary.parent))
+            has_config = (
+                (primary.parent / "config/tokenizer.json").is_file()
+                and (primary.parent / "config/config.json").is_file()
+                and ext_ok
+            )
+            meta.update(
+                context_length=int(qwen36["capacity"]),
+                supports_vision=bool(qwen36.get("has_vit")),
             )
         elif mc47:
             from ..engine.minicpmv47.layout import external_weight_files as mc47_ext_files
@@ -683,8 +702,9 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 has_config=has_config,
                 qwen4_volume=bool(qwen4),
                 qwen35_volume=bool(qwen35),
+                qwen36_volume=bool(qwen36),
                 minicpmv47_volume=bool(mc47),
-                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(mc47)),
+                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(qwen36) or bool(mc47)),
                 context_length=meta["context_length"],
                 supports_vision=meta["supports_vision"],
                 # The catalogue says which builds share a vector space; any other
@@ -1017,7 +1037,7 @@ class ModelManager:
         """
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
-        if info.qwen4_volume or info.qwen35_volume or info.minicpmv47_volume or (own / marker).exists():
+        if info.qwen4_volume or info.qwen35_volume or info.qwen36_volume or info.minicpmv47_volume or (own / marker).exists():
             return own
         if info.kind == "asr" and (
             is_firered_asr2(info.model_id)
@@ -1067,11 +1087,13 @@ class ModelManager:
                 if (
                     old.qwen4_volume != new.qwen4_volume
                     or old.qwen35_volume != new.qwen35_volume
+                    or old.qwen36_volume != new.qwen36_volume
                     or old.minicpmv47_volume != new.minicpmv47_volume
                 ) and not old.loaded:
                     old.supports_sampling = new.supports_sampling
                 old.qwen4_volume = new.qwen4_volume
                 old.qwen35_volume = new.qwen35_volume
+                old.qwen36_volume = new.qwen36_volume
                 old.minicpmv47_volume = new.minicpmv47_volume
                 old.kind = new.kind
                 old.context_length = new.context_length
@@ -3201,7 +3223,10 @@ class ModelManager:
         Caller holds the lock.
         """
         model_id = info.model_id
-        if model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID):
+        if (
+            model_id in (HUIHUI_ID, QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID)
+            or (model_id == QWEN36_128K_ID and info.qwen36_volume)
+        ):
             if self.check_catalog_bundle is None:
                 missing, invalid = missing_required(model_id, Path(info.path)), []
             else:
@@ -3245,6 +3270,20 @@ class ModelManager:
                         q35_plan["mode"],
                         self.static_bytes(info) / 2**20,
                         q35_plan["host_bytes"] / 2**20,
+                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
+                    )
+            elif info.qwen36_volume and info.bmodel_files:
+                from ..engine.qwen36.layout import qwen36_external_memory_plan
+                q36_plan = qwen36_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
+                if q36_plan is not None:
+                    host_need += int(q36_plan["host_bytes"])
+                    logger.info(
+                        "Qwen3.6 MoE fused4 admission %s: embed_mem=%s est_ion=%.1f MiB "
+                        "host_weights=%.1f MiB avail_host=%s",
+                        model_id,
+                        q36_plan["mode"],
+                        self.static_bytes(info) / 2**20,
+                        q36_plan["host_bytes"] / 2**20,
                         f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
                     )
             elif info.minicpmv47_volume and info.bmodel_files:

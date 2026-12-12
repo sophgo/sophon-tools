@@ -292,6 +292,31 @@ QWEN35_4B_128K_ARTIFACTS = (
      19_989_343, "8439b77c1caca73b57280e363c83b334"),
 )
 
+QWEN36_128K_ID = "qwen3.6-35b-a3b-128k"
+QWEN36_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN36_128K_ID}/"
+QWEN36_128K_ARTIFACTS = (
+    ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
+     19_210_383_360, "24868e136512253f8d04e703db1713c6"),
+    ("embed_w8.bin",
+     516_505_664, "537e6b60620eb440f70f532f29d1b831"),
+    ("model-manifest.json",
+     3_736, "b94a66461084af68553ebe162aa730bc"),
+    ("config/config.json",
+     16_544, "fa2db2122d9c6212f399e8f04ce544d4"),
+    ("config/generation_config.json",
+     213, "f6aa7cef0237338ae6ca61241465ab85"),
+    ("config/preprocessor_config.json",
+     443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
+    ("config/processor_config.json",
+     1_191, "0c49ac5889183510aa4a1ad947d302f8"),
+    ("config/chat_template.jinja",
+     7_764, "52b6d51ae5b203cb67e64b648494dad2"),
+    ("config/tokenizer_config.json",
+     1_139, "521eb6311f10b85de948df27524495fe"),
+    ("config/tokenizer.json",
+     19_989_343, "8439b77c1caca73b57280e363c83b334"),
+)
+
 MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
 MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
 MINICPMV47_128K_ARTIFACTS = (
@@ -332,6 +357,7 @@ MINICPMV47_128K_ARTIFACTS = (
 #: two cannot disagree about where a file lands.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
+    QWEN36_128K_ID: tuple(path for path, _, _ in QWEN36_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
     QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
     QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
@@ -372,22 +398,18 @@ CATALOG: list[dict] = [
         "prefix_cache": True,
     },
     {
-        "id": "qwen3.6-35b-a3b-128k",
+        "id": QWEN36_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.6-35B-A3B 长上下文 128k (int4, seq131072, history, 4core)",
-        # The longest context that loads: 22.8 GB of 23.75 GB NPU. Concurrency
-        # is limited by the ~1 GB left for parked sessions + prefix cache.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_bm1684x2_4core_history_dynamic_20261025_051759.bmodel",
+        "title": "Qwen3.6-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Split-K FA, 视觉)",
+        "dfss": QWEN36_128K_PREFIX + QWEN36_128K_ARTIFACTS[0][0],
         "dflag": "cv84x6_llm_qwen3.6-35b-a3b-128k",
-        # Since 2026-11-04 this dfss path serves the mask128 build (tpu-mlir
-        # MASK_SIZE 64 -> 128, MYS-2588), swapped in under the same file name:
-        # on the same board and service it cut cold-prefill time by 24/36/49/55%
-        # at 16k/32k/64k/96k, kept short prompts and decode speed unchanged, and
-        # matched the old build token for token (MYS-2592). Older releases do
-        # not check a single-file entry's md5, so the swap is invisible to them.
-        "md5": "76b3795892a6debc1159630c879ed05b",
-        "size_bytes": 20681019392,
+        "files": [
+            {"dfss": QWEN36_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN36_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN36_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN36_128K_ARTIFACTS),
         "vision": True,
         "verified": True,
         "context": 131072,
