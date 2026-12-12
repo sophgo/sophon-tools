@@ -1,24 +1,23 @@
 # CV84X6 离线 LLM 推理服务
 
-在 CV84X6（8×Cortex-A55 + Sophon NPU）上运行的**完全离线** LLM 推理服务：OpenAI 兼容 API +
-Web 管理页 + VLM 图片输入 + 多会话并发 + 多模型/agent 进程管理。推理走自研的纯 bmrt C++ 引擎
-（`native/`，不依赖 sail），数据流对齐 sophon-demo 官方 `sample/Qwen3_5/python/qwen3_5.py`。
+在 CV84X6（8×Cortex-A55 + Sophon NPU）上运行的**完全离线**多模型推理服务：OpenAI 兼容 API +
+Web 管理页 + VLM 图片输入 + 多会话并发 + 多模型/Agent 进程管理。推理走自研纯 bmrt C++ 四核静态融合引擎
+（`native/`，不依赖 sail / torch / torchaudio），内置分词、音频前端与图像预处理。
 
-- 模型：`Qwen3.5/3.6-35B-A3B`，32k 与 128k 两档上下文（四份自编译 bmodel，见下表）
-- 板上只需要一个 Python 3.10 解释器：分词、图片解码与预处理都在引擎库里，不装 numpy/torch
-- 每个模型一个 worker 进程，进程内多会话按时间片轮转；每模型并发硬上限 3，新装默认 2
+- **模型覆盖**：官方 DFSS 目录已支持 **17 款**四核优化模型，覆盖对话/VLM、文本与图文向量、重排序、语音转写、文档 OCR/版面识别与视觉决策 6 大类（详表见下文）
+- **轻量零外部 ML 依赖**：板上只需系统 Python 3.10 与 `libsophon`，不安装 torch/sail
+- **进程隔离与并发**：每个模型独立 worker 进程，对话模型支持 O10 零拷贝多槽并发与前缀缓存；默认单模型并发上限 3，支持多辅助模型同板共存
 
 设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)，面向使用者的完整说明在服务内的「文档」页。
-
-Qwen4-35B-A3B 候选的隔离部署、运行库和跨轮验收见[设备接入说明](docs/qwen4.md)。
+Qwen4-35B-A3B 的部署、运行库与架构说明见[设备接入说明](docs/qwen4.md)。
 
 ## 安装（arm64 deb）
 
 ```bash
-sudo apt install ./cv84x6-llm-server_0.6.41_arm64.deb
+sudo apt install ./cv84x6-llm-server_0.6.67_arm64.deb
 ```
 
-一条命令完成解包、Python 检查、数据目录初始化、systemd enable 与启动。包内自带 Web 依赖与引擎库，
+一条命令完成解包、Python 检查、数据目录初始化、systemd enable 与启动。包内自带 Web 依赖与统一引擎库，
 依赖只用板上已有的系统包，**不联网**；`libsophon` 是厂商运行时，postinst 会检查并明确提示。
 
 | 操作 | 命令 | 数据 |
@@ -34,17 +33,7 @@ sudo apt install ./cv84x6-llm-server_0.6.41_arm64.deb
 
 ## 首次使用
 
-浏览器打开 `http://<板子IP>:8000`（默认管理密码 `admin`，请立即修改）→「模型」页一键下载或放入模型
-→ 加载 →「API Key」页创建密钥。模型放在 `<数据目录>/models/<名字>/*.bmodel`。
-
-| 模型 | 上下文 | md5 |
-|---|---|---|
-| Qwen3.6-35B-A3B 128k（mask128 优化版） | 131072 | `76b3795892a6debc1159630c879ed05b` |
-| Huihui Qwen3.6-35B-A3B r10.2（无 MTP，带视觉） | 131072 | `0b33e5f4d03a0861effc7521b497695a` |
-
-在 28,000 MiB NPU 堆上使用 Huihui 时，先在「设置」将每模型并发数设为 1，再从「模型」页下载并加载。
-目录会同时安装 10 个配套配置文件。使用随包原生库和已验证的 libsophon 0.4.16 时，单并发默认上限为
-25,920 MiB，另需 1,024 MiB 安全预留及其他模型已承诺的空间。
+浏览器打开 `http://<板子IP>:8000`（默认管理密码 `admin`，请立即修改）→「模型」页一键下载官方 DFSS 模型（自动校验 MD5 与配套文件）→ 加载 →「API Key」页创建密钥。手工放置模型时放在 `<数据目录>/models/<模型目录>/*.bmodel`。
 
 「Agent」页可一键安装、配置、启停、重置、卸载 **PicoClaw / opencode / OpenClaw**，支持离线安装，
 也可经本服务同源代理（`/agents/<id>/`）内嵌或外开。三个 agent 的端口、内存与默认配置见服务内「文档」页。
@@ -52,6 +41,63 @@ sudo apt install ./cv84x6-llm-server_0.6.41_arm64.deb
 「推理记录」页保存每次推理的完整现场（请求、参数、输出、耗时、结束原因），成功 / 流式中断 / 异常
 各一条，可导出 NDJSON 或按条数/天数自动清理。记录里是客户对话明文，位置、字段语义与隐私说明见
 [`docs/inference-records.md`](docs/inference-records.md)。
+
+## 模型支持与实测性能
+
+以下均为 **CV84X6（4 核 NPU，libsophon + 统一四核融合引擎，v0.6.67 目录）** 单路冷/稳态实机实测数据（测试设备：64 GB EVB 与 32 GB 10152；所有生产模型均满足 `host mem size = 0`、384 MiB NaN 投毒门禁与卸载 ION 归 `0 B`）。
+
+### 1. 对话与多模态大模型（`chat`，`/v1/chat/completions`）
+
+全部支持 **128K 上下文、视觉多模态输入、多槽并发与前缀缓存**（`prefix_cache`）。
+
+| 模型 ID | 架构与量化 | 短文 Decode | 长文 Decode (64K / 120K) | Prefill 吞吐 (2K / 8K) | 静态 / 峰值 ION | 推荐内存与说明 |
+|---|---|---:|---:|---:|---:|---|
+| `qwen4-35b-a3b-128k` | MoE W4BF16 + CPU PLE W4 + Tier-2 QSA | **39.7 tok/s**（eMMC 2G `37.1`） | **30.0 / 29.4 tok/s**（4K `30.8`） | **677 / 664 tok/s**（40K `663`） | 20.2 / 22.8 GiB（32 GB 回退 `19.3 GiB`） | 64 GB 全 DDR；32 GB 可启用 eMMC 2G 缓存 |
+| `huihui-qwen4-35b-a3b-128k` | Abliterated MoE W4BF16 + CPU PLE W4 + Tier-2 QSA | **39.6 tok/s**（eMMC 2G `37.3`） | **30.4 / 29.6 tok/s**（4K `31.2`） | **681 / 675 tok/s**（40K `674`） | 20.2 / 22.8 GiB | 同上，默认附带 `ple_trans_v1.bin` 优化 eMMC 预读 |
+| `qwen3.6-35b-a3b-128k` | MoE W4BF16 + Even/Odd Split-K FA | **47.7 tok/s** | **29.4 tok/s**（64K） | **752–764 tok/s**（2K–8K） | 20.1 / 21.4 GiB | 32 GB / 64 GB 单模型主力 |
+| `huihui-qwen3.6-35b-a3b-128k-r10` | Abliterated MoE W4BF16 + Split-K FA | **48.0 tok/s** | **29.5 tok/s**（64K） | **769 / 767 tok/s**（4K `775`） | 20.1 / 21.4 GiB | 32 GB / 64 GB 单槽实测通过，较旧版直省 3+ GiB |
+| `minicpm-v-4.7-35b-a3b` | MoE W4BF16 + Split-K FA + SigLIP 4x/16x | **47.9 tok/s** | **29.5 tok/s**（64K；32K `36.2`） | **787–803 tok/s**（4K 峰值） | 19.8 / 21.1 GiB | 32 GB / 64 GB 多模态视觉主力 |
+| `qwen3.5-9b-128k` | Dense AutoRound INT4 + W8 `lm_head` | **22.7 tok/s** | **15.7 tok/s**（64K；16K `20.5`） | **1002 / 972 tok/s**（4K `993`） | 6.87 / 8.87 GiB | 32 GB / 64 GB，可与多款辅助模型同板共存 |
+| `qwen3.5-4b-128k` | Dense AutoRound INT4 + W8 `lm_head` | **39.5 tok/s** | **22.1 tok/s**（64K；16K `33.1`） | **1399 / 1347 tok/s**（4K `1389`） | 4.34 / 6.34 GiB | 32 GB 轻量首选（9B + 4B 同载仅 `11.21 GiB`） |
+
+> 注：以上为 `10160`（64 GB）或 `10152`（32 GB）单流实测；`qwen4` 与 `huihui-qwen4` 的 10.56 GB `ple_w4.bin` 默认驻留 Host RAM（64 GB）或 eMMC 2 GiB 缓存（32 GB），不占用 NPU ION。
+
+### 2. 向量模型（`embedding`，`/v1/embeddings`）
+
+| 模型 ID | 模态 / 量化 / 维度 | 短文本单条 | 批处理 / 长文与图文实测 | 加载 ION | FP32 精度对拍 |
+|---|---|---:|---|---:|---|
+| `qwen3-embedding-0.6b` | 纯文本 · BF16 · MRL 1024 维（`seq32–2048`） | **13.16 ms**（32 tok） | 32 tok `batch=8`：**222.96 条/s**（原生 1/4/8 批） | ~1.17 GiB | 最低余弦 **0.999387**（993 维 MRL） |
+| `wemm-embedding-omni-0.9b` | 图文多模态 · F16 · MRL 1024 维（`seq2048`） | **24.62 ms**（9 tok，`40.6/s`） | 1705 tok `411.13 ms`；256² 图文 **63.68 ms**（`15.7/s`）；587 tok 全图 `409.54 ms` | 1.73 GiB | 最低余弦 **0.999837**（65/65 维 MRL） |
+| `wemm-embedding-omni-3b` | 图文多模态 · W8BF16 · MRL 2048 维（`seq2048`） | **33.32 ms**（9 tok，`30.0/s`） | 1705 tok `586.31 ms`；256² 图文 **91.92 ms**（`10.9/s`）；587 tok 全图 `645.77 ms` | 2.67 GiB | 最低余弦 **0.999151**（78/78 维 MRL） |
+
+### 3. 重排序模型（`rerank`，`/v1/rerank`）
+
+| 模型 ID | 规格与量化 | 单条延迟 | 批处理吞吐 | 加载 ION | 精度对拍 |
+|---|---|---:|---|---:|---|
+| `qwen3-reranker-0.6b` | BF16 四核多桶批处理 + 裁切 2 行 `yes/no` 头（`seq4096`） | **20.29 ms**（`49.29 pairs/s`） | `batch=4`：**78.84 pairs/s**；`batch=8`：**104.60 pairs/s** | 1.46 GiB | vs FP32 `Kendall τ-b = 1.0`、`nDCG@4 = 1.0`（最大分差 `0.0043`） |
+
+### 4. 语音转写模型（`asr`，`/v1/audio/transcriptions`）
+
+均采用纯 NumPy 稀疏梅尔离线前端（零 torch/torchaudio/kaldiio），四核共享权重多桶。
+
+| 模型 ID | 规格与分桶 | 实时率 (RTF) | 解码速度 / 音频分段 | 加载 ION | 精度对拍 (CER) |
+|---|---|---:|---|---:|---|
+| `qwen3-asr-0.6b` | BF16 Enc / W8 Dec，5/10/20/30/38s 五桶 | **0.0414** | **90.55 tok/s**（3s–60s 自动分段） | 1.50 GiB | `0.247%`（18 条 399 s 实测） |
+| `qwen3-asr-1.7b` | W8 Enc / W8 Dec，5/10/20/30/38s 五桶 | **0.0781** | **45.82 tok/s**（3s–60s 自动分段） | 2.98 GiB | `0.070%`（18 条 399 s 实测） |
+| `fireredasr2-aed` | BF16 Enc / W8 Dec，5/10/20/30s 四桶 | **0.0359–0.0445** | **164–179 tok/s**（最长 30s/段） | 2.87 GiB | `0.000%`（24/24 与官方 PyTorch 零损一致） |
+
+### 5. 文档 OCR 与版面识别模型（`ocr` / `ocr_vl`，`/v1/ocr`）
+
+| 模型 ID | 类型与规格 | 核心实测性能 | 加载 ION | 精度与能力 |
+|---|---|---|---:|---|
+| `paddleocr-vl-1.8` | `ocr_vl` · W8-ViT/PF + W4-Dec 四核融合（视觉 448/560/784，`seq2048`） | Decode **154.11 tok/s**；ViT **159.81 ms** | 1.93 GiB | 表格 `47/47` 单元格全中，支持表格/公式/版面转 OTSL/Markdown |
+| `ppocrv6-medium` | `ocr` · 4 核 F16 det 736 + 12 档批处理 rec（`batch∈{1,4,8,16}`）+ 4 核 BF16 `PP-DocLayoutV4` | 36 行密集页：`lines` **625.96 ms**；`layout`（含四边形矫正 + D²RO）**704.78 ms** | 峰值 2.31 GiB | 14 页 212 行与双栏 `15/15` 阅读顺序全一致 |
+
+### 6. 视觉与文本决策模型（`decisions`，`/v1/decisions`）
+
+| 模型 ID | 规格与量化 | 推理延迟实测 | 加载 ION | 精度对拍 |
+|---|---|---|---:|---|
+| `valen-decision-1.5-0.8b` | MIXED（首尾 BF16 / 中间 W8）+ FP16→BF16 ViT 四核多桶融合（`seq2048`） | 纯文本 134 tok：**239.28 ms**；双图 1320 tok：**1418.02 ms**（9 例中位提速 `3.01×`） | 1.92 GiB | 12/12 决策与官方 FP32 全一致（最大概率差 `0.0136`） |
 
 ## API
 
@@ -66,14 +112,15 @@ curl http://<板子IP>:8000/v1/chat/completions \
 `reasoning_content`，以及 `usage.prompt_tokens_details.cached_tokens`（前缀缓存命中的 token 数）。
 任何接受「OpenAI 兼容 base URL」的客户端指过来即可用。
 
-辅助模型另有三类接口，同一个模型会在 `/v1/models` 的 `kind` 里声明自己是哪一种：
+辅助模型另有五类接口，同一个模型会在 `/v1/models` 的 `kind` 里声明自己是哪一种：
 
 | 接口 | `kind` | 文档 |
 |---|---|---|
 | `POST /v1/embeddings` | `embedding` | [`docs/aux-models.md`](docs/aux-models.md) |
 | `POST /v1/rerank`（别名 `POST /rerank`） | `rerank` | [`docs/aux-models.md`](docs/aux-models.md) |
 | `POST /v1/audio/transcriptions` | `asr` | [`docs/aux-models.md`](docs/aux-models.md) |
-| `POST /v1/ocr` | `ocr` | [`docs/ocr.md`](docs/ocr.md) |
+| `POST /v1/ocr` | `ocr` / `ocr_vl` | [`docs/ocr.md`](docs/ocr.md) |
+| `POST /v1/decisions` | `decisions` | [`docs/admin-api.md`](docs/admin-api.md) |
 
 **就绪语义**（v0.6.14 起）：模型只有在权重、引擎、tokenizer/vision、缓存预算与调度器全部初始化完成后
 才接受推理；加载中、卸载中、加载失败时 `/v1/chat/completions` 与 `/api/chat*` 一律返回 **409**，
@@ -113,7 +160,7 @@ cd source/pcv84x6_llm_server && bash release.sh arm64   # 宿主直接调用（�
 - 引擎库与 qwen3_5 基础配置是**固定输入**（`build/inputs/`，SHA256 校验，来源与重建方式见
   [`build/README.md`](build/README.md)）；Web 控制台从 `web/` 源码 + lockfile 现场构建；
   vendored Python 依赖按 `requirements-vendor-lock.txt` 锁定（= 官方 v0.6.38 实发版本）。
-- **版本号唯一来源**：包版本来自 `app/__init__.py`（0.6.53），`release.sh` 只校验不修改。
+- **版本号唯一来源**：包版本来自 `app/__init__.py`（当前 0.6.67），`release.sh` 只校验不修改。
 - 源码来源：本目录自 v0.6.38 起就是**本仓库的源码**，不再是私有仓库的快照。
   `build/source-commit.txt` 记录构建所用提交（指向本仓库 `sophgo/sophon-tools`），
   包内 `COMMIT` 与之一致；历史上游导入来源见 [`build/README.md`](build/README.md)。
@@ -148,17 +195,14 @@ deploy/       systemd unit 模板
 
 ## 已知边界
 
-- **采样参数不生效**：bmodel 的 `lm_head` 内置 argmax，同一输入永远得到同一输出。
-- **128k 是能装下的最长档**：KV 每 token 20 KB，128k 加载后占 NPU 22.8 GB / 23.75 GB，256k 放不下。
-  一个 35B 模型占 20–23 GB，同一时刻只能加载一个。
-- **冷启动长 prompt 首字慢**（127k 约 46 min），长文档靠前缀缓存；128k 版缓存空间约 1 GB，
-  长文档反复提问用 32k 版更合适。
-- **多 token 预填充的 MoE 有数值误差**（厂商算子，官方 bmodel 同样存在），已用「精确尾部」缓解；
-  细节见 [`tools/precision/README.md`](tools/precision/README.md)。
+- **贪心解码模式**：当前主流四核融合 bmodel 的 `lm_head` 内置 TPU ArgMax，同一输入得到确定性输出，采样参数不生效。
+- **单板模型共存边界**：35B MoE 模型加载占约 `19.8–20.2 GiB` NPU ION，同一时刻只能加载一个 35B 模型；需要与多款辅助模型同板长期共存时推荐 `qwen3.5-9b-128k`（`6.87 GiB`）或 `qwen3.5-4b-128k`（`4.34 GiB`）。
+- **长上下文前缀缓存**：四核静态融合引擎已将 120K Prefill 缩短至约 3 分钟（`665+ tok/s`），多轮对话可继续借助 Host RAM 前缀缓存实现亚秒级复热。
+- **历史动态图 MoE 预填充误差**：旧版动态 bmodel 的多 token MoE 误差分析保留于 [`tools/precision/README.md`](tools/precision/README.md)；当前四核静态融合版已改用零权重静态 A16MatMul 路径消除该问题。
 - **不要在 NPU 进程执行中途强杀它**（`pkill`/`kill -9`），会卡死 TPU；停服务用 SIGTERM。
 - **原始 PNG 间歇性驱动超时**未稳定复现、未定位，见
   [`docs/session-state-contract.md`](docs/session-state-contract.md) 末节。
 
 版本变更看 [releases](https://github.com/sophgo/sophon-tools/releases)——
-自 v26.11.30 起本服务随 sophon-tools 统一发版，版本清单见该 release 说明；
+自 v26.11.30 起本服务随 sophon-tools 统一发版，最新安装包与版本清单见该 release 说明；
 v0.6.38 及更早的历史版本在私有仓库 `zzttzzmyswy/cv84x6-llm-server` 的 releases 里，仅供追溯。
