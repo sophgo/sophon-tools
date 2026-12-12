@@ -16,6 +16,11 @@
 // the scores disagree with the demo.
 
 #include "aux_engine.h"
+#include "rerank_engine_io.h"
+
+#include <atomic>
+#include <cstdio>
+#include <memory>
 
 #include "aux_common.h"
 #include "bmlib_runtime.h"
@@ -88,7 +93,6 @@ RerankEngine::~RerankEngine() {
     bm_free_device(impl_->handle, impl_->bf16_buffer);
   }
   if (impl_->bmrt) bmrt_destroy(impl_->bmrt);
-  if (impl_->handle) bm_dev_free(impl_->handle);
   delete impl_;
 }
 
@@ -98,7 +102,8 @@ std::string RerankEngine::last_error() const { return impl_->last_error; }
 
 bool RerankEngine::load(const std::string& model_path, int dev_id) {
   Impl& e = *impl_;
-  if (bm_dev_request(&e.handle, dev_id) != BM_SUCCESS) {
+  e.handle = retrieval::worker_handle(dev_id);
+  if (!e.handle) {
     return e.fail("bm_dev_request failed");
   }
   e.bmrt = bmrt_create(e.handle);
@@ -246,3 +251,122 @@ bool RerankEngine::forward(const int32_t* input_ids, const int32_t* position_ids
 }
 
 }  // namespace cv84x6
+
+namespace cv84x6::retrieval {
+namespace {
+
+struct RankSession {
+  bm_handle_t handle = nullptr;
+  void* rt = nullptr;
+  std::mutex mutex;
+  std::atomic<bool> fault{false};
+  std::unique_ptr<Inputs> io;
+  std::unique_ptr<Buffer> last_rows;
+  std::map<std::pair<int,int>, std::vector<Graph>> stages;
+
+  ~RankSession() {
+    if (handle) bm_thread_sync(handle);
+    last_rows.reset();
+    io.reset();
+    if (rt) {
+      try { bmrt_destroy(rt); } catch (...) {}
+    }
+  }
+
+  void load(const char* path, int id) {
+    require(path && *path, "empty model path");
+    handle = worker_handle(id);
+    device(handle != nullptr, "cannot open retrieval device");
+    rt = bmrt_create(handle);
+    device(rt != nullptr, "cannot create retrieval runtime");
+    bmrt_set_flags(rt, BM_RUNTIME_SHARE_MEM);
+    device(bmrt_load_bmodel(rt, path), "cannot load rerank model");
+    for (int b : {1, 4, 8}) {
+      for (int n = 128; n <= (b == 1 ? 4096 : 512); n *= 2) {
+        Tensor x{BM_BFLOAT16, {b, n, 1024}}, rope{BM_BFLOAT16, {1, b*n, 1, 128}};
+        std::vector<Tensor> in{x, rope, rope, {BM_BFLOAT16, {b, 1, n, n}}};
+        for (int i = 0; i < 4; ++i) {
+          const std::string name = "rerank_b"+std::to_string(b)+"_"+std::to_string(i);
+          if (i == 3) in.push_back({BM_INT32, {b}});
+          stages[{b,n}].push_back(resolve(rt, name, in, i == 3 ? Tensor{BM_BFLOAT16, {1,b,2}} : x));
+        }
+      }
+    }
+    io = std::make_unique<Inputs>(handle, path, 151669, 1024, 4096, 128, 1e6);
+    last_rows = std::make_unique<Buffer>();
+    last_rows->allocate(handle, 8*sizeof(int32_t));
+  }
+
+  void score(const int32_t* const* rows, const int* lengths, int count, float* out) {
+    std::lock_guard<std::mutex> lock(mutex);
+    device(!fault, "reranker faulted, reload required");
+    require(rows && out, "null rerank argument");
+    auto batches = plan(lengths, count);
+    for (int i = 0; i < count; ++i) {
+      require(rows[i], "null document row");
+      for (int j = 0; j < lengths[i]; ++j)
+        require(rows[i][j] >= 0 && rows[i][j] < io->table.vocab, "invalid rerank token");
+    }
+    for (const auto& batch : batches) {
+      const int b = batch.rows.size(), n = batch.length;
+      std::vector<uint16_t> x(b*n*1024);
+      for (int j = 0; j < b; ++j) {
+        int idx = batch.rows[j];
+        io->table.lookup(rows[idx], lengths[idx], n, x.data()+j*n*1024);
+      }
+      io->prepare(b, n);
+      io->hidden[0].put(x);
+      last_rows->put(batch.last(lengths));
+      const auto& group = stages.at({b,n});
+      for (int i = 0; i < 3; ++i)
+        group[i].run(handle, rt, {io->hidden[i%2].mem, io->cosine.mem, io->sine.mem, io->mask.mem},
+                     io->hidden[1-i%2].mem);
+      group[3].run(handle, rt, {io->hidden[1].mem, io->cosine.mem, io->sine.mem, io->mask.mem,
+                                last_rows->mem}, io->hidden[0].mem);
+      uint16_t logits[16];
+      device(bm_memcpy_d2s_partial(handle, logits, io->hidden[0].mem, b*4) == BM_SUCCESS,
+             "rerank readback failed");
+      for (int j = 0; j < b; ++j) out[batch.rows[j]] = margin(logits[j*2], logits[j*2+1]);
+    }
+  }
+};
+
+void report(const char** err, const char* message) noexcept {
+  static thread_local char detail[512];
+  std::snprintf(detail, sizeof(detail), "%s", message);
+  if (err) *err = detail;
+}
+}  // namespace
+
+extern "C" void* cv_rr3_open(const char* path, int id, const char** err) {
+  try {
+    auto session = std::make_unique<RankSession>();
+    session->load(path, id);
+    return session.release();
+  } catch (const std::exception& e) { report(err, e.what()); }
+    catch (...) { report(err, "rerank load failed"); }
+  return nullptr;
+}
+
+extern "C" void cv_rr3_close(void* h) { delete static_cast<RankSession*>(h); }
+
+extern "C" int cv_rr3_fault(void* h) { return !h || static_cast<RankSession*>(h)->fault; }
+
+extern "C" int cv_rr3_batch(void* h, const int32_t* const* tokens, const int* sizes,
+                            int count, float* scores, const char** err) {
+  auto* session = static_cast<RankSession*>(h);
+  try {
+    require(session, "null rerank session");
+    session->score(tokens, sizes, count, scores);
+    return 0;
+  } catch (const std::invalid_argument& e) { report(err, e.what()); }
+    catch (const std::exception& e) {
+      if (session) session->fault = true;
+      report(err, e.what());
+    } catch (...) {
+      if (session) session->fault = true;
+      report(err, "rerank forward failed");
+    }
+  return -1;
+}
+}  // namespace cv84x6::retrieval

@@ -198,7 +198,7 @@ def test_the_catalogue_declares_one_family_for_both_builds():
     assert long_family and short_family
     assert long_family == short_family == "qwen3-embedding-0.6b"
     # Everything else declares none, and an unknown id answers None.
-    assert catalogue_vector_family("bge-reranker-v2-m3") is None
+    assert catalogue_vector_family("qwen3-reranker-0.6b") is None
     assert catalogue_vector_family("not-a-model") is None
 
 

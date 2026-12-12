@@ -579,13 +579,8 @@ def test_no_index_means_no_claim(tmp_path):
 
 
 def test_a_vendor_entry_without_a_tag_is_not_checked(tmp_path):
-    """The reranker is still the vendor's file; there is no tag to compare.
-
-    The embedding model used to be the example here too. Since MYS-2696 it is
-    our own build (seq2048), published under /tools/ with a tag, so it is the
-    reranker -- and only the reranker -- that still exercises this path.
-    """
-    entry = _entry("bge-reranker-v2-m3")
+    """Multi-file packages without a single-file dflag have no tag to compare."""
+    entry = _entry("qwen3-reranker-0.6b")
     assert "dflag" not in entry
     directory = _installed(tmp_path, entry["id"], "m.bmodel")
     flags = DfssFlags()
@@ -737,11 +732,8 @@ async def test_an_update_is_locked_while_it_runs(tmp_path, monkeypatch):
 
 
 def test_an_entry_without_a_tag_cannot_be_updated(tmp_path):
-    """A vendor model has nothing to update *to*; say so rather than 500.
-
-    The reranker, not the embedding model: see the test above for why.
-    """
-    entry = _entry("bge-reranker-v2-m3")
+    """An entry without a dflag has nothing to update *to*; say so rather than 500."""
+    entry = _entry("qwen3-reranker-0.6b")
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     with pytest.raises(ValueError) as excinfo:
         dm.start_update(entry)

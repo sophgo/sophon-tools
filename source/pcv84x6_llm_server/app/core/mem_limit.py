@@ -256,6 +256,13 @@ def estimate_static_bytes(info) -> int:
         p.name == "ppocrv6-medium-rec.bmodel" for p in paths
     ):
         base += 1900 * 1024 * 1024
+    # Multi-bucket fused4 retrieval models (Qwen3-Reranker-0.6B, WeMM Omni 0.9B/3B)
+    # carry a host-mmapped tokens.bf16 sidecar beside the bmodel and allocate
+    # ~450-600 MiB of static multi-bucket ION scratch above bmrt_get_bmodel_info.
+    if getattr(info, "kind", "") in ("embedding", "rerank") and paths and (
+        paths[0].parent / "tokens.bf16"
+    ).is_file():
+        base += 600 * 1024 * 1024
     return base
 
 

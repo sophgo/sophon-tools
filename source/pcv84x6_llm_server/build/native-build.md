@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.65 Qwen3-Reranker-0.6B 与 WeMM-Embedding-Omni-0.9B/3B 四核多桶融合优化（1f3cc542，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`1f3cc5427d636d5c28ded4b492354d7e602be699` 的完整 `native/` 目录，
+子树为 `c57543e6cbfcda86f54df0db54166632d24aecd3`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `5cc6911e894e3e1f511cb46411e65bf5115e79d63d796510a1178aa18a4d8773`（2318936 字节）。
+
+同步 MYS-3484（`cv84x6-llm-server` PR #182/#183、`tpu-mlir` PR #21）：新增 `app/engine/rerank_qwen3.py`、`native/src/rerank_engine_io.h`、`native/src/vl_embed_engine_omni.h`，扩展 `native/include/rerank_engine.h`、`native/src/rerank_engine.cpp`、`native/src/vl_embed_engine.cpp`、`app/engine/vl_embed_native.py`、`app/engine/aux_backend.py`（仅 `AuxRerankBackend`）、`app/core/models.py`、`app/core/mem_limit.py` 与 `app/core/downloader.py`，接入 `Qwen3-Reranker-0.6B`（BF16 四核多桶批处理 + 裁切 2 行 yes/no 头，替代移除旧 `bge-reranker-v2-m3`）与 `WeMM-Embedding-Omni-0.9B`（F16）/ `3B`（W8BF16）双规格图文向量（外置 `tokens.bf16` + 四核多桶融合，替代移除旧 `wemm-embedding-2b`）。完整保留全部 194 个既有 C API 导出符号并新增 4 个 `cv_rerank_*` 入口（共 198 个导出符号）；14 个 DFSS 产物文件已原子上传并完成 `python3 -m dfss` 公网 MD5 校验。宿主机原生 C++ 全部 10 套单测 + 显式 ASan/UBSan（777/777）、`pytest`（330 passed）及 10152（32 GB）实测（Reranker single `20.29 ms` `13.80×` / `batch=8` `104.60 pairs/s` `29.06×` / 4 组 `τ-b=1.0, nDCG@4=1.0`；WeMM-Omni-0.9B 9-tok `24.62 ms` / 256² 图文 `63.68 ms` / 65 维 MRL 最低余弦 `0.999837`；WeMM-Omni-3B 9-tok `33.32 ms` / 256² 图文 `91.92 ms` / 78 维 MRL 最低余弦 `0.999151`；384 MiB NaN 投毒逐位一致、HTTP 4 并发 12/12 与卸载归 `0 B`）全通过。
+
 ## v0.6.64 PaddleOCR-VL-1.8、批量 PP-OCRv6 与 PP-DocLayoutV4 深度优化（ed9b1bcc，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

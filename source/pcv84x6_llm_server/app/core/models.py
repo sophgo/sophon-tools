@@ -54,6 +54,8 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
     ("qwen3_vl_embedding", "embedding"),
     ("qwen3-embedding", "embedding"),
     ("qwen3_embedding", "embedding"),
+    ("qwen3-reranker", "rerank"),
+    ("qwen3_reranker", "rerank"),
     ("bge-reranker", "rerank"),
     ("bge_reranker", "rerank"),
     ("qwen3-asr", "asr"),

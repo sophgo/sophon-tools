@@ -30,7 +30,9 @@ int cv_vle_info(void* h, int* seq, int* hidden, int* patches) {
   return 0;
 }
 int cv_vle_family(void* h) {
-  return h ? (static_cast<cv84x6::VlEmbedEngine*>(h)->is_wemm() ? 1 : 0) : -1;
+  if (!h) return -1;
+  auto* e = static_cast<cv84x6::VlEmbedEngine*>(h);
+  return e->is_omni() ? 2 : e->is_wemm() ? 1 : 0;
 }
 void* cv_vle_image_create_ex(const unsigned char* data, int len, int max_patches, int min_pixels,
                            int rgba_white_background, int* grid_h, int* grid_w, const char** err) {

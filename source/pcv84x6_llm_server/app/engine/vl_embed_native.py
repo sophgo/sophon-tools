@@ -29,6 +29,12 @@ def render_prompt(text: str, image_tokens: int = 0, instruction: str | None = No
                   family: str = "qwen3_vl_embedding") -> str:
     image = ("<|vision_start|>" + "<|image_pad|>" * image_tokens + "<|vision_end|>"
              if image_tokens else "")
+    if family == "wemm_embedding_omni":
+        # The exported processor puts instructions in the user turn. It
+        # strips the separator after an image before applying the template.
+        caption = text.strip() if image else text
+        body = ((instruction + "\n" if instruction else "") + image + caption).strip()
+        return "<|im_start|>user\n" + body + "<|im_end|>\n"
     if family == "wemm_embedding":
         system = ("<|im_start|>system\n" + instruction.strip() + "<|im_end|>\n"
                   if instruction and instruction.strip() else "")
@@ -61,9 +67,10 @@ class VLEmbedder:
         root = Path(config)
         manifest = json.loads((root / "embedding_config.json").read_text())
         self.family = manifest.get("model_type")
-        if self.family not in ("qwen3_vl_embedding", "wemm_embedding"):
+        if self.family not in ("qwen3_vl_embedding", "wemm_embedding", "wemm_embedding_omni"):
             raise ValueError("config must contain a supported multimodal embedding_config.json")
-        self.is_wemm = self.family == "wemm_embedding"
+        self.is_omni = self.family == "wemm_embedding_omni"
+        self.is_wemm = self.is_omni or self.family == "wemm_embedding"
         self.vision_tokens = (248053, 248056, 248054) if self.is_wemm else (VISION_START, IMAGE_PAD, VISION_END)
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         # The service refuses over-length prompts; never let saved tokenizer
@@ -104,7 +111,7 @@ class VLEmbedder:
             if c.cv_vle_info(self._handle, C.byref(seq), C.byref(hidden), C.byref(patches)):
                 raise RuntimeError("cannot read encoder metadata")
             self.seq_len, self.hidden, self.max_patches = seq.value, hidden.value, patches.value
-            if c.cv_vle_family(self._handle) != int(self.is_wemm):
+            if c.cv_vle_family(self._handle) != (2 if self.is_omni else int(self.is_wemm)):
                 raise ValueError("bmodel and embedding_config.json model families do not match")
             if manifest.get("seq_length") != self.seq_len or manifest.get("hidden_size") != self.hidden:
                 raise ValueError("bmodel and embedding_config.json dimensions do not match")

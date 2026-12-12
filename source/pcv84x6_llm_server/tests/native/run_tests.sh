@@ -90,6 +90,13 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
 
 g++ -std=c++17 -O1 -g -Wall -Wextra \
   -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/rerank_engine.cpp" "$here/fake_bm.cpp" "$here/test_rerank_omni.cpp" \
+  -o "$out/test_rerank_omni" -lpthread
+
+"$out/test_rerank_omni"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
   "$repo/native/src/qwen4_fast_engine.cpp" "$here/fake_bm.cpp" "$here/test_qwen4_fast_engine.cpp" \
   -o "$out/test_qwen4_fast_engine" -lpthread
 
