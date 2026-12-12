@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.60 Qwen3.6-35B-A3B 128K 四核静态融合 + Even/Odd Split-K FA 引擎接入（c46569bc，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`c46569bc5d521826f15009faed3da59a86092d27` 的完整 `native/` 目录，
+子树为 `e78974206eb8862cb9e8e80865fbb04003699160`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `b3390745a674de51efaf008a9de356309bf273d26dc2ca97d543f8756fe76c97`（2190192 字节）。
+
+同步 MYS-3464（`cv84x6-llm-server` PR #171/#172）：新增 Qwen3.6-35B-A3B 128K 四核静态融合原生引擎（`native/src/qwen36_moe_fast_engine.cpp`：11 段 Shift-Stage `addr_mode=2`、Even/Odd 4 核 Split-K FlashDecoding `top.FAttentionLse` + `+256` 细分窗口、18-IO 4× MoE、GDN 3D Schur-Apply、CPU `embed_w8.bin` + Interleaved 3D M-RoPE、动态 4 核 BF16 ViT 与 O10 多槽并发）并升级 DFSS `qwen3.6-35b-a3b-128k/` 10 文件目录（保留旧 `mask128` 回退兼容）。完整保留全部 162 个既有 C API 导出符号（零符号删除）并新增 24 个 `cv_q36m_*` 入口（共 186 个）；宿主机 9 套原生 C++ 单测（`test_qwen36_moe_fast_engine` 127/127 + ASan/UBSan）、Python `pytest`（142/142 全过）及 10160（64 GB）同板实测（短文 Decode 47.74 tok/s `1.72×`、64K Decode 29.37 tok/s、2K–8K Prefill 752–764 tok/s `3.38–3.43×`、静态 ION 20.084 GiB 直省 3.343 GiB、NaN 投毒 12/12 NIAH 零 `'!'`、ViT 1.49–1.91× 与 4 并发 SSE 零串台）全通过。
+
 ## v0.6.59 Qwen4 首次 QSA 零往返 ION 压缩、4104 快照修复与按需异步 PLE 预热（bd3ca479，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
