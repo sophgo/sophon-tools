@@ -734,20 +734,33 @@ struct MiniCPMV47Engine {
     return true;
   }
 
+  int choose_kv_target(int req, int cap_max) const {
+    const int floor_cap = std::min(cap_max, std::max(initial_kv_cap(), req));
+    // Snap KV capacity to the smallest compiled Decode stage window >= floor_cap so +256
+    // headroom windows (e.g. 4352, 16640, 33024, 65792) allocate tight ION without jumping 2x
+    // (e.g. 65792 -> 131072 saving ~1.25 GiB ION at 64K on 32GB boards).
+    int best_win = INT_MAX;
+    for (int w : stage_wins[0]) {
+      if (w >= floor_cap && w <= cap_max && w < best_win) best_win = w;
+    }
+    if (best_win != INT_MAX) return best_win;
+    int target = std::max(initial_kv_cap(), 2048);
+    while (target < floor_cap && target < cap_max) {
+      if (target >= cap_max / 2) {
+        target = cap_max;
+      } else {
+        target *= 2;
+      }
+    }
+    return std::max(target, floor_cap);
+  }
+
   bool ensure_kv_capacity_and_zero(int need_rows) {
     if (failed) return false;
     const int cap_max = std::max(64, std::max(capacity, max_stage_win));
     const int req = std::min(cap_max, std::max(need_rows, 64));
     if (kv_cap < req) {
-      int target = std::max(initial_kv_cap(), 2048);
-      while (target < req && target < cap_max) {
-        if (target >= cap_max / 2) {
-          target = cap_max;
-        } else {
-          target *= 2;
-        }
-      }
-      if (target < req) target = req;
+      const int target = choose_kv_target(req, cap_max);
       const size_t alloc_b = align_4k(size_t(target) * kKvRowBytes);
       bm_device_mem_t new_hk[kNumStages]{};
       bm_device_mem_t new_hv[kNumStages]{};
@@ -1172,10 +1185,15 @@ struct MiniCPMV47Engine {
   // --- Stage pickers ---
   int pick_decode_stage(int s, int need_kv) const {
     const auto& ws = stage_wins[s];
+    int best = -1;
+    int best_w = INT_MAX;
     for (size_t i = 0; i < ws.size(); ++i) {
-      if (ws[i] >= need_kv) return static_cast<int>(i);
+      if (ws[i] >= need_kv && ws[i] < best_w) {
+        best_w = ws[i];
+        best = static_cast<int>(i);
+      }
     }
-    return -1;
+    return best;
   }
 
   int pick_pf_len_stage(int L) const {
@@ -2609,6 +2627,25 @@ struct MiniCPMV47Engine {
       int planned_total = 0;
       for (const auto& ch : plan) planned_total += ch.valid_L;
       const int rem = count - planned_total;
+      if (!plan.empty()) {
+        // Pre-grow & zero KV cache ONCE for the full prefill + immediate decode window (+ pf_fa
+        // mk of the last chunk). Avoids repeated D2D KV copies and transient 2x peak ION spikes.
+        const int final_after = length + count;
+        int pre_need = final_after;
+        const int dec_st = pick_decode_stage(0, final_after + 1);
+        if (dec_st >= 0) pre_need = std::max(pre_need, stage_wins[0][size_t(dec_st)]);
+        const auto& last_ch = plan.back();
+        const int last_total_kv = length + planned_total;
+        for (int foff = 0; foff < last_ch.valid_L;) {
+          const int fst = pick_pf_fa_slice(last_ch.valid_L - foff, last_ch.pad_L - foff, last_total_kv);
+          if (fst < 0) break;
+          pre_need = std::max(pre_need, pf_fa_configs[size_t(fst)].second);
+          const int step = std::min(pf_fa_configs[size_t(fst)].first, last_ch.valid_L - foff);
+          if (step <= 0) break;
+          foff += step;
+        }
+        if (!ensure_kv_capacity_and_zero(pre_need)) return false;
+      }
       for (size_t ci = 0; ci < plan.size(); ++ci) {
         const auto& ch = plan[ci];
         const bool is_last_overall = (ci + 1 == plan.size() && rem == 0);
@@ -2955,12 +2992,15 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     e->shift_stage_net[s] = req_net("minicpmv47_shift_stage_" + std::to_string(s));
     if (!e->shift_stage_net[s] || e->shift_stage_net[s]->stage_num < 1) return nullptr;
     for (int st = 0; st < e->shift_stage_net[s]->stage_num; ++st) {
-      e->stage_wins[s].push_back(e->shift_stage_net[s]->stages[st].input_shapes[2].dims[1]);
+      const int w = e->shift_stage_net[s]->stages[st].input_shapes[2].dims[1];
+      e->stage_wins[s].push_back(w);
+      if (s == 0) e->max_stage_win = std::max(e->max_stage_win, w);
     }
-    if (s == 0) e->max_stage_win = e->stage_wins[0].back();
   }
   for (int st = 0; st < e->shift_tail_net->stage_num; ++st) {
-    e->stage_wins[kNumStages - 1].push_back(e->shift_tail_net->stages[st].input_shapes[2].dims[1]);
+    const int w = e->shift_tail_net->stages[st].input_shapes[2].dims[1];
+    e->stage_wins[kNumStages - 1].push_back(w);
+    e->max_stage_win = std::max(e->max_stage_win, w);
   }
   if (e->max_stage_win < 64) return nullptr;
 

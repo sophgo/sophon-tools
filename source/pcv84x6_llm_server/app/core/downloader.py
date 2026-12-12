@@ -321,11 +321,11 @@ MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
 MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
 MINICPMV47_128K_ARTIFACTS = (
     ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
-     19_104_636_928, "acbcbc718739415aa0834c7ca7b9fb08"),
+     19_109_761_024, "2b1a8dd792596d792574754878fa85a3"),
     ("embed_w8.bin",
      516_139_584, "a0c3d4daa9853a0f2d3f4f6c56fd65ba"),
     ("model-manifest.json",
-     2_361, "933aa0f36ad4fa32d5f441753f9c2991"),
+     2_494, "fe034a3f2b9522ef611b5daa88ed2174"),
     ("config/config.json",
      42_143, "f97865c3534a1eae6885aaeab9214f31"),
     ("config/generation_config.json",
@@ -493,10 +493,12 @@ CATALOG: list[dict] = [
     {
         "id": MINICPMV47_128K_ID,
         "kind": "chat",
-        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, 4x/16x 视觉)",
+        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Split-K FA, 4x/16x 视觉)",
         # 35B-A3B MoE VLM (40L = 30 GDN + 10 FA, 256 experts top-8, SigLIP 4x/16x
-        # static ViT, zero-torch frontend, MYS-3460): 19.75 GiB load ION, 47.3 tok/s
-        # short decode (3.64x vs dynamic baseline), 787 tok/s 4K prefill, 64K NIAH 5/5.
+        # static ViT, zero-torch frontend, MYS-3460 + MYS-3463 14-window +256 headroom
+        # & 4-core Split-K Decode FA): 19.76 GiB load ION, 21.05 GiB 64K peak ION,
+        # 47.9 tok/s short decode, 29.5 tok/s 64K decode (2.02x vs v1), 803 tok/s
+        # 4K prefill, 12/12 NaN-poisoned 2K-64K NIAH.
         "dfss": MINICPMV47_128K_PREFIX + MINICPMV47_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": MINICPMV47_128K_PREFIX + path, "install_as": path,

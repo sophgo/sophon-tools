@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.61 MiniCPM-V-4.7-35B-A3B 14 档 +256 窗口与 4 核 Split-K Decode FA 优化（9ce79574，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`9ce79574d16260b60a7731785a401f2577e6eb2c` 的完整 `native/` 目录，
+子树为 `7032b4632e7f0e1802203a724d1cdac4f23a7ec7`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `9bd8172d68137f4e019e1895704a8ba31ba49f91a44f852b4a993b875f6f0461`（2190000 字节）。
+
+同步 MYS-3463（`cv84x6-llm-server` PR #173/#174、`tpu-mlir` PR #16）：在 `native/src/minicpmv47_fast_engine.cpp` 中新增按编译窗口对齐紧分配 KV（`choose_kv_target()`，避免 65792 窗口 2× 过冲至 131072，64K 峰值 ION 节省 1.23 GiB）、`append()` 批前一次性 KV 预分配清零与顺序无关窗口发现，配合 14 档 `+256` headroom 窗口与无权重 2-Pass 4 核 Split-K 块对角 MatMul + FP32 Softmax Decode FA BModel（已原地原子更新 DFSS `minicpm-v-4.7-35b-a3b/` 并通过 `python3 -m dfss` 公网校验，100% 兼容旧 9-window v1 BModel）。完整保留全部既有 C API 导出符号（187/187 零增删）；宿主机全部原生 C++ 单测（`test_minicpmv47_fast_engine` 73/73 + 显式 ASan/UBSan）、Python `pytest`（148/148 全过）及 10152（32 GB）同板 A/B 实测（短文 Decode 47.93 tok/s、4K 45.64、8K 44.09、16K 40.89、32K 36.24、64K 29.50 tok/s `2.02×`、FA 有效带宽 102.8 GB/s、静态 ION 19.763 GiB、64K 峰值 ION 21.052 GiB、11/11 文本 100% bit-exact greedy 对拍、384 MiB NaN 投毒 12/12 NIAH 全中零 `'!'`、ViT 4/4 零回归、HTTP(SSE) `+0.182 ms/tok` 与卸载归 `0 B`）全通过。
+
 ## v0.6.60 Qwen3.6-35B-A3B 128K 四核静态融合 + Even/Odd Split-K FA 引擎接入（c46569bc，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
