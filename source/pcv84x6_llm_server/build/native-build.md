@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.63 Qwen3-ASR-0.6B / 1.7B 四核静态多桶深度优化（5304587e，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`5304587e9463fe6055f3f5ab97af49dd78737d08` 的完整 `native/` 目录，
+子树为 `b7392852465d2f3564a4f23a1e68636f1745edd0`。在 CV84X6 10152（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `7deafb1af024b4a6e2bc83dd8562e829a8b1a570983312fed96dff459ce41392`（2236984 字节）。
+
+同步 MYS-3480（`cv84x6-llm-server` PR #177、`tpu-mlir` PR #19）：重构 `native/src/asr_engine.cpp` 与 `app/engine/asr_audio.py`/`asr_prompt.py`，接入 5/10/20/30/38s 四核共享权重多桶 Audio Encoder + 四档 Prefill/Decode + 直写 ION KV + TPU 分片 ArgMax + 纯 NumPy 稀疏梅尔前端（3s 48 kHz 312→26 ms）。完整保留全部 191 个既有 C API 导出符号（零符号增删）；两份新 BModel 已原地原子替换 DFSS 并通过 `python3 -m dfss` 公网回下校验。宿主机原生 C++ 单测 + ASan/UBSan、Python `pytest` 及 10152（32 GB）18 条 3s–60s（399 s / 24 段）实测（0.6B Decode 90.55 tok/s `1.52×`、RTF 0.0414、ION 1.50 GiB `-8.4%`、CER 0.247%；1.7B Decode 45.82 tok/s `2.16×`、RTF 0.0781、ION 2.98 GiB `-25.9%`、CER 0.070%；384 MiB NaN 投毒 48/48 一致、HTTP E2E 10/10 200 与卸载归 `0 B`）全通过。
+
 ## v0.6.62 Qwen3-Embedding-0.6B 与 Valen-Decision-1.5-0.8B 四核静态多桶融合优化（cef1f2df，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
