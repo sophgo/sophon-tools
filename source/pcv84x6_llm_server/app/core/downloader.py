@@ -236,30 +236,28 @@ HUIHUI_QWEN4_128K_ARTIFACTS = (
 
 HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
 HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
-# Fixed DFSS paths for the r10.2 release. Config paths are relative to the model.
+# The manifest selects Qwen36MoeBackend. The CPU embedding lives beside the BModel.
 HUIHUI_ARTIFACTS = (
-    ("huihui-qwen3.6-35b-a3b-abliterated-ggml-model-q4_k.gguf_w4bf16_seq131072_cv84x6_4core_history_dynamic_20261201_141501.bmodel",
-     20_609_159_168, "0b33e5f4d03a0861effc7521b497695a"),
-    ("config/added_tokens.json",
-     6_978, "08e474101d2ba6646ec777d6361f44b2"),
-    ("config/chat_template.json",
-     8_033, "83622974280972a3697f19ee5b5236af"),
+    ("huihui-qwen3.6-35b-a3b-abliterated-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
+     19_210_383_360, "0897ced3434281d61bda158f9aad837b"),
+    ("embed_w8.bin",
+     516_505_664, "537e6b60620eb440f70f532f29d1b831"),
+    ("model-manifest.json",
+     3_755, "b68a335b30f8fb67cea9d5783b7a3d0b"),
     ("config/config.json",
-     3_932, "2d88f5a8df0df8385e507f2bb42d531d"),
-    ("config/configuration.json",
-     76, "5fe4ea05313adfc3e8f6c194d380f6a9"),
+     42_811, "89a60343c310a396061f97381272ccf4"),
     ("config/generation_config.json",
-     255, "29adb976018d5749e590a1e30bdb00f0"),
-    ("config/merges.txt",
-     3_353_273, "bd17bd0b57c77f705585def89144c2a8"),
-    ("config/special_tokens_map.json",
-     913, "4f6dfd0936e2f339ad713a589bf17cea"),
+     213, "427931158f0430035054d2904f246327"),
+    ("config/preprocessor_config.json",
+     443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
+    ("config/processor_config.json",
+     1_191, "0c49ac5889183510aa4a1ad947d302f8"),
+    ("config/chat_template.jinja",
+     7_764, "52b6d51ae5b203cb67e64b648494dad2"),
     ("config/tokenizer_config.json",
-     58_671, "ccd9fba0517e5d944f519d4748a6a430"),
+     1_139, "521eb6311f10b85de948df27524495fe"),
     ("config/tokenizer.json",
-     21_009_846, "637fa32684030002084b262ab42eb3e0"),
-    ("config/vocab.json",
-     9_813_145, "70f9ced1d306384c8ad9eb989af8d383"),
+     19_989_343, "8439b77c1caca73b57280e363c83b334"),
 )
 
 FIRERED_ASR2_ID = "fireredasr2-aed"
@@ -515,7 +513,7 @@ CATALOG: list[dict] = [
     {
         "id": HUIHUI_ID,
         "kind": "chat",
-        "title": "Huihui Qwen3.6-35B-A3B r10.2（128k，无 MTP）",
+        "title": "Huihui Qwen3.6-35B-A3B（128k，四核融合，无 MTP）",
         "dfss": HUIHUI_PREFIX + HUIHUI_ARTIFACTS[0][0],
         "files": [
             {"dfss": HUIHUI_PREFIX + path, "install_as": path,
@@ -1363,8 +1361,21 @@ def _file_head_tail_digest(path: Path, size_bytes: int) -> tuple[str, str, bytes
     )
 
 
-def _known_magic_ok(name: str, magic4: bytes) -> bool:
-    expected = _KNOWN_FILE_MAGICS.get(Path(name).name)
+_EMW8_EMBED_MODELS = frozenset({
+    HUIHUI_ID,
+    QWEN36_128K_ID,
+    QWEN35_9B_128K_ID,
+    QWEN35_4B_128K_ID,
+})
+
+
+def _known_magic_ok(name: str, magic4: bytes, model_id: str | None) -> bool:
+    # Qwen3.6 MoE and Qwen3.5 dense engines read EMW8 (`0x38574D45` LE),
+    # whereas Qwen4 / MiniCPM-V-4.7 engines read EMB8 (`0x454D4238` LE -> b"8BME").
+    filename = Path(name).name
+    if model_id in _EMW8_EMBED_MODELS and filename == "embed_w8.bin":
+        return magic4 == b"EMW8"
+    expected = _KNOWN_FILE_MAGICS.get(filename)
     if expected is None:
         return True
     return magic4 == expected
@@ -1411,7 +1422,8 @@ def _save_integrity_stamps(directory: Path, files: dict[str, dict]) -> None:
         logger.debug("could not persist integrity stamps in %s", directory)
 
 
-def _record_matches_file(name: str, path: Path, st: os.stat_result, expected_md5: str, rec: dict) -> bool:
+def _record_matches_file(name: str, path: Path, st: os.stat_result, expected_md5: str,
+                         rec: dict, model_id: str | None) -> bool:
     if not isinstance(rec, dict):
         return False
     if (
@@ -1423,7 +1435,7 @@ def _record_matches_file(name: str, path: Path, st: os.stat_result, expected_md5
     ):
         return False
     head_sha, tail_sha, magic4 = _file_head_tail_digest(path, st.st_size)
-    if not _known_magic_ok(name, magic4):
+    if not _known_magic_ok(name, magic4, model_id):
         return False
     return rec.get("head_sha256") == head_sha and rec.get("tail_sha256") == tail_sha
 
@@ -2273,6 +2285,7 @@ class DownloadManager:
         """
         missing = []
         invalid = []
+        model_id = entry.get("id")
         # Concurrent polls share the first hash. Later polls only stat the files.
         with self._catalog_lock:
             persisted = _load_integrity_stamps(directory)
@@ -2291,7 +2304,8 @@ class DownloadManager:
                     expected_md5 = item["md5"]
                     cached = self._catalog_digests.get(path)
                     if cached is None or cached[0] != stamp:
-                        if expected_md5 and _record_matches_file(name, path, st, expected_md5, persisted.get(name)):
+                        if expected_md5 and _record_matches_file(
+                                name, path, st, expected_md5, persisted.get(name), model_id):
                             cached = (stamp, expected_md5)
                             self._catalog_digests[path] = cached
                         else:
@@ -2303,7 +2317,7 @@ class DownloadManager:
                             rec, magic4 = _make_integrity_record(path, st_after, digest)
                             cached = (stamp, digest)
                             self._catalog_digests[path] = cached
-                            if (not expected_md5 or digest == expected_md5) and _known_magic_ok(name, magic4):
+                            if (not expected_md5 or digest == expected_md5) and _known_magic_ok(name, magic4, model_id):
                                 if expected_md5:
                                     persisted[name] = rec
                                     persisted_dirty = True
@@ -2316,7 +2330,7 @@ class DownloadManager:
                     # Always enforce known binary magic even when expected_md5 is empty
                     if Path(name).name in _KNOWN_FILE_MAGICS:
                         _, _, magic4 = _file_head_tail_digest(path, st.st_size)
-                        if not _known_magic_ok(name, magic4):
+                        if not _known_magic_ok(name, magic4, model_id):
                             invalid.append(name)
                             if persisted.pop(name, None) is not None:
                                 persisted_dirty = True
@@ -2351,7 +2365,7 @@ class DownloadManager:
                     if not stat.S_ISREG(st.st_mode):
                         continue
                     rec, magic4 = _make_integrity_record(path, st, expected_md5)
-                    if not _known_magic_ok(name, magic4):
+                    if not _known_magic_ok(name, magic4, model_name):
                         continue
                     persisted[name] = rec
                     self._catalog_digests[path] = (_file_stamp(st), expected_md5)
