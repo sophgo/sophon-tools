@@ -126,6 +126,25 @@ def test_layout_manifest_and_inventory(tmp_path):
     assert "minicpmv47_vit_16x" in nets and "minicpmv47_vit_4x" in nets
     assert "minicpmv47_pf_res_add" in nets
 
+    # Both v1 9-window and v2 14-window + Split-K manifests must load cleanly
+    v1_mf = dict(mf, windows=[64, 256, 1024, 4096, 8192, 16384, 32768, 65536, 131072])
+    (bmodel.parent / "model-manifest.json").write_text(json.dumps(v1_mf))
+    loaded_v1 = volume_manifest(bmodel)
+    assert loaded_v1 is not None and len(loaded_v1["windows"]) == 9
+    assert len(expected_networks(_make_minicpmv47_config(), loaded_v1)) == 101
+
+    v2_mf = dict(
+        mf,
+        windows=[64, 256, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072],
+        fa_splitk_min_window=2304,
+        fa_splitk_mode="block_diag_matmul_f32sm",
+    )
+    (bmodel.parent / "model-manifest.json").write_text(json.dumps(v2_mf))
+    loaded_v2 = volume_manifest(bmodel)
+    assert loaded_v2 is not None and len(loaded_v2["windows"]) == 14
+    assert loaded_v2["fa_splitk_min_window"] == 2304
+    assert len(expected_networks(_make_minicpmv47_config(), loaded_v2)) == 101
+
     # Path traversal in embed_file must be rejected
     bad_mf = dict(mf, embed_file="../escape.bin")
     (bmodel.parent / "model-manifest.json").write_text(json.dumps(bad_mf))

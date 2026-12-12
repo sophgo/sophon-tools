@@ -1,3 +1,3 @@
 """CV84X6 offline LLM service."""
 
-__version__ = "0.6.60"
+__version__ = "0.6.61"
