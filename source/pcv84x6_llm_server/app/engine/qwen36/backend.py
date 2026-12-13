@@ -61,6 +61,7 @@ class Qwen36MoeBackend(EngineBackend):
     """4-core static fused Qwen3.6-35B-A3B MoE backend with O10 multi-slot & Host-RAM Prefix Cache."""
 
     serial_only = False
+    batch_env = "CV84X6_Q36_BATCH"
     supports_chunked_prefill = False
     supports_sampling = False
     cache_prompt_logits = True
@@ -282,6 +283,34 @@ class Qwen36MoeBackend(EngineBackend):
                 out.append(p)
         return sorted(set(out))
 
+    @property
+    def supports_batch(self) -> bool:
+        return getattr(self.volume, "supports_batch", False)
+
+    def kv_peak_rows(self, tokens: int) -> int:
+        """During KV growth the old and replacement ION buffers coexist."""
+        previous = min(2304, self.context_length)
+        if tokens <= previous:
+            return previous
+        for size in self.manifest["windows"]:
+            if size >= tokens:
+                return previous + size
+            previous = max(previous, size)
+        raise ValueError("No KV window covers this request")
+
+    async def step_batch(self, sessions):
+        if not all(s.owner is self and s.batch_ready for s in sessions):
+            raise ValueError("Sessions must be ready on this backend")
+        tokens = [s.pending for s in sessions]
+        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+                            tokens, executor=self._executor)
+        for session, token, nxt in zip(sessions, tokens, result):
+            session.consumed_tokens.append(token)
+            session._slot_len += 1
+            session._token_len = session._slot_len
+            session.pending = session.next_id = nxt
+        return result
+
     async def new_session(self) -> Session:
         slot_id = await _run(self.volume.create_session, executor=self._executor)
         return Qwen36MoeChatSession(self, slot_id=slot_id)
@@ -453,6 +482,13 @@ class Qwen36MoeChatSession(Session):
 
     def prefetch_next(self) -> bool:
         return self.start_prefetch_burst(max_steps=1)
+
+    @property
+    def batch_ready(self) -> bool:
+        # A paused burst may already have consumed the pending token. Drain its
+        # results via step_timed before submitting the next native batch.
+        return (not self._closed and self.pending is not None
+                and self._burst_fut is None and not self._burst_ready)
 
     async def step_timed(self):
         while self._burst_fut is not None or self._burst_ready:

@@ -296,6 +296,11 @@ bool cv_q36m_append(void* handle,
                     const int32_t* img_counts, const uint16_t* img_embeds_bf16,
                     int* out_next_token, float* out_logits_opt);
 
+// Advance 1..4 distinct, positive session IDs. Returns greedy next tokens in input order.
+bool cv_q36m_supports_batch(void* handle);
+bool cv_q36m_step_batch(void* handle, const int32_t* slots, const int32_t* tokens,
+                        int count, int32_t* result);
+
 // Host-RAM binary snapshot / restore for Prefix Cache.
 size_t cv_q36m_snapshot_size(void* handle);
 bool cv_q36m_snapshot_save(void* handle, uint8_t* dst, size_t max_bytes, size_t* out_bytes);

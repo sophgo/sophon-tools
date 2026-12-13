@@ -60,6 +60,8 @@ void cv_q4f_ple_stats(void* handle, CvQ4fPleStats* out_stats);
 void cv_q4f_ple_stats_reset(void* handle);
 bool cv_q4f_ple_save_hot_cache(void* handle, const char* path_opt);
 bool cv_q4f_ple_wait_warmup(void* handle, int timeout_ms);
+bool cv_q4f_supports_batch(void* handle);
+bool cv_q4f_step_batch(void*, int, const int*, const int32_t*, int*);
 int cv_q4f_session_create(void* handle);
 bool cv_q4f_session_destroy(void* handle, int slot_id);
 bool cv_q4f_session_select(void* handle, int slot_id);
@@ -3552,6 +3554,76 @@ void test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot() {
   ::rmdir(dir.c_str());
 }
 
+void test_q4_cb_switch() {
+  char tmpl[] = "/tmp/q4f_cb_XXXXXX";
+  auto* path = ::mkdtemp(tmpl);
+  CHECK(path, "create CB scratch");
+  if (!path) return;
+  const std::string dir(path);
+  write_synthetic_ext_weights(dir);
+  fake_bm::reset();
+  FakeNetHolder nets;
+  populate_141_p1_shift_nets(nets, 2304, 16384, true);
+  auto add = [&](std::string name, int inputs, int outputs) {
+    nets.add("qwen4_cb_" + name, std::vector<std::vector<int>>(inputs, {1}),
+             std::vector<bm_data_type_t>(inputs, BM_BFLOAT16), std::vector<std::vector<int>>(outputs, {1}),
+             std::vector<bm_data_type_t>(outputs, BM_BFLOAT16));
+  };
+  for (int win : {64, 128, 512, 2304}) add("fa_" + std::to_string(win), 4, 1);
+  for (int b : {2, 4}) {
+    const auto tag = "_b" + std::to_string(b);
+    add("shift_head" + tag, 9, 5 + 3 * b);
+    for (int s = 0; s < 9; ++s) add("shift_stage_" + std::to_string(s) + tag, 10, 4 + 3 * b);
+    add("shift_tail" + tag, 4, 1);
+    add("lm_head" + tag, 1, 6);
+  }
+  ::setenv("CV_Q4F_PLE_MEM", "host", 1);
+  ::setenv("CV_Q4F_ION_KV", "1", 1);
+  ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
+  void* h = cv_q4f_open((dir + "/cb.bmodel").c_str(), 0, 248044, 16384);
+  CHECK(h && cv_q4f_supports_batch(h), "complete CB inventory advertised");
+  if (h) {
+    int ids[4], out[4]{};
+    int32_t tok[4] = {9, 10, 11, 12};
+    for (int i = 0; i < 4; ++i) {
+      ids[i] = cv_q4f_session_create(h);
+      CHECK(ids[i] > 0 && cv_q4f_session_select(h, ids[i]) &&
+                cv_q4f_append(h, tok + i, 1, nullptr, nullptr, 0, out + i, nullptr),
+            "prime CB slots");
+    }
+    int dup[2] = {ids[0], ids[0]};
+    CHECK(!cv_q4f_step_batch(h, 2, dup, tok, out), "reject duplicate slot");
+    CHECK(!cv_q4f_step_batch(h, 5, ids, tok, out), "reject oversized batch");
+    fake_bm::fail_d2d = true;
+    CHECK(!cv_q4f_step_batch(h, 2, ids, tok, out), "do not advance after a failed state copy");
+    CHECK(cv_q4f_session_select(h, ids[0]) && cv_q4f_length(h) == 1, "failed pack keeps input unconsumed");
+    for (int n : {2, 4, 3, 3}) {
+      fake_bm::launches.clear();
+      CHECK(cv_q4f_step_batch(h, n, ids, tok, out), "change active lanes");
+      CHECK(fake_bm::launches.size() == size_t(12 + 10 * n), "one FA per active slot, no FA on padding");
+      CHECK(!fake_bm::launches.empty() &&
+                fake_bm::launches.back().net == (n == 2 ? "qwen4_cb_lm_head_b2" : "qwen4_cb_lm_head_b4"),
+            "select packed head");
+    }
+    CHECK(cv_q4f_session_destroy(h, ids[2]), "destroy active batch member");
+    for (int i : {0, 1, 3}) {
+      CHECK(cv_q4f_session_select(h, ids[i]) && cv_q4f_length(h) == (i == 3 ? 2 : 5),
+            "padding cannot advance inactive slot");
+      CHECK(cv_q4f_append(h, tok + i, 1, nullptr, nullptr, 0, out + i, nullptr), "resume B1");
+      CHECK(cv_q4f_session_destroy(h, ids[i]), "release CB session");
+    }
+    cv_q4f_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "CB buffers freed");
+  }
+  fake_bm::coeff_infos.clear();
+  ::unsetenv("CV_Q4F_PLE_MEM");
+  ::unsetenv("CV_Q4F_ION_KV");
+  ::unsetenv("CV_Q4F_PACKED_SCALES");
+  ::unlink((dir + "/ple_w4.bin").c_str());
+  ::unlink((dir + "/embed_w8.bin").c_str());
+  ::rmdir(dir.c_str());
+}
+
 void test_engine_p1_o10_multislot_isolation_and_zero_leak() {
   char tmpl[] = "/tmp/q4f_p1o10_XXXXXX";
   char* tdir = ::mkdtemp(tmpl);
@@ -3570,6 +3642,8 @@ void test_engine_p1_o10_multislot_isolation_and_zero_leak() {
 
   void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 16384);
   CHECK(h != nullptr, "P1 O10 open succeeds");
+  CHECK(!cv_q4f_supports_batch(h), "141-net P1 never advertises batched decode");
+  CHECK(!cv_q4f_step_batch(h, 2, nullptr, nullptr, nullptr), "reject batch on legacy volume");
   if (!h) return;
 
   const size_t state_b = cv_q4f_session_state_bytes(h);
@@ -4266,6 +4340,7 @@ int main() {
   test_engine_p1_o6_o9_shift_short_and_ion_qsa_decode();
   test_engine_p1_o7_packed_scales_4x_moe_and_row_gather();
   test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot();
+  test_q4_cb_switch();
   test_engine_p1_o10_multislot_isolation_and_zero_leak();
   test_engine_p1_blocker1_dirty_ion_kv_zero_init();
   test_engine_p1_blocker2_fast_topk_nan_safe();

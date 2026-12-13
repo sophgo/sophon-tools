@@ -111,6 +111,14 @@ class Qwen36MoeFused4Volume:
             self.kv_bytes_per_token = int(self.lib.cv_q36m_kv_bytes_per_token(self.handle))
             self.linear_state_bytes = int(self.lib.cv_q36m_linear_state_bytes(self.handle))
             self.supports_multi_slot = True
+            self.supports_batch = False
+            probe = getattr(self.lib, "cv_q36m_supports_batch", None)
+            if manifest.get("decode_batches") == [2, 4] and probe is not None:
+                probe.argtypes = [ptr]
+                probe.restype = C.c_bool
+                self.lib.cv_q36m_step_batch.argtypes = [ptr, i32p, i32p, i32, i32p]
+                self.lib.cv_q36m_step_batch.restype = C.c_bool
+                self.supports_batch = bool(probe(self.handle))
         except BaseException:
             self.close()
             raise
@@ -178,6 +186,19 @@ class Qwen36MoeFused4Volume:
             if not ok:
                 raise RuntimeError(f"Qwen3.6 ViT forward failed: {self._last_error()}")
         return out
+
+    def step_batch(self, slots, tokens):
+        count = len(slots)
+        if not self.supports_batch or not 1 <= count <= 4 or len(tokens) != count:
+            raise ValueError("Expected 1..4 slot/token pairs")
+        array = C.c_int32 * count
+        result = array()
+        with self._lock:
+            if not self.handle or not self.lib.cv_q36m_step_batch(
+                self.handle, array(*slots), array(*tokens), count, result
+            ):
+                raise RuntimeError(f"Qwen3.6 batch failed: {self._last_error()}")
+        return list(result)
 
     def append_slot(self, slot_id: int | None, ids, pos3=None, images=(), return_logits: bool = False):
         """Append tokens (fast L=1 Split-K decode or batched prefill with M-RoPE & ViT embeddings)."""

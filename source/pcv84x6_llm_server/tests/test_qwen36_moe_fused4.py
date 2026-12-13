@@ -354,3 +354,77 @@ def test_burst_prefetch_multi_slot_prefix_cache_and_4way_concurrency() -> None:
             await b.close()
 
     asyncio.run(_run_all())
+
+
+def test_batch_inventory_and_peak():
+    b = _make_fake_backend()
+    assert not b.supports_batch
+    b.manifest = {"windows": [64, 256, 1280, 2304, 4352, 8448, 65792, 98560, 131072]}
+    assert b.kv_peak_rows(64) == b.kv_peak_rows(2048) == 2304
+    assert b.kv_peak_rows(2305) == 2304 + 4352
+    assert b.kv_peak_rows(131072) == 98560 + 131072
+    m = _make_qwen36_manifest("a")
+    m["decode_batches"] = [2, 4]
+    nets = fused4_networks(_make_qwen36_config(), m)
+    assert len(nets) == 204
+    assert {"qwen36_cb_gdn_00_b2", "qwen36_cb_post_39_b4", "qwen36_cb_fa"} <= nets
+
+
+def test_batch_scheduler_isolation():
+    async def run():
+        b = _make_fake_backend()
+        b.manifest = {"windows": [64, 256, 1280, 2304]}
+        b.volume.supports_batch = True
+        calls = []
+
+        def batch(slots, tokens):
+            assert len(slots) == len(set(slots))
+            calls.append(len(slots))
+            return [b.volume.append_slot(s, [t]) for s, t in zip(slots, tokens)]
+
+        b.volume.step_batch = batch
+        sched = Scheduler(b, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+        await sched.start()
+        try:
+            async def generate(i, group):
+                async def emit(_):
+                    pass
+                req = await sched.generate(f"{group}-{i}", Prompt([1, 22 + i, 31, 42]),
+                                           GenerateParams(max_tokens=10 + i), emit)
+                assert req.state == "done"
+                return req.generated
+
+            refs = [await generate(i, 0) for i in range(4)]
+            assert await asyncio.gather(*(generate(i, 1) for i in range(4))) == refs
+            assert 4 in calls and 3 in calls and 2 in calls
+        finally:
+            await sched.stop()
+            await b.close()
+
+    asyncio.run(run())
+
+
+def test_batch_admission_reserves_kv_growth_per_slot():
+    from types import SimpleNamespace
+
+    b = _make_fake_backend()
+    b.volume.supports_batch = True
+    b.manifest = {"windows": [64, 256, 1280, 2304, 4352, 8448, 12544, 16640,
+                              24832, 33024, 49408, 65792, 98560, 131072]}
+    sched = Scheduler(b, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+    try:
+        short = SimpleNamespace(prompt_len=2048, params=GenerateParams(max_tokens=256))
+        long = SimpleNamespace(prompt_len=65536, params=GenerateParams(max_tokens=256))
+        assert sched.reservation(long) == b.linear_state_bytes + b.kv_bytes_per_token * (49408 + 65792)
+        # Simulate available budgets after static model allocations.
+        sched.kv_budget_bytes = 512 << 20
+        sched._active = [short] * 3
+        assert sched._fits(short)
+        assert not sched._fits(long)
+        sched._active = [long] * 3
+        sched.kv_budget_bytes = sched.reservation(long) * 4
+        assert sched._fits(long)
+        sched.kv_budget_bytes -= 1
+        assert not sched._fits(long)
+    finally:
+        b._executor.shutdown(wait=True)
