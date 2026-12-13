@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.71 Qwen3.6-35B-A3B & Qwen4-35B-A3B 全系 35B MoE 跨会话合批解码（B∈{2,4}）（8b43ade5，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`8b43ade54213a59399da723e3131e718b4913eea` 的完整 `native/` 目录，
+子树为 `256b1bb0d5ca563252091913d4b1a2cec18d0e46`。在 CV84X6 10152（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `387ae01ace4d813338ae37a29a8104b52dba1a8ba42feeb2cbafd88fd8920829`（2531560 字节）。
+
+同步 MYS-3498（`cv84x6-llm-server` PR #193、`tpu-mlir` PR #25：`qwen3.6-35b-a3b-128k` 与 `huihui-qwen3.6-35b-a3b-128k-r10`）与 MYS-3500（`cv84x6-llm-server` PR #194、`tpu-mlir` PR #26：`qwen4-35b-a3b-128k` 与 `huihui-qwen4-35b-a3b-128k`）：至此全部 8 款对话模型（3 款 Dense + 5 款 35B-A3B MoE）全量支持跨会话权重复用合批解码（`B∈{1,2,4}`）。完整保留全部 184 个既有 `cv_*` C API 导出符号并新增 `cv_q36m_supports_batch`、`cv_q36m_step_batch`、`cv_q4f_supports_batch`、`cv_q4f_step_batch`（共 188 个 `cv_*` 入口，零删减）；`10160` 实测 Qwen3.6 4 路原生 `76.22 tok/s`（`1.59×`）/ 8K `68.47` / `8K+3×512` `74.17`（`1.66×`）/ SSE `72.76 tok/s`，`EVB 10.42.0.63` 实测 Qwen4 4 路原生 `65.49 tok/s`（`1.69×`）/ eMMC 2G `65.37` / 4K-8K QSA `47.12-47.02` / `8K+3×512` `57.58` / SSE `62.30 tok/s`，全系 100% 逐 token 隔离与 384 MiB NaN 投毒 NIAH 全中。
+
 ## v0.6.70 MiniCPM-V-4.7-35B-A3B 128K 跨会话合批解码（B∈{2,4}）（bc332808，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
