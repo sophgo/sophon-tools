@@ -318,6 +318,22 @@ WEMM_OMNI_3B_ARTIFACTS = (
      19_990_377, "5a357686a16d9bdb8623819a0b9a906b"),
 )
 
+QWEN38_27B_128K_ID = "qwen3.8-27b-128k"
+QWEN38_27B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN38_27B_128K_ID}/"
+QWEN38_27B_128K_ARTIFACTS = (
+    ("qwen3.8-27b_vit_w4lm_seq131072_fused4.bmodel", 15945334784, "a8c14514af49c6f21a40d08608430311"),
+    ("config/chat_template.jinja", 8952, "519239a4908bb1f805bbce5fa8c8a242"),
+    ("config/config.json", 15874, "79310d7845b4864be7bacb1eb6ff2d1a"),
+    ("config/generation_config.json", 214, "f05c15a1d2be3ce7f64f39a049ec6846"),
+    ("config/preprocessor_config.json", 443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
+    ("config/processor_config.json", 1191, "0c49ac5889183510aa4a1ad947d302f8"),
+    ("config/tokenizer.json", 19989325, "4010c9c068169f29bca5d89c5d8e967c"),
+    ("config/tokenizer_config.json", 1166, "52c66910627ac6acac9246f347d3fc1c"),
+    ("embed_w8.bin", 1291264064, "918902424e618ff46f1b556893ad2efa"),
+    ("model-manifest.json", 3832, "984ed64a115ae205907c31d709bd7a54"),
+    ("mtp_norm.bin", 20480, "bdccfb2353cd2022669dd1ab77dd3fe2"),
+)
+
 QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
 QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
 QWEN35_9B_128K_ARTIFACTS = (
@@ -428,6 +444,7 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     HUIHUI_QWEN4_128K_ID: tuple(path for path, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
     QWEN36_128K_ID: tuple(path for path, _, _ in QWEN36_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
+    QWEN38_27B_128K_ID: tuple(path for path, _, _ in QWEN38_27B_128K_ARTIFACTS),
     QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
     QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
     MINICPMV47_128K_ID: tuple(path for path, _, _ in MINICPMV47_128K_ARTIFACTS),
@@ -528,6 +545,23 @@ CATALOG: list[dict] = [
         "prefix_cache": True,
     },
     # -- the dense Qwen3.5 sizes (MYS-2754) ---------------------------------
+    {
+        "id": QWEN38_27B_128K_ID,
+        "kind": "chat",
+        "title": "Qwen3.8-27B 长上下文 128k (int4 AutoRound, 4core 静态融合, W4 lm_head, 视觉, MTP-1)",
+        "dfss": QWEN38_27B_128K_PREFIX + QWEN38_27B_128K_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": QWEN38_27B_128K_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in QWEN38_27B_128K_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[QWEN38_27B_128K_ID]),
+        "size_bytes": sum(size for _, size, _ in QWEN38_27B_128K_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 131072,
+        "prefix_cache": True,
+    },
     # Same `qwen3_5` architecture as the 35B-A3B above but *dense*: no MoE, and
     # 32 layers of which 8 are full attention. Compiled with the identical
     # parameter set (128k, ``--use_history_kv``, ``--chunk_length 2048``,
@@ -1364,6 +1398,7 @@ def _file_head_tail_digest(path: Path, size_bytes: int) -> tuple[str, str, bytes
 _EMW8_EMBED_MODELS = frozenset({
     HUIHUI_ID,
     QWEN36_128K_ID,
+    QWEN38_27B_128K_ID,
     QWEN35_9B_128K_ID,
     QWEN35_4B_128K_ID,
 })

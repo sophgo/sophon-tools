@@ -282,6 +282,7 @@ def test_catalog_lists_the_release_models(client):
         "huihui-qwen4-35b-a3b-128k",
         "qwen3.6-35b-a3b-128k",
         "huihui-qwen3.6-35b-a3b-128k-r10",
+        "qwen3.8-27b-128k",
         # MYS-2754: the dense sizes. They exist for the boards that cannot give a
         # chat model 23 GB of NPU, which is most of them once the auxiliary
         # models are resident (docs/qwen35-small.md).
@@ -301,6 +302,7 @@ def test_catalog_lists_the_release_models(client):
             "huihui-qwen4-35b-a3b-128k",
             "qwen3.6-35b-a3b-128k",
             "huihui-qwen3.6-35b-a3b-128k-r10",
+            "qwen3.8-27b-128k",
             "qwen3.5-9b-128k",
             "qwen3.5-4b-128k",
             "minicpm-v-4.7-35b-a3b",
