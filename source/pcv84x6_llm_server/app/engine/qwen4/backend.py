@@ -14,7 +14,7 @@ from ..base import EngineBackend, Session
 from ..prefix_cache import default_max_bytes
 from .bmrt import DeviceModel
 from .fused4_volume import Fused4Volume
-from .layout import expected_networks, fused4_networks, tpu_networks, volume_manifest
+from .layout import batch_networks, expected_networks, fused4_networks, tpu_networks, volume_manifest
 from .tokenizer import encode, load_tokenizer
 from .tpu_volume import TpuSequence, TpuVolume
 
@@ -88,6 +88,8 @@ class Qwen4Backend(EngineBackend):
                     expert_mlp_4x=bool(manifest.get("expert_mlp_4x_lens")),
                     expert_mlp_2x=("expert_mlp_2x_lens" in manifest) if manifest.get("batched_prefill") else None,
                 )
+                if manifest.get("decode_batches") == [1, 2, 4]:
+                    names.update(batch_networks())
                 if names != self.volume.networks or len(names) != manifest["network_count"]:
                     raise ValueError("Qwen4 fused4 network inventory differs from the compiled layout")
             except BaseException:
@@ -180,6 +182,46 @@ class Qwen4Backend(EngineBackend):
         if 128 <= sys_end < n and im_start in toks[sys_end:]:
             return [sys_end]
         return []
+
+    batch_env = "CV84X6_Q4_BATCH"
+
+    @property
+    def supports_batch(self):
+        return bool(getattr(self.volume, "supports_batch", False))
+
+    def kv_peak_rows(self, tokens):
+        # The scheduler accounts for linear state separately. Include the
+        # slot's dense KV + mixed history and old/new archives during growth.
+        row = 20480
+        linear = getattr(self, "linear_state_bytes", 0)
+        base = max(2304, (getattr(self, "session_state_bytes", 0) - linear + row - 1) // row)
+        if tokens <= 2048:
+            return base
+        need = min(131072, tokens + 256)
+        prev = 0
+        for size in (8192, 16384, 32768, 65536, 131072):
+            if size >= need:
+                # Each live archive also owns ten padded BF16 key tables.
+                return base + prev + size + (2 if prev else 1) * 4096
+            prev = size
+        raise ValueError("Qwen4 context exceeds supported KV capacity")
+
+    async def step_batch(self, sessions):
+        if (not self.supports_batch or not 2 <= len(sessions) <= 4
+                or not all(s.owner is self and s.batch_ready for s in sessions)
+                or len({s._slot_id for s in sessions}) != len(sessions)):
+            raise ValueError("Expected distinct, ready sessions on this Qwen4 volume")
+        tokens = [s.pending for s in sessions]
+        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+                            tokens, executor=self._executor)
+        if len(result) != len(tokens):
+            raise RuntimeError("Incomplete Qwen4 batch")
+        for session, token, nxt in zip(sessions, tokens, result):
+            session.consumed_tokens.append(token)
+            session._slot_len += 1
+            session._token_len = session._slot_len
+            session.pending = session.next_id = nxt
+        return result
 
     async def new_session(self):
         multi_slot = bool(
@@ -389,6 +431,12 @@ class Fused4ChatSession(VolumeChatSession):
         self._burst_done = True
         self._burst_fut = None
         self._burst_event = None
+
+    @property
+    def batch_ready(self):
+        with self._burst_cond:
+            return (self._multi_slot and not self._closed and self.pending is not None
+                    and self._burst_fut is None and not self._burst_ready and self._burst_done)
 
     @property
     def token_len(self):

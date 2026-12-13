@@ -183,14 +183,14 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert entry["prefix_cache"] is True
     assert QWEN4_128K_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
     assert QWEN4_128K_ARTIFACTS[0] == (
-        "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_qsa.bmodel",
-        19_079_712_768,
-        "8893be97d6527fe989477b94b6eb1e2f",
+        "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
+        19_104_190_464,
+        "bf4d7413ac02f62e09a68aa314f0be91",
     )
     assert QWEN4_128K_ARTIFACTS[3] == (
         "model-manifest.json",
-        2_817,
-        "f1bd76e876906f2035ff642c1dd25e00",
+        2_863,
+        "e0cd40690f65cfdea96dc210dc6ebb53",
     )
     assert len(entry["files"]) == 9
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])

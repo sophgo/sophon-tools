@@ -10115,6 +10115,471 @@ struct FastEngine {
     return ok;
   }
 
+  // A cohort owns packed recurrent/conv state only while its lane order
+  // remains stable. KV rows and QSA keys always belong to the original slot.
+  struct Batch {
+    const bm_net_info_t* graph[2][12]{};
+    const bm_net_info_t* fa[4]{};
+    bool enabled = false;
+    int count = 0, bank = 0;
+    int ids[4]{};
+    bm_device_mem_t rec[kNumLinear]{}, conv[2][kNumStages]{}, hist[2]{};
+    bm_device_mem_t res[2]{}, qg[2]{}, inj[2]{}, attn{}, dummy{}, ple{}, cos{}, sin{};
+    bm_device_mem_t mask[4]{}, score[4]{}, index[4]{}, tc[4]{}, ts[4]{};
+    void *m[4]{}, *sc[4]{}, *ix[4]{}, *c[4]{}, *s[4]{};
+    bm_device_mem_t logits[4]{}, values{}, indices{};
+    void *val{}, *idx{};
+  } cb;
+  static constexpr size_t cb_conv = size_t(kLinearPerStage) * kConvDim * kConvK * 2;
+  static constexpr size_t cb_hist = size_t(kPleHistCols) * kResDim * 2;
+  static constexpr size_t cb_rec = kRecElems * 2u;
+
+  bool init_batch(const std::unordered_set<std::string>& names) {
+    if (!use_shift_stage || !use_cpu_ple || !use_cpu_embed || !use_cpu_rope || !use_lm_argmax ||
+        !ion_kv_default_enabled || !qsa_score_is_bf16 || !qsa_group_is_bf16 || !qsa_kv_gather_net)
+      return true;
+    auto get = [&](const std::string& name, int ni, int no) -> const bm_net_info_t* {
+      const auto* n = names.count(name) ? bmrt_get_network_info(rt, name.c_str()) : nullptr;
+      if (!n || n->input_num != ni || n->output_num != no || n->stage_num != 1) return nullptr;
+      return n;
+    };
+    int w = 0;
+    for (int win : {64, 128, 512, 2304}) {
+      cb.fa[w] = get("qwen4_cb_fa_" + std::to_string(win), 4, 1);
+      if (!cb.fa[w++]) return true;
+    }
+    for (int b : {2, 4}) {
+      auto& g = cb.graph[b / 2 - 1];
+      const auto suffix = "_b" + std::to_string(b);
+      g[0] = get("qwen4_cb_shift_head" + suffix, 9, 5 + 3 * b);
+      for (int s = 0; s < 9; ++s)
+        g[s + 1] = get("qwen4_cb_shift_stage_" + std::to_string(s) + suffix, 10, 4 + 3 * b);
+      g[10] = get("qwen4_cb_shift_tail" + suffix, 4, 1);
+      g[11] = get("qwen4_cb_lm_head" + suffix, 1, 6);
+      for (const auto* n : g)
+        if (!n) return true;
+    }
+    const auto avail = read_ion_npu_free_bytes();
+    if (avail && avail < (512ull << 20)) return true;
+    const auto nm = owned_mems.size(), nv = owned_mapped.size();
+    if (allocate_batch()) {
+      cb.enabled = true;
+    } else {
+      // The batch workspace is optional, including on a fragmented 32 GB board.
+      while (owned_mapped.size() > nv) {
+        const auto& m = owned_mapped.back();
+        bm_mem_unmap_device_mem(dev, m.vaddr, static_cast<int>(m.map_size));
+        bm_free_device(dev, m.mem);
+        owned_mapped.pop_back();
+      }
+      while (owned_mems.size() > nm) {
+        bm_free_device(dev, owned_mems.back());
+        owned_mems.pop_back();
+      }
+      cb = Batch{};
+    }
+    return true;
+  }
+
+  bool allocate_batch() {
+    for (auto& x : cb.rec)
+      if (!alloc(&x, 4 * cb_rec)) return false;
+    for (int i = 0; i < 2; ++i) {
+      for (auto& x : cb.conv[i])
+        if (!alloc(&x, 4 * cb_conv)) return false;
+      if (!alloc(&cb.hist[i], 4 * cb_hist) || !alloc(&cb.res[i], 4 * kResDim * 2) ||
+          !alloc(&cb.qg[i], 4 * 8192 * 2) || !alloc(&cb.inj[i], 64))
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+      if (!alloc_mapped(&cb.mask[i], &cb.m[i], 2304 * 2, false) ||
+          !alloc_mapped(&cb.score[i], &cb.sc[i], 32768 * 4, true) ||
+          !alloc_mapped(&cb.index[i], &cb.ix[i], (kQsaTopGroups + 1) * 4, false) ||
+          !alloc_mapped(&cb.tc[i], &cb.c[i], 4 * kRopeDim * 4, false) ||
+          !alloc_mapped(&cb.ts[i], &cb.s[i], 4 * kRopeDim * 4, false) ||
+          !alloc(&cb.logits[i], 4 * kLmChunk * 2))
+        return false;
+    }
+    if (!alloc(&cb.attn, 4 * 4096 * 2) || !alloc(&cb.ple, 4 * kHidden * 2) ||
+        !alloc(&cb.cos, 4 * kRopeDim * 2) || !alloc(&cb.sin, 4 * kRopeDim * 2) || !alloc(&cb.dummy, 8192) ||
+        !alloc_mapped(&cb.values, &cb.val, 64, true) || !alloc_mapped(&cb.indices, &cb.idx, 64, true))
+      return false;
+    return true;
+  }
+
+  bool transfer_batch_state(int lane, bool pack) {
+    auto copy = [&](bm_device_mem_t batch, bm_device_mem_t single, size_t bytes) {
+      const unsigned off = static_cast<unsigned>(lane * bytes);
+      return (pack ? bm_memcpy_d2d_byte(dev, batch, off, single, 0, bytes)
+                   : bm_memcpy_d2d_byte(dev, single, 0, batch, off, bytes)) == BM_SUCCESS;
+    };
+    for (int l = 0; l < kNumLinear; ++l)
+      if (!copy(cb.rec[l], rec_buf[l], cb_rec)) return false;
+    for (int s = 0; s < kNumStages; ++s)
+      if (!copy(cb.conv[cb.bank][s], conv_stage_buf[conv_bank][s], cb_conv)) return false;
+    return copy(cb.hist[cb.bank], ple_hist_buf[ple_bank], cb_hist);
+  }
+
+  bool flush_batch() {
+    if (!cb.count) return true;
+    const int saved = active_slot_id;
+    for (int i = 0; i < cb.count; ++i)
+      if (!select_session(cb.ids[i]) || !transfer_batch_state(i, false)) return false;
+    if (!sync_dev()) return false;
+    cb.count = 0;
+    return select_session(saved);
+  }
+
+  struct DecodeLane {
+    int pos, win, score_stage, prev, older;
+    int gather_stage;
+    bm_device_mem_t k[kNumStages], v[kNumStages], mixed[kNumStages];
+    bm_device_mem_t tail[kNumStages], keys[kNumStages], hk[kNumStages], hv[kNumStages];
+    bm_device_mem_t arch_k[kNumStages], arch_v[kNumStages];
+    bool sparse() const { return pos >= kQsaExactThreshold; }
+    int row() const { return pos % kQsaGroup; }
+    int complete() const { return (pos + 1) / kQsaGroup; }
+  };
+
+  // Prepare metadata before launching any of the shared graphs. The
+  // per-slot archive check also handles a just-completed dense prefix.
+  bool prepare_lane(int i, DecodeLane& l) {
+    l.pos = length;
+    l.prev = ple_prev[1];
+    l.older = ple_prev[0];
+    l.win = l.sparse() ? 2304 : stage_wins[0][pick_stage_idx(0, length)];
+    if (l.sparse()) {
+      l.score_stage = pick_qsa_score_stage(1, l.complete());
+      if (l.score_stage < 0 || !ensure_ion_kv_archived(1) || !ion_kv_active ||
+          ion_qsa_keys_cap < qsa_score_configs[l.score_stage].second)
+        return false;
+      l.gather_stage = pick_qsa_kv_gather_stage(ion_kv_groups_cap, kQsaTopGroups + 1);
+      if (l.gather_stage < 0) return false;
+      const int g = length / kQsaGroup;
+      if (qsa_groups_done < g) {
+        if (!prepare_ion_qsa_history()) return false;
+      } else if (l.row() && (qsa_tail_valid_start != g * 4 || qsa_tail_valid_rows < l.row())) {
+        if (!ensure_host_hist_synced()) return false;
+      }
+      if (!ensure_ion_qsa_keys_synced() || !ensure_qsa_tail_mixed_ready(g * 4, l.row()) ||
+          !ensure_ion_kv_zeroed_upto(length + 1, length))
+        return false;
+    }
+    for (int s = 0; s < kNumStages; ++s) {
+      const size_t off = size_t(length) * kKvRowBytes;
+      // Capture the device handles once. No slot swaps while the TPU is
+      // consuming earlier graphs in this round.
+      l.hk[s] = hk_buf[s];
+      l.hv[s] = hv_buf[s];
+      if (l.sparse()) {
+        l.keys[s] = ion_qsa_keys[s];
+        l.tail[s] = qsa_tail_mixed_buf[s];
+        l.arch_k[s] = ion_hk_arch[s];
+        l.arch_v[s] = ion_hv_arch[s];
+      }
+      l.k[s] = view_mem(l.sparse() ? ion_hk_arch[s] : hk_buf[s], off, kKvRowBytes);
+      l.v[s] = view_mem(l.sparse() ? ion_hv_arch[s] : hv_buf[s], off, kKvRowBytes);
+      l.mixed[s] = view_mem(l.sparse() ? qsa_tail_mixed_buf[s] : dev_mixed_hist[s],
+                            size_t(l.sparse() ? l.row() : length) * kHidden * 2, kHidden * 2);
+    }
+    uint16_t mask[2304];
+    const int used = l.sparse() ? kQsaBudget + (l.row() == 3 ? 0 : l.row() + 1) : l.pos + 1;
+    std::fill_n(mask, used, 0);
+    std::fill(mask + used, mask + l.win, f32_to_bf16(-10000.f));
+    std::memcpy(cb.m[i], mask, l.win * 2);
+    return true;
+  }
+
+  bool batch_score(int s, int i, const DecodeLane& l) {
+    const auto* g = qsa_group_net[s];
+    const bool q1 = l.row() != 3 && qsa_group_q1_stage >= 0;
+    const auto& st = g->stages[q1 ? qsa_group_q1_stage : 0];
+    bm_tensor_t in[3] = {make_t(q1 ? l.mixed[s] : l.tail[s], g->input_dtypes[0], st.input_shapes[0]),
+                         make_t(cb.tc[i], g->input_dtypes[1], st.input_shapes[1]),
+                         make_t(cb.ts[i], g->input_dtypes[2], st.input_shapes[2])};
+    auto key = l.row() == 3 ? view_mem(l.keys[s], size_t(l.pos / 4) * 256, 256) : qsa_comp_out_dev;
+    bm_tensor_t out[2] = {make_t(qsa_queries_dev, g->output_dtypes[0], st.output_shapes[0]),
+                          make_t(key, g->output_dtypes[1], st.output_shapes[1])};
+    if (!launch(g, in, out)) return false;
+    const auto* n = qsa_score_net;
+    const auto& ss = n->stages[l.score_stage];
+    const auto q = view_mem(qsa_queries_dev, q1 ? 0 : l.row() * 1024, 1024);
+    bm_tensor_t ins[2] = {make_t(q, n->input_dtypes[0], ss.input_shapes[0]),
+                          make_t(l.keys[s], n->input_dtypes[1], ss.input_shapes[1])};
+    bm_tensor_t result = make_t(cb.score[i], n->output_dtypes[0], ss.output_shapes[0]);
+    return launch(n, ins, &result);
+  }
+
+  bool batch_attention(int s, int i, const DecodeLane& l) {
+    if (l.sparse()) {
+      const size_t bytes = align_64(l.complete() * (qsa_score_output_is_bf16 ? 2u : 4u));
+      if (bm_mem_invalidate_partial_device_mem(dev, &cb.score[i], 0, bytes) != BM_SUCCESS) return false;
+      int32_t idx[kQsaTopGroups + 1];
+      if (qsa_score_output_is_bf16)
+        fast_top_k_sorted_bf16(static_cast<const uint16_t*>(cb.sc[i]), l.complete(), kQsaTopGroups, idx);
+      else
+        fast_top_k_sorted(static_cast<const float*>(cb.sc[i]), l.complete(), kQsaTopGroups, idx);
+      const bool included = l.row() == 3 && idx[kQsaTopGroups - 1] == l.pos / 4;
+      idx[kQsaTopGroups] = included ? 0 : l.pos / 4;
+      if (l.row() == 3)
+        static_cast<uint16_t*>(cb.m[i])[kQsaBudget + 3] = included ? f32_to_bf16(-10000.f) : 0;
+      std::memcpy(cb.ix[i], idx, sizeof(idx));
+      cpu_dsb_sy();
+      const auto* gather = qsa_kv_gather_net;
+      const auto& gs = gather->stages[l.gather_stage];
+      bm_tensor_t src[3] = {make_t(l.arch_k[s], gather->input_dtypes[0], gs.input_shapes[0]),
+                            make_t(l.arch_v[s], gather->input_dtypes[1], gs.input_shapes[1]),
+                            make_t(cb.index[i], gather->input_dtypes[2], gs.input_shapes[2])};
+      bm_tensor_t dst[2] = {make_t(l.hk[s], gather->output_dtypes[0], gs.output_shapes[0]),
+                            make_t(l.hv[s], gather->output_dtypes[1], gs.output_shapes[1])};
+      if (!launch(gather, src, dst)) return false;
+    }
+    const auto* n = cb.fa[l.win == 64 ? 0 : l.win == 128 ? 1 : l.win == 512 ? 2 : 3];
+    const auto& st = n->stages[0];
+    bm_tensor_t in[4] = {
+        make_t(view_mem(cb.qg[s & 1], i * 16384, 8192), n->input_dtypes[0], st.input_shapes[0]),
+        make_t(l.hk[s], n->input_dtypes[1], st.input_shapes[1]),
+        make_t(l.hv[s], n->input_dtypes[2], st.input_shapes[2]),
+        make_t(cb.mask[i], n->input_dtypes[3], st.input_shapes[3])};
+    bm_tensor_t out = make_t(view_mem(cb.attn, i * 8192, 8192), n->output_dtypes[0], st.output_shapes[0]);
+    return launch(n, in, &out);
+  }
+
+  bool batch_shift(int s, int count, int b, const DecodeLane* lanes) {
+    const auto* net = cb.graph[b / 2 - 1][s];
+    const auto& st = net->stages[0];
+    bm_tensor_t in[10], out[17];
+    int ni = 0, no = 0;
+    auto input = [&](bm_device_mem_t m) {
+      in[ni] = make_t(m, net->input_dtypes[ni], st.input_shapes[ni]);
+      ++ni;
+    };
+    auto output = [&](bm_device_mem_t m) {
+      out[no] = make_t(m, net->output_dtypes[no], st.output_shapes[no]);
+      ++no;
+    };
+    input(cb.res[s & 1]);
+    if (s) {
+      input(cb.qg[(s - 1) & 1]);
+      input(cb.inj[(s - 1) & 1]);
+      input(cb.attn);
+    }
+    output(cb.res[(s + 1) & 1]);
+    if (s < kNumStages) {
+      input(cb.conv[cb.bank][s]);
+      for (int j = 0; j < 3; ++j) input(cb.rec[3 * s + j]);
+      input(cb.cos);
+      input(cb.sin);
+      if (!s) {
+        input(cb.ple);
+        input(cb.hist[cb.bank]);
+      }
+      output(cb.conv[1 - cb.bank][s]);
+      output(cb.qg[s & 1]);
+      for (int i = 0; i < b; ++i) output(i < count ? lanes[i].k[s] : view_mem(cb.dummy, 0, 1024));
+      for (int i = 0; i < b; ++i) output(i < count ? lanes[i].v[s] : view_mem(cb.dummy, 1024, 1024));
+      output(cb.inj[s & 1]);
+      if (!s) output(cb.hist[1 - cb.bank]);
+      for (int i = 0; i < b; ++i) output(i < count ? lanes[i].mixed[s] : view_mem(cb.dummy, 2048, 4096));
+    }
+    return ni == net->input_num && no == net->output_num && launch(net, in, out);
+  }
+
+  bool batch_lm(int count, int b, int* tokens) {
+    const auto* n = cb.graph[b / 2 - 1][11];
+    const auto& st = n->stages[0];
+    bm_tensor_t in = make_t(cb.res[1], n->input_dtypes[0], st.input_shapes[0]);
+    bm_tensor_t out[6];
+    for (int j = 0; j < 6; ++j)
+      out[j] = make_t(j < 4    ? cb.logits[j]
+                      : j == 4 ? cb.values
+                               : cb.indices,
+                      n->output_dtypes[j], st.output_shapes[j]);
+    float vals[16];
+    int32_t ids[16];
+    if (!launch(n, &in, out) || !sync_dev() || !read_cached(cb.values, cb.val, vals, b * 16) ||
+        !read_cached(cb.indices, cb.idx, ids, b * 16))
+      return false;
+    for (int i = 0; i < count; ++i) {
+      int best = 0;
+      for (int j = 1; j < 4; ++j)
+        if (vals[4 * i + j] > vals[4 * i + best]) best = j;
+      tokens[i] = best * kLmChunk + ids[4 * i + best];
+    }
+    return true;
+  }
+
+  bool step_batch(int count, const int* ids, const int32_t* tok, int* result) {
+    if (!cb.enabled || failed || count < 2 || count > 4 || !ids || !tok || !result) return false;
+    const int b = count == 2 ? 2 : 4;
+    const double start = now_us();
+    const bool change = cb.count != count || !std::equal(ids, ids + count, cb.ids);
+    for (int i = 0; i < count; ++i) {
+      if (std::find(ids, ids + i, ids[i]) != ids + i || tok[i] < 0 || tok[i] >= kVocab ||
+          !select_session(ids[i]) || length <= 0 || length >= capacity || position < 0 ||
+          position >= capacity)
+        return false;
+    }
+    if (change && !flush_batch()) return false;
+    FgBusyGuard guard(this);
+    DecodeLane lanes[4]{};
+    int sparse = 0;
+    for (int i = 0; i < count; ++i) {
+      auto& l = lanes[i];
+      if (!select_session(ids[i])) return false;
+      if (!prepare_lane(i, l)) {
+        // No token has advanced yet. A slot without a device archive can
+        // use the established single-session host KV fallback.
+        if (hw_fault || !flush_batch()) return false;
+        for (int j = 0; j < count; ++j)
+          if (!select_session(ids[j]) || !append(tok + j, 1, nullptr, nullptr, 0, result + j, nullptr))
+            return false;
+        return true;
+      }
+      if (change && !transfer_batch_state(i, true)) return false;
+      sparse += l.sparse();
+    }
+    if (change && !sync_dev()) return false;
+    if (change && b != count) {
+      // A padded slot must never inherit NaNs or a cancelled request's state.
+      std::vector<uint8_t> z(cb_rec, 0);
+      auto clear = [&](bm_device_mem_t mem, size_t n) {
+        return bm_memcpy_s2d_partial(dev, view_mem(mem, count * n, n), z.data(), n) == BM_SUCCESS;
+      };
+      for (auto& x : cb.rec)
+        if (!clear(x, cb_rec)) return false;
+      for (auto& x : cb.conv[cb.bank])
+        if (!clear(x, cb_conv)) return false;
+      if (!clear(cb.hist[cb.bank], cb_hist) || !clear(cb.attn, 8192)) return false;
+    }
+    cb.count = count;
+    std::copy(ids, ids + count, cb.ids);
+    const double t0 = now_us();
+    uint16_t emb[4][kResDim]{}, ple[4][kHidden]{}, cos[4][kRopeDim]{}, sin[4][kRopeDim]{};
+    if (ple_mem_mode == PleMemMode::EmmcDirect) {
+      for (int i = 0; i < count; ++i)
+        if (!lookup_ple_token(tok[i], lanes[i].prev, lanes[i].older, ple[i], false)) return false;
+    } else {
+      uint32_t rows[4][kPleMaxHeads];
+      for (int i = 0; i < count; ++i)
+        ple_hash_window(ple_hdr, tok[i], lanes[i].prev, lanes[i].older, rows[i]);
+      const int nh = ple_hdr.num_heads;
+      pool4.run([&](int tid, int nt) {
+        for (int r = tid; r < count * nh; r += nt) {
+          const int h = r % nh, i = r / nh;
+          ple_unpack_row_bf16(ple_head_ptrs[h] + size_t(rows[i][h]) * ple_hdr.row_stride,
+                              ple[i] + h * cv84x6::q4cpu::kPleHeadDim);
+        }
+      });
+      ple_stats.lookups += nh * count;
+      ple_stats.hits += nh * count;
+      ple_stats.bigram_lookups += nh * count / 2;
+      ple_stats.bigram_hits += nh * count / 2;
+      ple_stats.trigram_lookups += nh * count / 2;
+      ple_stats.trigram_hits += nh * count / 2;
+    }
+    const double t1 = now_us();
+    ple_stats.last_decode_ple_us = t1 - t0;
+    ple_stats.decode_steps += count;
+    for (int i = 0; i < count; ++i) {
+      if (!select_session(ids[i])) return false;
+      auto& l = lanes[i];
+      uint16_t h[kHidden];
+      embed_unpack_row_bf16(embed_base_ptr + size_t(tok[i]) * embed_hdr.row_stride, kHidden, h);
+      tile4_row_bf16(emb[i], h);
+      float c[kRopeDim], sn[kRopeDim];
+      position = mrope.step(position, -1, c, sn, cos[i], sin[i]);
+      cos_hist.insert(cos_hist.end(), c, c + kRopeDim);
+      sin_hist.insert(sin_hist.end(), sn, sn + kRopeDim);
+      if (tok[i] != eos_id)
+        session_trans.record(l.older == eos_id ? -1 : l.older, l.prev == eos_id ? -1 : l.prev, tok[i]);
+      ple_prev[0] = tok[i] == eos_id ? eos_id : l.prev;
+      ple_prev[1] = tok[i];
+      if (l.sparse()) {
+        ion_kv_dirty_rows = std::max(ion_kv_dirty_rows, length + 1);
+        const bool q1 = l.row() != 3 && qsa_group_q1_stage >= 0;
+        const int base = l.pos - (q1 ? 0 : l.row()) - hist_base;
+        if (base < 0 || size_t(l.pos - hist_base + 1) * kRopeDim > cos_hist.size()) return false;
+        auto fill = [&](void* dst, const std::vector<float>& src) {
+          const int n = (q1 ? 1 : l.row() + 1) * kRopeDim;
+          std::memset(dst, 0, 4 * kRopeDim * 4);
+          const float* ptr = src.data() + size_t(base) * kRopeDim;
+          if (qsa_group_cs_is_bf16) {
+            for (int j = 0; j < n; ++j) static_cast<uint16_t*>(dst)[j] = f32_to_bf16(ptr[j]);
+          } else
+            std::memcpy(dst, ptr, n * 4);
+        };
+        fill(cb.c[i], cos_hist);
+        fill(cb.s[i], sin_hist);
+      }
+    }
+    cpu_dsb_sy();
+    if (bm_memcpy_s2d_partial(dev, cb.res[0], emb, b * sizeof(emb[0])) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(dev, cb.ple, ple, b * sizeof(ple[0])) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(dev, cb.cos, cos, b * sizeof(cos[0])) != BM_SUCCESS ||
+        bm_memcpy_s2d_partial(dev, cb.sin, sin, b * sizeof(sin[0])) != BM_SUCCESS)
+      return false;
+    double trunk = 0, attention = 0, submit = 0;
+    const double t2 = now_us();
+    if (!batch_shift(0, count, b, lanes)) return false;
+    for (int s = 0; s < kNumStages; ++s) {
+      if (profile && !sync_dev()) return false;
+      const double ta = profile ? now_us() : 0;
+      if (sparse) {
+        for (int i = 0; i < count; ++i)
+          if (lanes[i].sparse() && !batch_score(s, i, lanes[i])) return false;
+        if (!sync_dev()) return false;
+      }
+      for (int i = 0; i < count; ++i)
+        if (!batch_attention(s, i, lanes[i])) return false;
+      if (profile && !sync_dev()) return false;
+      const double ts = profile ? now_us() : 0;
+      if (!batch_shift(s + 1, count, b, lanes)) return false;
+      if (profile) {
+        submit += now_us() - ts;
+        attention += ts - ta;
+      }
+      // Between score barriers: count FA + sparse gather + one shift +
+      // 2*sparse score launches. Only four sparse lanes exceed 16.
+      if ((sparse ? sparse == 4 : s % 3 == 2) && !sync_dev()) return false;
+    }
+    if (profile && !sync_dev()) return false;
+    const double tl = now_us();
+    if (!batch_lm(count, b, result)) return false;
+    cb.bank = 1 - cb.bank;
+    for (int i = 0; i < count; ++i) {
+      if (!select_session(ids[i])) return false;
+      const auto& l = lanes[i];
+      if (l.sparse()) {
+        ion_kv_archived_len = length + 1;
+        if (l.row() == 3) {
+          qsa_groups_done = (length + 1) / 4;
+          ion_qsa_keys_synced = qsa_groups_done;
+          hist_base = host_hist_synced = length + 1;
+          cos_hist.clear();
+          sin_hist.clear();
+          for (auto& x : mixed_hist) x.clear();
+          qsa_tail_valid_start = -1;
+          qsa_tail_valid_rows = 0;
+        } else {
+          qsa_tail_valid_start = length - l.row();
+          qsa_tail_valid_rows = l.row() + 1;
+        }
+      }
+      ++length;
+      invalidate_qsa_slot_cache();
+    }
+    if (profile) {
+      trunk = tl - t2 - attention;
+      std::fprintf(stderr,
+                   "[q4f-cb] active=%d b=%d sparse=%d state_us=%.1f ple_us=%.1f front_us=%.1f trunk_us=%.1f "
+                   "attention_us=%.1f stage_submit_us=%.1f lm_us=%.1f total_us=%.1f\n",
+                   count, b, int(sparse), t0 - start, t1 - t0, t2 - t1, trunk, attention, submit,
+                   now_us() - tl, now_us() - start);
+    }
+    return true;
+  }
+
   bool append(const int32_t* token_ids, int count,
               const int32_t* patches, const float* image_embeds, int num_image_embeds,
               int* out_next, float* out_logits) {
@@ -12288,7 +12753,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
     e->swap_slot_with_active(*e->slots[0]);
     e->active_slot_id = 0;
   }
-  if (!e->reset()) return nullptr;
+  if (!e->init_batch(net_names) || !e->reset()) return nullptr;
   // Warm up TPU instruction/kernel caches once at load time so the first user request has zero cold-kernel penalty.
   {
     int dummy_tok = 0;
@@ -12318,7 +12783,7 @@ const char* cv_q4f_net_name(void* handle, int index) {
 
 bool cv_q4f_reset(void* handle) {
   auto* e = static_cast<FastEngine*>(handle);
-  return e && e->reset();
+  return e && e->flush_batch() && e->reset();
 }
 
 int cv_q4f_length(void* handle) {
@@ -12335,7 +12800,7 @@ bool cv_q4f_append(void* handle, const int32_t* token_ids, int count,
                    const int32_t* patches, const float* image_embeds, int num_image_embeds,
                    int* out_next_token, float* out_logits_opt) {
   auto* e = static_cast<FastEngine*>(handle);
-  return e && e->append(token_ids, count, patches, image_embeds, num_image_embeds,
+  return e && e->flush_batch() && e->append(token_ids, count, patches, image_embeds, num_image_embeds,
                         out_next_token, out_logits_opt);
 }
 
@@ -12346,12 +12811,12 @@ size_t cv_q4f_snapshot_size(void* handle) {
 
 bool cv_q4f_snapshot_save(void* handle, uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
   auto* e = static_cast<FastEngine*>(handle);
-  return e && e->save_snapshot(dst, max_bytes, out_bytes);
+  return e && e->flush_batch() && e->save_snapshot(dst, max_bytes, out_bytes);
 }
 
 bool cv_q4f_snapshot_restore(void* handle, const uint8_t* src, size_t bytes) {
   auto* e = static_cast<FastEngine*>(handle);
-  return e && e->restore_snapshot(src, bytes);
+  return e && e->flush_batch() && e->restore_snapshot(src, bytes);
 }
 
 void cv_q4f_ple_stats(void* handle, CvQ4fPleStats* out_stats) {
@@ -12395,6 +12860,19 @@ bool cv_q4f_ple_wait_warmup(void* handle, int timeout_ms) {
   return e && e->wait_warmup(timeout_ms);
 }
 
+bool cv_q4f_supports_batch(void* handle) {
+  auto* e = static_cast<FastEngine*>(handle);
+  return e && e->cb.enabled;
+}
+
+bool cv_q4f_step_batch(void* handle, int count, const int* slots, const int32_t* tokens, int* result) {
+  auto* e = static_cast<FastEngine*>(handle);
+  if (!e) return false;
+  if (e->step_batch(count, slots, tokens, result)) return true;
+  if (e->cb.enabled) e->sync_dev();
+  return false;
+}
+
 int cv_q4f_session_create(void* handle) {
   auto* e = static_cast<FastEngine*>(handle);
   return e ? e->create_session() : -1;
@@ -12402,7 +12880,7 @@ int cv_q4f_session_create(void* handle) {
 
 bool cv_q4f_session_destroy(void* handle, int slot_id) {
   auto* e = static_cast<FastEngine*>(handle);
-  return e && e->destroy_session(slot_id);
+  return e && e->flush_batch() && e->destroy_session(slot_id);
 }
 
 bool cv_q4f_session_select(void* handle, int slot_id) {

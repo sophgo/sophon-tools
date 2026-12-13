@@ -471,6 +471,44 @@ void test_cpu_helpers() {
   }
 }
 
+void populate_batch(FakeNetHolder& h, const std::vector<int>& windows, int vocab) {
+  using Shapes = std::vector<std::vector<int>>;
+  auto bf = [](size_t count) { return std::vector<bm_data_type_t>(count, BM_BFLOAT16); };
+  std::vector<Shapes> fa_in, fa_out;
+  for (int w : windows) {
+    fa_in.push_back({{1,1,16,256}, {1,w,2,256}, {1,w,2,256}, {1,1,1,w/2},
+                     {1,1,2,256}, {1,1,2,256}, {1,1,1}});
+    fa_out.push_back({{1,1,4096}});
+  }
+  h.add_multi("qwen36_cb_fa", fa_in, bf(7), fa_out, bf(1));
+  for (int b : {2,4}) {
+    const std::string suffix = "_b" + std::to_string(b);
+    const std::vector<int> x{1,b,2048}, att{1,b,4096}, rot{1,b,1,64}, conv{1,4,8192};
+    Shapes logits(4, {b,vocab/4});
+    logits.insert(logits.end(), 2, {b,4});
+    auto types = bf(4);
+    types.insert(types.end(), {BM_FLOAT32, BM_INT32});
+    h.add("qwen36_lm_head" + suffix, {x}, bf(1), logits, types);
+    for (int i = 0; i < 40; ++i) {
+      const auto tag = (i < 10 ? "0" : "") + std::to_string(i) + suffix;
+      if (i % 4 == 3) {
+        Shapes out{{1,b,16,256}, att};
+        out.insert(out.end(), b*2, {1,1,2,256});
+        h.add("qwen36_cb_pre_" + tag, {x,rot,rot}, bf(3), out, bf(out.size()));
+        h.add("qwen36_cb_post_" + tag, {x,att,att}, bf(3), {x,{1,b,8}}, bf(2));
+      } else {
+        Shapes in{x}, out{x};
+        for (int j = 0; j < b; ++j) {
+          in.insert(in.end(), {conv, {1,32,128,128}});
+          out.push_back(conv);
+        }
+        out.push_back({1,b,8});
+        h.add("qwen36_cb_gdn_" + tag, in, bf(in.size()), out, bf(out.size()));
+      }
+    }
+  }
+}
+
 void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode, const char* tag) {
   char tmpl[] = "/tmp/q36m_test_XXXXXX";
   char* dir = mkdtemp(tmpl);
@@ -533,6 +571,15 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
       if (void* p = fake_bm::host_ptr(ins[7].device_mem.u.device.device_addr)) {
         last_tail_cur_mask = static_cast<const uint16_t*>(p)[0];
       }
+    } else if (net.find("qwen36_lm_head_b") == 0) {
+      auto* values = static_cast<float*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr));
+      auto* indices = static_cast<int32_t*>(fake_bm::host_ptr(outs[5].device_mem.u.device.device_addr));
+      for (int i = 0; i < ins[0].shape.dims[1]; ++i) {
+        for (int k = 0; k < 4; ++k) {
+          values[4*i+k] = i == k ? 4 : 0;
+          indices[4*i+k] = i;
+        }
+      }
     } else if (net == "qwen36_lm_head" && out_num == 6) {
       const float vals[4] = {1.0f, 2.0f, 9.5f, 3.0f};
       const int32_t idxs[4] = {1, 2, expected_winner, 4};
@@ -593,6 +640,8 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   }
 
   CHECK(cv_q36m_net_count(h) == 101, "101 networks discovered");
+  CHECK(!cv_q36m_supports_batch(h), "legacy model disables batch");
+  CHECK(!cv_q36m_step_batch(h, nullptr, nullptr, 2, nullptr), "reject missing inputs");
   CHECK(cv_q36m_hidden_size(h) == kHidden, "hidden_size == 2048");
   CHECK(cv_q36m_vocab_size(h) == kVocab, "vocab_size from embed_w8.bin");
   CHECK(cv_q36m_has_vision(h) == 1, "has_vision == 1");
@@ -731,6 +780,44 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   CHECK(fake_bm::unaligned_mmap_errors == 0, "0 unaligned mmap errors");
   CHECK(fake_bm::active_mmaps.empty(), "0 leaked ION mmaps after close");
   CHECK(fake_bm::active_allocs.empty(), "0 leaked ION allocs after close");
+
+  if (std::string(embed_mode) == "mmap") {
+    fake_bm::bmrt_destroy_throws = false;
+    populate_batch(holder, windows, kVocab);
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(cv_q36m_supports_batch(h), "complete batch inventory");
+    int32_t ids[4], tokens[] = {1,2,3,4}, result[4]{}, lengths[4]{};
+    for (auto& sid : ids) sid = cv_q36m_session_create(h);
+    int32_t invalid[] = {ids[0], ids[0]};
+    CHECK(!cv_q36m_step_batch(h, invalid, tokens, 2, result), "reject duplicate slot");
+    CHECK(!cv_q36m_step_batch(h, ids, tokens, 5, result), "reject oversized batch");
+    for (int count : {1,2,4,3,1}) {
+      const auto before = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ids, tokens, count, result), "advance valid slots");
+      CHECK(fake_bm::launches.size() - before == size_t(count == 1 ? 12 : 51 + 10*count),
+            "only live slots run FA");
+      if (count > 1) {
+        const auto scratch = fake_bm::launches[before].out_addrs.back();
+        int routed = 0;
+        for (auto j = before; j < fake_bm::launches.size(); ++j) {
+          const auto& op = fake_bm::launches[j];
+          if (op.net.find("qwen36_cb_gdn_") == 0 || op.net.find("qwen36_cb_post_") == 0)
+            routed += op.out_addrs.back() == scratch;
+        }
+        CHECK(routed == 40, "all routed layers reuse the base of the TopK scratch buffer");
+      }
+      for (int i = 0; i < 4; ++i) {
+        lengths[i] += i < count;
+        CHECK(cv_q36m_session_select(h, ids[i]) && cv_q36m_length(h) == lengths[i] &&
+              cv_q36m_max_pos(h) == lengths[i]-1, "length and position isolated");
+        if (i < count && count > 1) CHECK(result[i] == i * 32 + i, "private argmax");
+      }
+    }
+    CHECK(cv_q36m_session_destroy(h, ids[1]) && !cv_q36m_step_batch(h, ids, tokens, 2, result),
+          "cancelled slot cannot be resubmitted");
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "all batch buffers released");
+  }
 
   std::remove((std::string(dir) + "/embed_w8.bin").c_str());
   std::remove((std::string(dir) + "/model.bmodel").c_str());

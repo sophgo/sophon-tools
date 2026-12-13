@@ -234,3 +234,13 @@ def fused4_networks(
             names.add(f"qsa_group_{i}")
     names.update(f"qwen4_vision_{i}" for i in range(config["vision_config"]["depth"]))
     return names
+
+
+def batch_networks():
+    """Static shifted decode additions to the 141-network Tier-2 volume."""
+    names = {f"qwen4_cb_fa_{win}" for win in (64, 128, 512, 2304)}
+    for width in (2, 4):
+        for part in ("shift_head", "shift_tail", "lm_head"):
+            names.add(f"qwen4_cb_{part}_b{width}")
+        names.update(f"qwen4_cb_shift_stage_{i}_b{width}" for i in range(9))
+    return names

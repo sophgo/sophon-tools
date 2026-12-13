@@ -187,14 +187,14 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
 QWEN4_128K_ID = "qwen4-35b-a3b-128k"
 QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
 QWEN4_128K_ARTIFACTS = (
-    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_qsa.bmodel",
-     19_079_712_768, "8893be97d6527fe989477b94b6eb1e2f"),
+    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
+     19_104_190_464, "bf4d7413ac02f62e09a68aa314f0be91"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_w8.bin",
      516_505_664, "479ee01feea20028d4b3e2e79209588d"),
     ("model-manifest.json",
-     2_817, "f1bd76e876906f2035ff642c1dd25e00"),
+     2_863, "e0cd40690f65cfdea96dc210dc6ebb53"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -212,8 +212,8 @@ HUIHUI_QWEN4_128K_PREFIX = (
     f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_QWEN4_128K_ID}/"
 )
 HUIHUI_QWEN4_128K_ARTIFACTS = (
-    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_qsa.bmodel",
-     19_079_708_672, "4061bb3fa228edc897350c03be25eb44"),
+    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
+     19_104_190_464, "3b6839006accf4971f0a6696eb229325"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_w8.bin",
@@ -221,7 +221,7 @@ HUIHUI_QWEN4_128K_ARTIFACTS = (
     ("ple_trans_v1.bin",
      11_959_744, "17f36938842e4a1c15975646cb38845b"),
     ("model-manifest.json",
-     2_824, "5dbefa5fecb9639dea17d10f00e1bd9c"),
+     2_870, "fca880400b7a19da5868595c489e2077"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -239,11 +239,11 @@ HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
 # The manifest selects Qwen36MoeBackend. The CPU embedding lives beside the BModel.
 HUIHUI_ARTIFACTS = (
     ("huihui-qwen3.6-35b-a3b-abliterated-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     19_210_383_360, "0897ced3434281d61bda158f9aad837b"),
+     19_219_345_408, "6d4f89b160de65512247bcca9cd28834"),
     ("embed_w8.bin",
      516_505_664, "537e6b60620eb440f70f532f29d1b831"),
     ("model-manifest.json",
-     3_755, "b68a335b30f8fb67cea9d5783b7a3d0b"),
+     3_795, "9bbd21e584e017e0de2f4b103510eee7"),
     ("config/config.json",
      42_811, "89a60343c310a396061f97381272ccf4"),
     ("config/generation_config.json",
@@ -380,11 +380,11 @@ QWEN36_128K_ID = "qwen3.6-35b-a3b-128k"
 QWEN36_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN36_128K_ID}/"
 QWEN36_128K_ARTIFACTS = (
     ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     19_210_383_360, "24868e136512253f8d04e703db1713c6"),
+     19_219_345_408, "0308ab4ed38a67ed6baa0ae37e503eac"),
     ("embed_w8.bin",
      516_505_664, "537e6b60620eb440f70f532f29d1b831"),
     ("model-manifest.json",
-     3_736, "b94a66461084af68553ebe162aa730bc"),
+     3_776, "95afa46967323daf4928d49f3587d632"),
     ("config/config.json",
      16_544, "fa2db2122d9c6212f399e8f04ce544d4"),
     ("config/generation_config.json",

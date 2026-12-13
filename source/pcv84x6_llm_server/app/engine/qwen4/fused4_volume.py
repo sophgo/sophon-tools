@@ -86,6 +86,14 @@ class Fused4Volume:
         if not self.handle:
             raise RuntimeError(f"BMRuntime could not load fused4 Qwen4 model {path} on device {dev_id}")
         try:
+            self.supports_batch = False
+            if (self.supports_multi_slot and hasattr(self.lib, "cv_q4f_supports_batch")
+                    and hasattr(self.lib, "cv_q4f_step_batch")):
+                self.lib.cv_q4f_supports_batch.argtypes = [ptr]
+                self.lib.cv_q4f_supports_batch.restype = C.c_bool
+                self.lib.cv_q4f_step_batch.argtypes = [ptr, i32, i32p, i32p, i32p]
+                self.lib.cv_q4f_step_batch.restype = C.c_bool
+                self.supports_batch = bool(self.lib.cv_q4f_supports_batch(self.handle))
             self.networks = {
                 self.lib.cv_q4f_net_name(self.handle, i).decode()
                 for i in range(self.lib.cv_q4f_net_count(self.handle))
@@ -248,6 +256,20 @@ class Fused4Volume:
         if not ok:
             raise RuntimeError("BMRuntime fused4 Qwen4 append failed")
         return int(next_tok.value)
+
+    def step_batch(self, slots, tokens):
+        n = len(slots)
+        if not 2 <= n <= 4 or len(tokens) != n or len(set(slots)) != n:
+            raise ValueError("Expected two to four distinct Qwen4 slots")
+        if any(not 0 <= t < self.vocab_size for t in tokens):
+            raise ValueError("Invalid Qwen4 token")
+        array = C.c_int32 * n
+        result = array()
+        with self._lock:
+            if (not self.handle or not self.supports_batch or
+                    not self.lib.cv_q4f_step_batch(self.handle, n, array(*slots), array(*tokens), result)):
+                raise RuntimeError("Qwen4 batch decode failed")
+        return list(result)
 
     def append_slot(self, slot_id, ids, images=()):
         with self._lock:

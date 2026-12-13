@@ -411,6 +411,15 @@ struct Qwen36MoeEngine {
   int dec_mask_cached_win = 0;
   int dec_mask_cached_pos = -1;
 
+  struct DecodeBatch {
+    const bm_net_info_t* layers[kNumLayers]{};
+    const bm_net_info_t* pre[kNumStages]{};
+    const bm_net_info_t* lm = nullptr;
+  } cb[2];
+  const bm_net_info_t* cb_fa = nullptr;
+  bm_device_mem_t cb_mask{}, cb_pad{};
+  void *cb_mask_ptr = nullptr, *cb_att_ptr = nullptr;
+
   // LM Head output buffers
   bm_device_mem_t lm_out_buf[kLmChunks]{};
   bm_device_mem_t lm_am_val_dev{};
@@ -1567,6 +1576,121 @@ struct Qwen36MoeEngine {
 
     if (compute_logits) {
       return read_logits_and_argmax(out_next, out_logits);
+    }
+    return true;
+  }
+
+  // The active slot lives outside the map. Park it in slot 0 before borrowing
+  // descriptors so that KV growth cannot invalidate a submitted row.
+  bool step_batch(const int32_t* ids, const int32_t* tokens, int count, int32_t* result) {
+    if (failed || !ids || !tokens || !result || count < 1 || count > 4 || !cb_fa) return false;
+    SessionSlot* rows[4]{};
+    for (int i = 0; i < count; ++i) {
+      const auto it = slots.find(ids[i]);
+      if (ids[i] <= 0 || it == slots.end() || tokens[i] < 0 || tokens[i] >= vocab_size) return false;
+      for (int j = 0; j < i; ++j) if (ids[i] == ids[j]) return false;
+      rows[i] = it->second.get();
+    }
+    if (count == 1) {
+      return select_session(ids[0]) && decode_one(tokens[0], nullptr, nullptr, true, result, nullptr);
+    }
+    const int batch = count == 2 ? 2 : 4;
+    const auto& nets = cb[batch == 2 ? 0 : 1];
+    int stages[4]{};
+    for (int i = 0; i < count; ++i) {
+      if (!select_session(ids[i]) || length >= capacity) return false;
+      stages[i] = pick_decode_stage(0, length + 1);
+      if (stages[i] < 0) return false;
+      const int win = stage_wins[0][stages[i]];
+      if (!ensure_kv_capacity_and_zero(win)) return false;
+      lookup_embed_bf16(tokens[i], static_cast<uint16_t*>(pf_x_vaddr[0]) + i * kHidden);
+      mrope.compute_1d_bf16(max_pos + 1, static_cast<uint16_t*>(pf_cos_vaddr) + i * kRopeDim,
+                            static_cast<uint16_t*>(pf_sin_vaddr) + i * kRopeDim);
+      fill_splitk_mask_half_bf16(static_cast<uint16_t*>(cb_mask_ptr) + i * max_stage_win / 2, win, length);
+    }
+    if (!select_session(0)) return false;
+    constexpr size_t conv_bytes = kConvDim * kConvK * 2u;
+    constexpr size_t att_bytes = kQDim * 2u;
+    if (count < batch) {
+      // Padding owns no session. Never use a real row as a dummy recurrent state.
+      std::memset(static_cast<uint16_t*>(pf_x_vaddr[0]) + count * kHidden, 0, kHidden * 2u);
+      std::memset(static_cast<uint16_t*>(pf_cos_vaddr) + count * kRopeDim, 0, kRopeDim * 2u);
+      std::memset(static_cast<uint16_t*>(pf_sin_vaddr) + count * kRopeDim, 0, kRopeDim * 2u);
+      std::memset(static_cast<uint8_t*>(cb_att_ptr) + count * att_bytes, 0, att_bytes);
+    }
+    cpu_dsb_sy();
+
+    auto run = [&](const bm_net_info_t* net, int stage, const bm_device_mem_t* in,
+                   const bm_device_mem_t* out) {
+      const auto& st = net->stages[stage];
+      bm_tensor_t ins[9], outs[10];
+      for (int i = 0; i < net->input_num; ++i)
+        ins[i] = make_t(in[i], net->input_dtypes[i], st.input_shapes[i]);
+      for (int i = 0; i < net->output_num; ++i)
+        outs[i] = make_t(out[i], net->output_dtypes[i], st.output_shapes[i]);
+      return launch(net, ins, outs);
+    };
+    int cur = 0;
+    for (int lid = 0; lid < kNumLayers; ++lid) {
+      const int s = lid / 4;
+      bm_device_mem_t in[9] = {pf_x_buf[cur]};
+      bm_device_mem_t out[10] = {pf_x_buf[1 - cur]};
+      // TopK is consumed inside each graph. Reuse the aligned scratch base:
+      // a 64-byte offset on this IO tag stalls the next GDN on CV84X6.
+      const auto routes = view_mem(pf_tk_idx_buf, 0, 64u);
+      if (lid % 4 != 3) {
+        const int l = 3 * s + lid % 4;
+        for (int i = 0; i < batch; ++i) {
+          auto* r = rows[i];
+          in[1 + i*2] = r ? r->conv_buf[r->conv_bank][l] : view_mem(cb_pad, 0, conv_bytes);
+          in[2 + i*2] = r ? r->rec_buf[l] : view_mem(cb_pad, 2 * conv_bytes, kRecElems * 2u);
+          out[1 + i] = r ? r->conv_buf[1 - r->conv_bank][l] : view_mem(cb_pad, conv_bytes, conv_bytes);
+        }
+        out[batch + 1] = routes;
+        if (!run(nets.layers[lid], 0, in, out)) return false;
+      } else {
+        bm_device_mem_t pre_in[] = {in[0], pf_cos_buf, pf_sin_buf};
+        bm_device_mem_t pre_out[10] = {pf_q_buf, pf_gate_buf};
+        for (int i = 0; i < batch; ++i) {
+          auto* r = rows[i];
+          const size_t offset = r ? size_t(r->length) * kKvRowBytes : 0;
+          pre_out[2+i*2] = r ? view_mem(r->hk_buf[s], offset, kKvRowBytes) : pf_k_tmp_buf;
+          pre_out[3+i*2] = r ? view_mem(r->hv_buf[s], offset, kKvRowBytes) : pf_v_tmp_buf;
+        }
+        if (!run(nets.pre[s], 0, pre_in, pre_out)) return false;
+        for (int i = 0; i < count; ++i) {
+          auto* r = rows[i];
+          const int win = stage_wins[0][stages[i]];
+          bm_device_mem_t fa_in[] = {
+              view_mem(pf_q_buf, i * att_bytes, att_bytes), r->hk_buf[s], r->hv_buf[s],
+              view_mem(cb_mask, size_t(i) * max_stage_win, win), pre_out[2+i*2], pre_out[3+i*2],
+              (r->length & 1) ? dec_cur_mask_neg_buf : dec_cur_mask_zero_buf};
+          auto fa_out = view_mem(pf_fa_out_buf, i * att_bytes, att_bytes);
+          if (!run(cb_fa, stages[i], fa_in, &fa_out)) return false;
+        }
+        in[1] = pf_fa_out_buf;
+        in[2] = pf_gate_buf;
+        out[1] = routes;
+        if (!run(nets.layers[lid], 0, in, out)) return false;
+      }
+      cur = 1 - cur;
+    }
+    bm_device_mem_t lm_out[] = {lm_out_buf[0], lm_out_buf[1], lm_out_buf[2], lm_out_buf[3],
+                                lm_am_val_dev, lm_am_idx_dev};
+    if (!run(nets.lm, 0, &pf_x_buf[cur], lm_out) || !sync_dev()) return false;
+    float vals[4][kLmChunks];
+    int32_t indices[4][kLmChunks];
+    if (!read_cached(lm_am_val_dev, lm_am_val_vaddr, vals, count * sizeof(vals[0])) ||
+        !read_cached(lm_am_idx_dev, lm_am_idx_vaddr, indices, count * sizeof(indices[0]))) {
+      failed = true;  // Recurrent state was mutated in place. Do not retry this token.
+      return false;
+    }
+    for (int i = 0; i < count; ++i) {
+      const int best = std::max_element(vals[i], vals[i] + kLmChunks) - vals[i];
+      result[i] = best * lm_chunk + indices[i][best];
+      rows[i]->conv_bank ^= 1;
+      ++rows[i]->length;
+      ++rows[i]->max_pos;
     }
     return true;
   }
@@ -3178,6 +3302,39 @@ void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     e->has_batched_pf = pf_ok && e->exp_mlp_packed_scales;
   }
 
+  // Optional static continuous-batching inventory.
+  if (const auto* fa = opt_net("qwen36_cb_fa")) {
+    if (!e->splitk_decode || !e->has_batched_pf || e->pf_max_len < 80 ||
+        fa->input_num != 7 || fa->output_num != 1 ||
+        fa->stage_num != static_cast<int>(e->stage_wins[0].size())) return nullptr;
+    for (int i = 0; i < fa->stage_num; ++i) {
+      if (fa->stages[i].input_shapes[1].dims[1] != e->stage_wins[0][i]) return nullptr;
+    }
+    e->cb_fa = fa;
+    for (int batch : {2, 4}) {
+      auto& nets = e->cb[batch == 2 ? 0 : 1];
+      const std::string suffix = "_b" + std::to_string(batch);
+      auto check = [&](const bm_net_info_t* n, int inputs, int outputs) {
+        return n && n->input_num == inputs && n->output_num == outputs && n->stage_num == 1 &&
+               n->stages[0].input_shapes[0].dims[1] == batch;
+      };
+      nets.lm = req_net("qwen36_lm_head" + suffix);
+      if (!check(nets.lm, 1, 6) || nets.lm->output_dtypes[4] != BM_FLOAT32 ||
+          nets.lm->output_dtypes[5] != BM_INT32) return nullptr;
+      for (int lid = 0; lid < kNumLayers; ++lid) {
+        const auto tag = (lid < 10 ? "0" : "") + std::to_string(lid) + suffix;
+        if (lid % 4 == 3) {
+          nets.pre[lid/4] = req_net("qwen36_cb_pre_" + tag);
+          nets.layers[lid] = req_net("qwen36_cb_post_" + tag);
+          if (!check(nets.pre[lid/4], 3, 2 + 2*batch) || !check(nets.layers[lid], 3, 2)) return nullptr;
+        } else {
+          nets.layers[lid] = req_net("qwen36_cb_gdn_" + tag);
+          if (!check(nets.layers[lid], 1 + 2*batch, batch + 2)) return nullptr;
+        }
+      }
+    }
+  }
+
   // 4) Dynamic 4-core BF16 Qwen3.5 ViT (`vit`)
   e->vit_net = opt_net("vit");
   if (e->vit_net && e->vit_net->stage_num > 0 && e->vit_net->input_num >= 4) {
@@ -3204,11 +3361,19 @@ void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     ok &= (bm_memcpy_s2d_partial(e->dev, e->dec_cur_mask_neg_buf, &neg_val, 2u) == BM_SUCCESS);
   }
 
-  for (int i = 0; i < kLmChunks; ++i) {
-    ok &= e->alloc(&e->lm_out_buf[i], size_t(e->lm_chunk) * 2u);
+  const size_t decode_rows = e->cb_fa ? 4 : 1;
+  if (e->cb_fa) {
+    ok &= e->alloc_mapped(&e->cb_mask, &e->cb_mask_ptr, 4u * e->max_stage_win, false);
+    void* pad = nullptr;
+    const size_t bytes = kRecElems * 2u + kConvDim * kConvK * 4u;
+    ok &= e->alloc_mapped(&e->cb_pad, &pad, bytes, false);
+    if (ok) std::memset(pad, 0, bytes);
   }
-  ok &= e->alloc_mapped(&e->lm_am_val_dev, &e->lm_am_val_vaddr, kLmChunks * 4u, /*cached=*/true);
-  ok &= e->alloc_mapped(&e->lm_am_idx_dev, &e->lm_am_idx_vaddr, kLmChunks * 4u, /*cached=*/true);
+  for (int i = 0; i < kLmChunks; ++i) {
+    ok &= e->alloc(&e->lm_out_buf[i], decode_rows * size_t(e->lm_chunk) * 2u);
+  }
+  ok &= e->alloc_mapped(&e->lm_am_val_dev, &e->lm_am_val_vaddr, decode_rows * kLmChunks * 4u, /*cached=*/true);
+  ok &= e->alloc_mapped(&e->lm_am_idx_dev, &e->lm_am_idx_vaddr, decode_rows * kLmChunks * 4u, /*cached=*/true);
 
   if (ok && e->has_batched_pf) {
     const size_t maxL = size_t(e->pf_max_len);
@@ -3226,7 +3391,10 @@ void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     ok &= e->alloc(&e->pf_gdn_core_buf, maxL * 32 * 128 * 2u);
     ok &= e->alloc(&e->pf_q_buf, maxL * kQDim * 2u);
     ok &= e->alloc(&e->pf_gate_buf, maxL * kQDim * 2u);
-    ok &= e->alloc(&e->pf_fa_out_buf, maxL * kQDim * 2u);
+    if (e->cb_fa)
+      ok &= e->alloc_mapped(&e->pf_fa_out_buf, &e->cb_att_ptr, maxL * kQDim * 2u, false);
+    else
+      ok &= e->alloc(&e->pf_fa_out_buf, maxL * kQDim * 2u);
     ok &= e->alloc(&e->pf_k_tmp_buf, maxL * kKvRowBytes);
     ok &= e->alloc(&e->pf_v_tmp_buf, maxL * kKvRowBytes);
 
@@ -3485,6 +3653,17 @@ bool cv_q36m_session_destroy(void* handle, int slot_id) {
 bool cv_q36m_session_select(void* handle, int slot_id) {
   auto* e = static_cast<Qwen36MoeEngine*>(handle);
   return e && e->select_session(slot_id);
+}
+
+bool cv_q36m_supports_batch(void* handle) {
+  auto* e = static_cast<Qwen36MoeEngine*>(handle);
+  return e && e->cb_fa;
+}
+
+bool cv_q36m_step_batch(void* handle, const int32_t* slots, const int32_t* tokens,
+                        int count, int32_t* result) {
+  auto* e = static_cast<Qwen36MoeEngine*>(handle);
+  return e && e->step_batch(slots, tokens, count, result);
 }
 
 size_t cv_q36m_session_state_bytes(void* handle) {
