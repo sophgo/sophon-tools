@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.70 MiniCPM-V-4.7-35B-A3B 128K 跨会话合批解码（B∈{2,4}）（bc332808，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`bc3328081a8ebf7d23efcc76bf2d8b9ec647b233` 的完整 `native/` 目录，
+子树为 `2ca1502fbb29be1fe517e7eef76d2071fbdb11a2`。在 CV84X6 10152（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `00faa13ce545289f9ce347aef1f048348432eb19f3d4e07102e33960d1289046`（2494920 字节）。
+
+同步 MYS-3499（`cv84x6-llm-server` PR #192、`tpu-mlir` PR #24）：扩展 `minicpmv47_fast_engine` 支持 `B∈{2,4}` 跨会话共享权重合批解码（204 网，权重零重复增量，仅 +35.25 MiB，116 组四核 TCYC 均衡，`host mem size = 0`）与 `kv_peak_rows` 32 GB 内存准入护栏。完整保留全部 224 个既有 C API 导出符号并新增 `cv_mc47_supports_batch`、`cv_mc47_step_batch`（共 226 个 C API 导出符号）；`10152`（32 GB）实测 4 路合批原生 `77.08 tok/s`（OpenAssistant `1.65×`）/ 异构 `74.60 tok/s`（`1.62×`）/ 2K `72.37` / 8K `66.22` / 图文四路 `75.91` / HTTP(SSE) 共同窗口 `72.79 tok/s`，单路 `47.99` / 64K `29.47` / 4K Prefill `802.83` 与 SigLIP 零回退，3,779/3,779 token 100% 隔离一致与 384 MiB NaN 投毒 12/12 全中。
+
 ## v0.6.69 Qwen3.8-27B 128K 跨会话合批解码与单路 MTP-1 正式入库（7e75c6f9，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
