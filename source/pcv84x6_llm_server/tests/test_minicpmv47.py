@@ -364,6 +364,40 @@ def test_backend_session_multimodal_and_concurrent_slots(tmp_path):
             await s2.close()
             await s3.close()
             assert len(fake_vol.slots) == 0
+            assert not backend.supports_batch
+            fake_vol.supports_batch = True
+            backend.manifest["windows"] = [64, 256, 1024, 2304, 4352, 8448, 12544, 16640,
+                                           24832, 33024, 49408, 65792, 98560, 131072]
+            calls = []
+
+            def batch(slots, tokens):
+                calls.append(tuple(slots))
+                return [fake_vol.append_slot(i, [token]) for i, token in zip(slots, tokens)]
+
+            fake_vol.step_batch = batch
+            from app.engine.base import GenerateParams
+            from app.engine.prefix_cache import PrefixCache
+            from app.engine.scheduler import Scheduler
+            scheduler = Scheduler(backend, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+            scheduler.kv_budget_bytes = 3 << 30
+            requests = []
+
+            async def sink(event):
+                if len(requests[0].generated) == 2:
+                    scheduler.cancel("0")
+
+            await scheduler.start()
+            try:
+                for i in range(5):
+                    requests.append(scheduler.enqueue(str(i), [i+1], GenerateParams(max_tokens=8), sink))
+                await asyncio.wait_for(asyncio.gather(*(scheduler.wait(r) for r in requests)), 5)
+                assert requests[0].finish_reason == "cancelled"
+                assert [len(r.generated) for r in requests[1:]] == [8]*4
+                assert any(len(c) == 4 for c in calls)
+                assert calls[0][0] not in calls[-1]
+                assert not fake_vol.slots
+            finally:
+                await scheduler.stop()
             await backend.close()
 
         asyncio.run(_run_scenario())
@@ -397,3 +431,34 @@ def test_minicpmv47_catalog_entry_and_required_files():
         assert re.match(r"^[0-9a-f]{32}$", f["md5"])
         assert f["size_bytes"] > 0
     assert entry["size_bytes"] == sum(f["size_bytes"] for f in files)
+
+
+def test_batch_inventory_and_memory():
+    mf = dict(decode_batches=[2, 4], windows=[64, 256, 1024, 2304, 4352, 8448, 12544,
+                                               16640, 24832, 33024, 49408, 65792, 98560, 131072])
+    names = expected_networks(_make_minicpmv47_config(), mf)
+    assert len(names) == 204
+    assert "minicpmv47_cb_L39_pre_b4" in names
+    backend = MiniCPMV47Backend.__new__(MiniCPMV47Backend)
+    backend.manifest = mf
+    assert backend.kv_peak_rows(256) == 2048
+    assert backend.kv_peak_rows(2048) == 2048
+    assert backend.kv_peak_rows(2049) == 4352
+    assert backend.kv_peak_rows(8192) == 12800
+    assert backend.kv_peak_rows(131072) == 229632
+
+    # A four-token tail after restoring a prefix can select a larger
+    # prefill key bucket than decode and then round to a +256 window.
+    mf["fa_configs"] = [[4, 4096], [4, 16384], [512, 8192]]
+    assert backend.kv_peak_rows(8192) == 29184
+
+    # Real 14-window artifact contains a 128 x 131072 FA fallback. It cannot
+    # win until 256 x 65536 is exhausted, since there is no 128-row PF graph.
+    mf["prefill_lens"] = [4, 16, 64, 256, 512, 1024, 2048]
+    mf["fa_configs"] = [[4, k] for k in [256, 1024, 4096, 16384]] + [
+        [128, 131072], [256, 256], [256, 2048], [256, 8192], [256, 65536]]
+    assert backend.kv_peak_rows(256) == 2048
+    assert backend.kv_peak_rows(2048) == 6656
+    assert backend.kv_peak_rows(8192) == 29184
+    assert backend.kv_peak_rows(65536) == 115200
+    assert backend.kv_peak_rows(65537) == 229632

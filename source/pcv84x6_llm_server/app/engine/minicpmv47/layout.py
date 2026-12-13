@@ -98,4 +98,14 @@ def expected_networks(config: dict, manifest: dict | None = None) -> set[str]:
     modes = (manifest or {}).get("vit_modes") or ["16x", "4x"]
     for m in modes:
         names.add(f"minicpmv47_vit_{m}")
+    if (manifest or {}).get("decode_batches"):
+        if manifest["decode_batches"] != [2, 4]:
+            raise ValueError("Unsupported MiniCPM decode batches")
+        names.add("minicpmv47_cb_fa")
+        for b in (2, 4):
+            names.add(f"minicpmv47_cb_lm_b{b}")
+            for lid in range(num_layers):
+                names.add(f"minicpmv47_cb_L{lid}_b{b}")
+                if lid % 4 == 3:
+                    names.add(f"minicpmv47_cb_L{lid}_pre_b{b}")
     return names

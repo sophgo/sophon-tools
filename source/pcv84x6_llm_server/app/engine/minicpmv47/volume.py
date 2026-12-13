@@ -102,6 +102,13 @@ class MiniCPMV47Volume:
             self.kv_bytes_per_token = int(c.cv_mc47_kv_bytes_per_token(self.handle))
             self.linear_state_bytes = int(c.cv_mc47_linear_state_bytes(self.handle))
             self.supports_multi_slot = True
+            self.supports_batch = False
+            if "minicpmv47_cb_fa" in self.networks:
+                c.cv_mc47_supports_batch.argtypes = [ptr]
+                c.cv_mc47_supports_batch.restype = C.c_bool
+                c.cv_mc47_step_batch.argtypes = [ptr, i32p, i32p, i32, i32p]
+                c.cv_mc47_step_batch.restype = C.c_bool
+                self.supports_batch = bool(c.cv_mc47_supports_batch(self.handle))
         except BaseException:
             self.close()
             raise
@@ -117,6 +124,19 @@ class MiniCPMV47Volume:
             return
         if not self.handle or not self.lib.cv_mc47_session_select(self.handle, int(slot_id)):
             raise RuntimeError(f"Could not select MiniCPM-V-4.7 session slot {slot_id}")
+
+    def step_batch(self, slots, tokens):
+        n = len(slots)
+        if not self.supports_batch or not 2 <= n <= 4 or len(tokens) != n or len(set(slots)) != n:
+            raise ValueError("Invalid decode batch")
+        array = C.c_int32 * n
+        result = array()
+        with self._lock:
+            if not self.handle or not self.lib.cv_mc47_step_batch(
+                self.handle, array(*slots), array(*tokens), n, result
+            ):
+                raise RuntimeError("MiniCPM-V-4.7 batch decode failed")
+        return list(result)
 
     def create_session(self) -> int:
         with self._lock:

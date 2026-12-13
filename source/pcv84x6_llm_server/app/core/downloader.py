@@ -405,11 +405,11 @@ MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
 MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
 MINICPMV47_128K_ARTIFACTS = (
     ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
-     19_109_761_024, "2b1a8dd792596d792574754878fa85a3"),
+     19_145_013_760, "ffee91e40e11a29f5871cbec96fac3f4"),
     ("embed_w8.bin",
      516_139_584, "a0c3d4daa9853a0f2d3f4f6c56fd65ba"),
     ("model-manifest.json",
-     2_494, "fe034a3f2b9522ef611b5daa88ed2174"),
+     2_534, "9825ab2114a065f18b937ff76e3bbaff"),
     ("config/config.json",
      42_143, "f97865c3534a1eae6885aaeab9214f31"),
     ("config/generation_config.json",
