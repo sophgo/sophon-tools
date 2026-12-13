@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.69 Qwen3.8-27B 128K 跨会话合批解码与单路 MTP-1 正式入库（7e75c6f9，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`7e75c6f953d15033407d9467c1de08a4f371d141` 的完整 `native/` 目录，
+子树为 `d235de7f686965f77b3e85cde27a6d033ef1742e`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `d65056ec4188a031dc8e5afcceb8f43671832e9ce25fd08b11cabce0bdac6b2b`（2477736 字节）。
+
+同步 MYS-3495（`cv84x6-llm-server` PR #190、`tpu-mlir` PR #23）：新增 `native/include/qwen38_fast_engine.h`、`native/src/qwen38_fast_engine.cpp`、`app/engine/qwen38/` 并接入官方目录 `qwen3.8-27b-128k`（190 网 128K 四核静态融合 + 动态 ViT + 内置 MTP-1 + `B∈{2,4}` 共享权重合批，含单路排队 1 步提前切入优化）。完整保留全部 199 个既有 C API 导出符号并新增 25 个 `cv_q38f_*` 入口（共 224 个导出符号）；`10160` 同板实测 4 路合批原生 `27.69 tok/s`（`3.36×` vs 单步 `8.24`）/ HTTP(SSE) 共同窗口 `25.72 tok/s`（墙钟 `24.71 tok/s`），2K–8K 4 路 `27.10 / 26.20 / 24.56 tok/s`，`8K+3×512` `26.83 tok/s`，单路普通 `8.23` / MTP-1 `10.32` / 2K Prefill `319.4 tok/s` 零回退，严格 `1(MTP)→2→4→3→1(MTP)` 切换与 412 token/32 SSE 路 100% 隔离一致、384 MiB NaN 投毒 6/6 NIAH 全中、ViT 3/3 与思考模板 12/12 全过。
+
 ## v0.6.68 Qwen3.5-9B / 4B 跨会话合批解码（Continuous Batching B∈{2,4}）（08a2ef83，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
