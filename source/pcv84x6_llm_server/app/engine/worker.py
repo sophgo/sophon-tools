@@ -1144,7 +1144,7 @@ async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, sche
             pass
 
 
-MAX_CONCURRENCY = 3     # hard cap per model (MYSWY 2026-10-24)
+MAX_CONCURRENCY = 3     # default ceiling for non-batched workers
 
 #: The margin the *runtime* budget used to hold back, kept only so the docstring
 #: and the tests can state what changed. It is **not** used any more: 512 MiB is
@@ -1226,6 +1226,12 @@ def _aux_runtime_bytes(backend) -> int:
         return max(0, int(stated))
     return int(mem_limit.AUX_WORKING_BYTES.get(
         getattr(backend, "kind", ""), mem_limit.AUX_WORKING_BYTES["default"]))
+
+
+def _concurrency_limit(backend) -> int:
+    if getattr(backend, "serial_only", False):
+        return 1
+    return 4 if getattr(backend, "supports_batch", False) else MAX_CONCURRENCY
 
 
 def npu_cache_cap(backend, max_concurrent: int) -> int | None:
@@ -1382,7 +1388,7 @@ def configure(sched: Scheduler, backend, msg: dict) -> dict:
         if "error" in limit_applied:
             return limit_applied
     if msg.get("max_concurrent") is not None:
-        ceiling = 1 if getattr(backend, "serial_only", False) else MAX_CONCURRENCY
+        ceiling = _concurrency_limit(backend)
         sched.max_concurrent = max(1, min(ceiling, int(msg["max_concurrent"])))
     if msg.get("max_queue") is not None:
         sched.max_queue = max(0, int(msg["max_queue"]))
@@ -1519,7 +1525,7 @@ async def amain(args) -> int:
         backend,
         prefix_cache=PrefixCache(max_entries=args.cache_entries, store=store,
                                  ttl_s=args.cache_ttl_min * 60),
-        max_concurrent=max(1, min(MAX_CONCURRENCY, args.max_concurrent)),
+        max_concurrent=max(1, min(_concurrency_limit(backend), args.max_concurrent)),
         max_queue=args.max_queue,
         decode_quantum=args.decode_quantum,
     )

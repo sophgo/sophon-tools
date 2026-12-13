@@ -89,11 +89,11 @@ def test_default_concurrency_is_two_and_cap_stays_three():
     from app.core.state import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, Settings
 
     assert Settings().max_concurrent_per_model == 2 == DEFAULT_CONCURRENCY
-    assert MAX_CONCURRENCY == 3
+    assert MAX_CONCURRENCY == 4
     # The clamp still allows the whole 1..3 range in both directions.
     assert Settings(max_concurrent_per_model=1).clamp().max_concurrent_per_model == 1
     assert Settings(max_concurrent_per_model=3).clamp().max_concurrent_per_model == 3
-    assert Settings(max_concurrent_per_model=9).clamp().max_concurrent_per_model == 3
+    assert Settings(max_concurrent_per_model=9).clamp().max_concurrent_per_model == 4
     assert Settings(max_concurrent_per_model=0).clamp().max_concurrent_per_model == 1
 
 

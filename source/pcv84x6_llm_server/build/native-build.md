@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.68 Qwen3.5-9B / 4B 跨会话合批解码（Continuous Batching B∈{2,4}）（08a2ef83，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`08a2ef8353ce847593686b098c36991075f3b206` 的完整 `native/` 目录，
+子树为 `a3f4aefe8849639e7a9cfbc8146ced95d3ae3c43`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `03bc597db0a327ad8d1a0c65c763dc0a87025e361ac1a4ada21546acdb84e888`（2327504 字节）。
+
+同步 MYS-3490（`cv84x6-llm-server` PR #188、`tpu-mlir` PR #22）：扩展 `native/include/qwen35_fast_engine.h` 与 `native/src/qwen35_fast_engine.cpp` 新增 `cv_q35f_step_batch`（支持 1–4 独立会话槽合批解码与空槽私有缓冲区隔离，100% 向后兼容旧 78 网单路 BModel），升级 `app/engine/scheduler.py` / `worker.py` / `qwen35/` 为 Iteration-Level Continuous Batching 并为合批后端放开 4 路并发上限，更新 `app/core/downloader.py` 的 `qwen3.5-9b-128k` 与 `qwen3.5-4b-128k` 99 网合批卷哈希。完整保留全部 198 个既有 C API 导出符号并新增 1 个 `cv_q35f_step_batch` 入口（共 199 个导出符号）；`10160` 同板实测 9B 四路合批原生 `74.96 tok/s`（`3.32×`）/ SSE `71.31 tok/s`（`3.18×`），4B 四路合批原生 `114.13 tok/s`（`2.94×`）/ SSE `108.49 tok/s`（`2.79×`），单路零回退、1688/1688 原生 token 与 120/120 SSE 路 100% 隔离一致、384 MiB NaN 投毒 10/10 NIAH 全中。
+
 ## v0.6.65 Qwen3-Reranker-0.6B 与 WeMM-Embedding-Omni-0.9B/3B 四核多桶融合优化（1f3cc542，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

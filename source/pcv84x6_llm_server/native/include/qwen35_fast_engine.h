@@ -367,6 +367,11 @@ bool cv_q35f_append(void* handle,
                     const int32_t* img_counts, const uint16_t* img_embeds_bf16,
                     int* out_next_token, float* out_logits_opt);
 
+// Advance 1..4 distinct slots in caller order. logits may be null or [count, vocab].
+// Old volumes execute sequentially. Discard participating sessions after launch errors.
+bool cv_q35f_step_batch(void* handle, const int* slots, const int32_t* tokens,
+                        int count, int* next, float* logits);
+
 // Host-RAM binary snapshot / restore for Prefix Cache.
 size_t cv_q35f_snapshot_size(void* handle);
 bool cv_q35f_snapshot_save(void* handle, uint8_t* dst, size_t max_bytes, size_t* out_bytes);

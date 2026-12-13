@@ -458,14 +458,14 @@ def test_settings_are_clamped_persisted_and_applied_live(client, tmp_path):
         "prefix_cache_ttl_min": 30, "max_queue": 4, "prefill_exact_tail": 5000})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["settings"]["max_concurrent_per_model"] == 3   # hard cap
+    assert body["settings"]["max_concurrent_per_model"] == 4   # hard cap
     assert body["settings"]["prefill_exact_tail"] == 1024       # clamped
     applied = body["applied"]["test-model"]
     assert applied["max_concurrent"] == 3 and applied["max_queue"] == 4
     assert applied["exact_tail"] == 1024
     assert applied["cache_ttl_s"] == 1800
     st = client.get("/api/settings").json()
-    assert st["prefix_cache_ttl_min"] == 30 and st["max_concurrency_limit"] == 3
+    assert st["prefix_cache_ttl_min"] == 30 and st["max_concurrency_limit"] == 4
     # The service-wide cache ceiling was deleted (MYS-2785) and is no longer
     # reported. The POST above sent 512 anyway and got a 200: a console built
     # before v0.6.34 posts the whole form, and a 422 would break every save.

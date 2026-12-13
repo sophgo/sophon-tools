@@ -1,7 +1,7 @@
 # 管理 API 文档
 
 本文件由 `tools/gen_admin_api_doc.py` 从服务的 OpenAPI 文档生成（当前服务版本
-`0.6.67`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
+`0.6.68`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
 两者是否一致。手写的几节（本节的约定、错误码、分页与时间格式、`/v1` 的文档）写在生成
 脚本里，其余全部来自 `app/api/*.py` 的注解与 `app/api/admin_schemas.py` 的模型。
 
@@ -695,7 +695,7 @@ curl -s -X POST http://<板子>:8000/api/models/{model_id}/update \
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-3） |
+| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-4，按模型能力限制） |
 | `max_concurrency_limit` | int | 必填 | 上面这个字段的硬上限 |
 | `prefix_cache_entries` | int | 必填 | 前缀缓存条目上限 |
 | `prefix_cache_ttl_min` | int | 必填 | 未被使用的前缀缓存保留分钟数 |
@@ -2873,7 +2873,7 @@ Every server-side setting, plus the bounds the console renders fields with.
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-3） |
+| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-4，按模型能力限制） |
 | `max_concurrency_limit` | int | 必填 | 上面这个字段的硬上限 |
 | `prefix_cache_entries` | int | 必填 | 前缀缓存条目上限 |
 | `prefix_cache_ttl_min` | int | 必填 | 未被使用的前缀缓存保留分钟数 |

@@ -361,3 +361,116 @@ def test_burst_prefetch_multi_slot_and_scheduler_prefix_cache() -> None:
             await b.close()
 
     asyncio.run(_run_all())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_iteration_batch_cancel_stop_and_refill(monkeypatch, enabled):
+    async def exercise():
+        backend = _make_fake_backend()
+        backend.volume.supports_batch = True
+        batches = []
+
+        def step(slots, tokens):
+            batches.append(tuple(slots))
+            return [backend.volume.append_slot(i, [t]) for i, t in zip(slots, tokens)]
+
+        backend.volume.step_batch = step
+        scheduler = Scheduler(backend, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+        requests = []
+
+        async def sink(text):
+            if len(requests[0].generated) == 2:
+                scheduler.cancel("0")
+
+        await scheduler.start()
+        try:
+            for i in range(5):
+                requests.append(scheduler.enqueue(str(i), [i+1], GenerateParams(max_tokens=8), sink))
+            await asyncio.wait_for(asyncio.gather(*(scheduler.wait(r) for r in requests)), 5)
+            assert requests[0].finish_reason == "cancelled"
+            assert all(len(r.generated) == 8 for r in requests[1:])
+            assert not backend.volume.slots
+            if enabled:
+                assert (1, 2, 3, 4) in batches
+                assert any(5 in batch and 1 not in batch for batch in batches)
+                assert all(len(set(batch)) == len(batch) for batch in batches)
+            else:
+                assert not batches
+        finally:
+            await scheduler.stop()
+            await backend.close()
+
+    if not enabled:
+        monkeypatch.setenv("CV84X6_Q35_BATCH", "0")
+    asyncio.run(exercise())
+
+
+def test_batch_inventory():
+    manifest = _make_qwen35_manifest("batch.bmodel")
+    manifest["decode_batches"] = [2, 4]
+    nets = fused4_networks(_make_qwen35_config(), manifest)
+    assert len(nets) == 99 and {"qwen35_cb_8_b2", "qwen35_cb_lm_b4", "qwen35_cb_fa"} <= nets
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_batch_split_stop_string_and_memory_budget(monkeypatch, enabled):
+    if not enabled:
+        monkeypatch.setenv("CV84X6_Q35_BATCH", "0")
+
+    async def exercise():
+        b = _make_fake_backend()
+        b.volume.supports_batch = True
+        b.manifest = {"windows": [256, 512, 1024, 2304, 4096]}
+        b.volume.step_batch = lambda slots, tokens: [
+            b.volume.append_slot(s, [t]) for s, t in zip(slots, tokens)
+        ]
+        sched = Scheduler(b, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+        got = []
+
+        async def sink(text):
+            got.append(text)
+
+        await sched.start()
+        try:
+            # [1] -> "102" then "105", stop starts inside the first chunk.
+            one = sched.enqueue("stop", [1], GenerateParams(max_tokens=6, stop=["0210"]), sink)
+            two = sched.enqueue("peer", [2], GenerateParams(max_tokens=6), None)
+            long = sched.enqueue("long", [1] * 250, GenerateParams(max_tokens=12), None)
+            assert sched.reservation(long) == b.linear_state_bytes + (256 + 512) * b.kv_bytes_per_token
+            await asyncio.wait_for(asyncio.gather(*(sched.wait(req) for req in [one, two, long])), 5)
+            assert got == ["1"] and one.finish_reason == "stop"
+            assert len(two.generated) == 6 and not b.volume.slots
+        finally:
+            await sched.stop()
+            await b.close()
+
+    asyncio.run(exercise())
+
+
+def test_cached_prompts_join_first_decode_batch():
+    async def exercise():
+        backend = _make_fake_backend()
+        backend.volume.supports_batch = True
+        widths = []
+
+        def step(slots, tokens):
+            widths.append(len(slots))
+            return [backend.volume.append_slot(s, [t]) for s, t in zip(slots, tokens)]
+
+        backend.volume.step_batch = step
+        scheduler = Scheduler(backend, prefix_cache=PrefixCache(max_bytes=64 << 20),
+                              max_concurrent=4, decode_quantum=8)
+        await scheduler.start()
+        try:
+            for run in range(2):
+                widths.clear()
+                reqs = [scheduler.enqueue(f"{run}-{i}", [i + 1] * 10,
+                                          GenerateParams(max_tokens=5), None) for i in range(4)]
+                await asyncio.wait_for(asyncio.gather(*(scheduler.wait(r) for r in reqs)), 5)
+                assert [r.cached_tokens for r in reqs] == [run * 10] * 4
+                assert widths == [4] * 4
+        finally:
+            await scheduler.stop()
+            await backend.close()
+
+    asyncio.run(exercise())

@@ -290,6 +290,32 @@ class Qwen35Backend(EngineBackend):
                 out.append(p)
         return sorted(set(out))
 
+    @property
+    def supports_batch(self) -> bool:
+        return getattr(self.volume, "supports_batch", False)
+
+    def kv_peak_rows(self, tokens: int) -> int:
+        """During KV growth the old and replacement ION buffers coexist."""
+        previous = 0
+        for size in getattr(self, "manifest", {}).get("windows", ()):
+            if size >= tokens:
+                return previous + size
+            previous = size
+        return tokens
+
+    async def step_batch(self, sessions):
+        if not all(s.owner is self and s.batch_ready for s in sessions):
+            raise ValueError("Sessions must be ready on this backend")
+        tokens = [s.pending for s in sessions]
+        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+                            tokens, executor=self._executor)
+        for session, token, nxt in zip(sessions, tokens, result):
+            session.consumed_tokens.append(token)
+            session._slot_len += 1
+            session._token_len = session._slot_len
+            session.pending = session.next_id = nxt
+        return result
+
     async def new_session(self) -> Session:
         slot_id = await _run(self.volume.create_session, executor=self._executor)
         return Qwen35Fused4ChatSession(self, slot_id=slot_id)
@@ -464,6 +490,13 @@ class Qwen35Fused4ChatSession(Session):
 
     def prefetch_next(self) -> bool:
         return self.start_prefetch_burst(max_steps=1)
+
+    @property
+    def batch_ready(self) -> bool:
+        # A paused burst may already have consumed the pending token. Drain its
+        # results via step_timed before submitting the next native batch.
+        return (not self._closed and self.pending is not None
+                and self._burst_fut is None and not self._burst_ready)
 
     async def step_timed(self):
         """Return `(token, step_dt_s, was_cached_first)` measuring pure NPU step time."""

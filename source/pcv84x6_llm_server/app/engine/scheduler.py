@@ -1,5 +1,8 @@
 """Fair, cancellable, one-worker-per-model request scheduler.
 
+Batch-capable volumes group ready slots once per iteration. Other backends
+use the bounded round-robin path described below.
+
 How the work is shared out. One decode step on CV84X6 is a single serial chain
 of graph launches -- measured 33.4 ms/token at short context, 46.4 ms at 17k
 (docs/research/decode-optimization.md §4) -- and the TPU has no slack inside it to run a
@@ -32,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import collections
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Sequence
@@ -97,6 +101,7 @@ class Request:
     # Prompt offsets at which to snapshot the session for the prefix cache
     # (backends whose state can only be captured at the current length).
     snap_points: list[int] = field(default_factory=list)
+    stop_buffer: str = ""
     text_parts: list[str] = field(default_factory=list)
     # Joins the bytes of consecutive tokens before they become text. A
     # byte-level tokenizer splits a character across tokens (a 3-byte CJK
@@ -219,6 +224,8 @@ class Scheduler:
         # which silently replaced the configured cache (and its NPU budget).
         self.prefix_cache = prefix_cache if prefix_cache is not None else PrefixCache()
         self.max_concurrent = max_concurrent
+        self._batch = (getattr(backend, "supports_batch", False)
+                       and os.getenv("CV84X6_Q35_BATCH", "1").lower() not in ("off", "false", "0"))
         # Requests waiting for a slot. Past this the worker refuses (HTTP 429)
         # instead of letting a backlog grow without bound behind 3 slots.
         self.max_queue = max_queue
@@ -399,6 +406,8 @@ class Scheduler:
         old_cap and need, so evaluating those two maxima bounds every history,
         including skipped lengths and the allocation-before-free transient.
         """
+        if getattr(self.backend, "supports_batch", False):
+            return self.backend.kv_peak_rows(tokens)
         granule = int(getattr(self.backend, "park_granule", 0) or 0)
         seq = int(getattr(self.backend, "context_length", 0) or 0)
         need = min(tokens, seq) if seq else int(tokens)
@@ -606,6 +615,10 @@ class Scheduler:
                 self._last_expire = now
                 self.prefix_cache.expire()
             self._admit()
+            if self._batch and len(self._active) > 1:
+                await self._iteration()
+                await asyncio.sleep(0)
+                continue
             progressed = False
             # Round-robin over active sessions: a bounded slice each, then
             # loop. The slice is one token when `decode_quantum` is 1 (a full
@@ -638,6 +651,63 @@ class Scheduler:
                 except asyncio.TimeoutError:
                     pass
 
+    async def _iteration(self) -> None:
+        """One step per decoder. A joining prompt yields between native prefill blocks."""
+        ready = []
+        prefilled = False
+        decoding = any(r.state == "decode" for r in self._active)
+        for req in list(self._active):
+            if req.cancelled:
+                await self._finish(req, "cancelled")
+                continue
+            try:
+                if req.state == "decode":
+                    if req.session.batch_ready:
+                        ready.append(req)
+                    else:
+                        await self._decode_one(req)
+                elif not decoding or not prefilled:
+                    await self._advance(req, interleave=decoding)
+                    prefilled = True
+            except Exception as exc:
+                await self._iteration_error(req, exc)
+
+        for req in ready:
+            if req.cancelled:
+                await self._finish(req, "cancelled")
+        ready = [r for r in ready if r.session is not None]
+        for start in range(0, len(ready), 4):
+            group = ready[start:start + 4]
+            try:
+                if len(group) == 1:
+                    await self._decode_one(group[0])
+                    continue
+                begin = time.monotonic()
+                tokens = await self.backend.step_batch([r.session for r in group])
+                elapsed = time.monotonic() - begin
+                if len(tokens) != len(group):
+                    raise RuntimeError("Incomplete batch result")
+            except Exception as exc:
+                for req in group:
+                    await self._iteration_error(req, exc)
+                continue
+            for req, token in zip(group, tokens):
+                try:
+                    if req.cancelled:
+                        await self._finish(req, "cancelled")
+                    else:
+                        await self._emit_token(req, token, elapsed, False)
+                except Exception as exc:
+                    await self._iteration_error(req, exc)
+
+    async def _iteration_error(self, req, exc):
+        if req.cancelled or isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+            await self._finish(req, "cancelled")
+        else:
+            req.error = f"{type(exc).__name__}: {exc}"
+            self.failed_requests += 1
+            await self._finish(req, "error")
+
     def _admit(self) -> None:
         # Deliberately plain: admit up to max_concurrent, nothing else.
         #
@@ -659,6 +729,11 @@ class Scheduler:
             if req.cancelled:
                 self._queue.popleft()
                 self._pending.pop(req.req_id, None)
+                req.finish_reason = "cancelled"
+                req.state = "done"
+                req.finished_at = time.monotonic()
+                if req.done_event is not None:
+                    req.done_event.set()
                 self.cancelled_requests += 1
                 continue
             if not self._fits(req):
@@ -670,7 +745,7 @@ class Scheduler:
             self._active.append(req)
         self._memory_blocked = blocked
 
-    async def _advance(self, req: Request) -> None:
+    async def _advance(self, req: Request, *, interleave=False) -> None:
         if req.session is None:
             factory = getattr(self.backend, "new_session_for", None)
             # A backend that carries per-prompt state outside the token list
@@ -718,6 +793,10 @@ class Scheduler:
                 # remainder in one call; chunking it would corrupt the mask.
                 limit = (getattr(self.backend, "prefill_chunk", PREFILL_CHUNK)
                          if self.backend.supports_chunked_prefill else total)
+                if interleave and not getattr(req.prompt_tokens, "images", None):
+                    # Preserve native 2048-token blocks for identical numerical
+                    # boundaries, including the final exact tail.
+                    limit = 2048
                 end = min(total, pos + limit)
                 nxt = [p for p in req.snap_points if pos < p < end]
                 if nxt:
@@ -753,6 +832,11 @@ class Scheduler:
                     self.total_prompt_tokens += total
                     req.state = "decode"
                 return
+
+        if interleave or (self._batch and len(self._active) > 1):
+            req.state = "decode"
+            await self._decode_one(req)
+            return
 
         # Decode: up to `decode_quantum` tokens before handing the TPU back to
         # the other sessions. Every token goes through the same step -> decode
@@ -795,6 +879,9 @@ class Scheduler:
                 req.first_token_at is None
                 and bool(getattr(self.backend, "cache_prompt_logits", False))
             )
+        return await self._emit_token(req, token, dt, was_cached, sole_active, quantum_rem)
+
+    async def _emit_token(self, req, token, dt, was_cached, sole_active=False, quantum_rem=0):
         # Count post-first-token steps inside [first_token_at, finished_at] so
         # decode_tps aligns strictly with real decode steps across all stop reasons.
         if req.first_token_at is not None:
@@ -838,6 +925,19 @@ class Scheduler:
                         prefetch()
 
         text = req.utf8.decode(req.session.decode_bytes([token]))
+        if req.params.stop and getattr(self.backend, "supports_batch", False):
+            text = req.stop_buffer + text
+            req.stop_buffer = ""
+            stops = [word for word in req.params.stop if word]
+            matches = [text.index(word) for word in stops if word in text]
+            if matches:
+                text = text[:min(matches)]
+                is_stop = True
+            elif not is_stop:
+                hold = max((i for word in stops for i in range(1, min(len(word), len(text)+1))
+                            if text.endswith(word[:i])), default=0)
+                if hold:
+                    text, req.stop_buffer = text[:-hold], text[-hold:]
         if text and req.on_token is not None:
             await req.on_token(text)
         req.text_parts.append(text)
@@ -874,7 +974,7 @@ class Scheduler:
         # U+FFFD that honestly represents them, rather than dropping them and
         # handing the client a silently shorter string. A normal stop has
         # nothing pending, so this is a no-op there.
-        tail = req.utf8.decode(b"", final=True)
+        tail = req.stop_buffer + req.utf8.decode(b"", final=True)
         if tail:
             req.text_parts.append(tail)
             # Only the reasons that mean "the client is still there and expects
@@ -906,7 +1006,7 @@ class Scheduler:
                 cacheable = False
             key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
             cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)
-            if cacheable and reason != "error" and len(key) >= 8 \
+            if cacheable and reason != "error" and not (self._batch and reason == "cancelled") and len(key) >= 8 \
                     and req.cached_tokens < len(key) \
                     and self._cache_room_for(len(key)):
                 try:

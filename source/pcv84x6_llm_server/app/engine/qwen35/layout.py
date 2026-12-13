@@ -142,4 +142,9 @@ def fused4_networks(config: dict, manifest: dict) -> set[str]:
         names.add(f"qwen35_pf_L{lid}_post")
     if manifest.get("has_vit"):
         names.add("vit")
+    if manifest.get("decode_batches") == [2, 4]:
+        names.add("qwen35_cb_fa")
+        for batch in (2, 4):
+            names.add(f"qwen35_cb_lm_b{batch}")
+            names.update(f"qwen35_cb_{s}_b{batch}" for s in range(stages + 1))
     return names

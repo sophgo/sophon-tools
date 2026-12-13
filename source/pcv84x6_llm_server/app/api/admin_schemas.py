@@ -336,7 +336,7 @@ class SettingsOut(BaseModel):
     """Every server-side setting, plus the bounds the console renders fields with."""
 
     model_config = _DOC
-    max_concurrent_per_model: int = Field(description="每个模型同时处理的请求数上限（1-3）",
+    max_concurrent_per_model: int = Field(description="每个模型同时处理的请求数上限（1-4，按模型能力限制）",
                                           examples=[2])
     max_concurrency_limit: int = Field(description="上面这个字段的硬上限", examples=[3])
     prefix_cache_entries: int = Field(description="前缀缓存条目上限")
@@ -359,8 +359,8 @@ class SettingsBody(BaseModel):
     """``POST /api/settings`` -- every field optional, out-of-range values clamped."""
 
     model_config = _DOC
-    max_concurrent_per_model: int | None = Field(default=None, ge=1, le=3,
-                                                 description="1-3，超出会被夹到边界")
+    max_concurrent_per_model: int | None = Field(default=None, ge=1, le=4,
+                                                 description="1-4，超出会被夹到边界")
     prefix_cache_entries: int | None = Field(default=None, ge=1, le=256)
     prefix_cache_max_mb: int | None = Field(
         default=None, ge=0, le=16384, deprecated=True,

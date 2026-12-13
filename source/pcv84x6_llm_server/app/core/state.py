@@ -63,7 +63,7 @@ class ApiKey:
         return d
 
 
-MAX_CONCURRENCY = 3  # hard cap per model; the NPU serves one token at a time
+MAX_CONCURRENCY = 4  # workers apply the backend-specific limit
 
 # What a fresh install starts with. Two, not the cap of three: three sessions
 # share the board's decode throughput (~18 tok/s between them in total), so the
