@@ -1190,3 +1190,57 @@ def test_status_route_exposes_records_dropped_for_a_move(client, app):
 
     # Reads during the move refuse rather than answering from a half-copied file.
     assert client.get("/api/inference-records").status_code == 500
+
+
+@pytest.mark.parametrize("cut", ["headers", "role", "waiting"])
+async def test_zero_token_disconnect_commits_before_worker_cancel(tmp_path, monkeypatch, cut):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.api import openai_api
+    from app.core.inference_log import InferenceLogStore
+    from app.schemas import ChatCompletionRequest
+
+    log = InferenceLogStore(tmp_path / "streams.db")
+    state = SimpleNamespace(inference_log=log, store=None)
+    request = SimpleNamespace(app=SimpleNamespace(state=state),
+                              url=SimpleNamespace(path="/v1/chat/completions"))
+    req = ChatCompletionRequest(model="m", stream=True, messages=[{"role": "user", "content": "hi"}])
+
+    class Client:
+        async def generate(self, *args):
+            raise asyncio.CancelledError
+            yield
+
+        async def cancel(self, rid):
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
+
+    async def resolve(*args, **kwargs):
+        return SimpleNamespace(kind="chat", model_id="m"), Client()
+
+    monkeypatch.setattr(openai_api, "_resolve_model", resolve)
+
+    async def disconnect():
+        response = await openai_api.chat_completions(req, request, None)
+
+        async def send(msg):
+            await asyncio.sleep(0)
+            if cut == "headers" or (cut == "role" and msg["type"] == "http.response.body"):
+                raise asyncio.CancelledError
+
+        with pytest.raises(asyncio.CancelledError):
+            await response.stream_response(send)
+        return response  # Keep suspended generators alive until after the DB check.
+
+    try:
+        responses = await asyncio.gather(*(disconnect() for _ in range(24)))
+        items = log.list(limit=50)["items"]
+        assert len(items) == len(responses)
+        for item in items:
+            row = log.get(item["id"])
+            assert row["status"] == "cancelled"
+            assert row["completion_tokens"] == 0
+            assert row["output_text"] == ""
+    finally:
+        log.close()

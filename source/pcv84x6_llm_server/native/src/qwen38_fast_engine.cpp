@@ -319,6 +319,19 @@ struct SessionSlot {
   bool hidden_valid = false;
   bool conv_parity = false;  // flips each decode step between conv_a and conv_b
 
+  static constexpr int kMtpHistMax = 32;
+  uint8_t mtp_hist_acc[kMtpHistMax]{};
+  uint8_t mtp_hist_k[kMtpHistMax]{};
+  int mtp_hist_count = 0;
+  int mtp_hist_head = 0;
+  int mtp_cooldown = 0;
+
+  void reset_mtp_stats() {
+    mtp_hist_count = 0;
+    mtp_hist_head = 0;
+    mtp_cooldown = 0;
+  }
+
   std::vector<IonBuf> rec;     // [num_lin_layers] each [1, vh, hd, hd] bf16
   std::vector<IonBuf> conv_a;  // [num_stages] each [3, ck, cdim] bf16
   std::vector<IonBuf> conv_b;  // [num_stages] ping-pong target for decode
@@ -385,6 +398,27 @@ class Qwen38FastEngine {
     }
 
     mrope_.init(rot_dim_, 10000000.0, {11, 11, 10});
+
+    // Adaptive MTP-1 gating configuration (overridable via environment variables).
+    // Default disables MTP at pos >= 4096 (where k+1 full KV sweeps lose to single-token
+    // decode) and pauses MTP for a cooldown window if sliding-window draft acceptance drops
+    // below 35%, preserving >=10.3 tok/s short-context speed and non-MTP long-context speed.
+    if (const char* v = std::getenv("CV_Q38F_MTP_MAX_POS"); v && *v) {
+      mtp_max_pos_ = std::atoi(v);
+    }
+    if (const char* v = std::getenv("CV_Q38F_MTP_ADAPTIVE"); v && *v) {
+      mtp_adaptive_ = (std::atoi(v) != 0);
+    }
+    if (const char* v = std::getenv("CV_Q38F_MTP_MIN_ACCEPT"); v && *v) {
+      const float f = std::strtof(v, nullptr);
+      if (std::isfinite(f)) mtp_min_accept_ = std::max(0.0f, std::min(1.0f, f));
+    }
+    if (const char* v = std::getenv("CV_Q38F_MTP_WINDOW"); v && *v) {
+      mtp_window_ = std::max(1, std::min(SessionSlot::kMtpHistMax, std::atoi(v)));
+    }
+    if (const char* v = std::getenv("CV_Q38F_MTP_COOLDOWN"); v && *v) {
+      mtp_cooldown_steps_ = std::max(0, std::min(1024, std::atoi(v)));
+    }
 
     if (!alloc_shared_scratch()) {
       close();
@@ -491,6 +525,7 @@ class Qwen38FastEngine {
     active_slot_->hidden_valid = false;
     active_slot_->draft_len = 0;
     active_slot_->conv_parity = false;
+    active_slot_->reset_mtp_stats();
     dec_mask_slot_id_ = -1;
     return zero_slot_states(active_slot_, /*zero_kv_all=*/true);
   }
@@ -596,6 +631,7 @@ class Qwen38FastEngine {
     }
 
     active_slot_->draft_len = 0;
+    if (count > 1) active_slot_->reset_mtp_stats();
     // Single-token pure text fast decode path (zero vector allocation!)
     if (count == 1 && num_images == 0 && pos3_opt == nullptr) {
       const int32_t rp = active_slot_->next_rope_pos;
@@ -1012,6 +1048,7 @@ class Qwen38FastEngine {
     active_slot_->last_next_token = hdr.next_token;
     active_slot_->hidden_valid = false;
     active_slot_->draft_len = 0;
+    active_slot_->reset_mtp_stats();
     dec_mask_slot_id_ = -1;
     return true;
   }
@@ -1025,15 +1062,28 @@ class Qwen38FastEngine {
       return -1;
     }
     // A restored prefix contains the next token, but no draft hidden state.
-    // A single ordinary step both primes it and handles short capacity tails.
+    // A single ordinary step both primes it and handles short capacity tails,
+    // long-context cutoff (pos >= mtp_max_pos_), and low-acceptance cooldown.
     const int pos = s->token_len, rp = s->next_rope_pos;
-    if (!s->hidden_valid || capacity_ - pos < 4) {
+    auto fallback_decode_one = [&]() -> int {
+      s->draft_len = 0;
       if (!decode_one_fast(s, seed, rp, rp, rp, nullptr, predictions, nullptr)) {
         fault_ = true;
         return -1;
       }
       ++s->next_rope_pos;
       return 1;
+    };
+    if (!s->hidden_valid || capacity_ - pos < 4) {
+      return fallback_decode_one();
+    }
+    if (mtp_max_pos_ >= 0 && pos >= mtp_max_pos_) {
+      return fallback_decode_one();
+    }
+    if (mtp_adaptive_ && s->mtp_cooldown > 0) {
+      --s->mtp_cooldown;
+      if (s->mtp_cooldown == 0) s->reset_mtp_stats();
+      return fallback_decode_one();
     }
     if (!init_verify() || !grow_slot_kv(s, pick_window(pos + 4, windows_))) return -1;
     int ids[4] = {seed, 0, 0, 0};
@@ -1061,6 +1111,27 @@ class Qwen38FastEngine {
     // Retain only the draft KV for the seed. Later guesses used estimated
     // hidden states and must never replace target KV.
     ++s->draft_len;
+    if (mtp_adaptive_) {
+      const int w = mtp_window_;
+      const int idx = s->mtp_hist_head % w;
+      s->mtp_hist_acc[idx] = static_cast<uint8_t>(keep - 1);
+      s->mtp_hist_k[idx] = static_cast<uint8_t>(k);
+      s->mtp_hist_head = (s->mtp_hist_head + 1) % w;
+      if (s->mtp_hist_count < w) ++s->mtp_hist_count;
+      if (s->mtp_hist_count >= w) {
+        int sum_acc = 0, sum_k = 0;
+        for (int i = 0; i < w; ++i) {
+          sum_acc += s->mtp_hist_acc[i];
+          sum_k += s->mtp_hist_k[i];
+        }
+        if (sum_k > 0 && static_cast<float>(sum_acc) < mtp_min_accept_ * static_cast<float>(sum_k)) {
+          if (mtp_cooldown_steps_ > 0) {
+            s->mtp_cooldown = mtp_cooldown_steps_;
+            s->draft_len = 0;
+          }
+        }
+      }
+    }
     return keep;
   }
 
@@ -2369,6 +2440,13 @@ class Qwen38FastEngine {
   IonBuf vit_in_pidx_;
   IonBuf vit_in_pw_;
   IonBuf vit_out_;
+
+  // Adaptive MTP-1 gating parameters (defaults calibrated for CV84X6 Qwen3.8-27B).
+  int mtp_max_pos_ = 4096;
+  bool mtp_adaptive_ = true;
+  float mtp_min_accept_ = 0.35f;
+  int mtp_window_ = 8;
+  int mtp_cooldown_steps_ = 16;
 
   // Multi-slot ION sessions
   int next_slot_id_ = 0;

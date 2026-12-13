@@ -381,16 +381,20 @@ async def test_a_tag_that_fails_on_a_disk_that_fills_falls_back(tmp_path, monkey
 
 
 # -- multi-file entries ---------------------------------------------------
-#: How many bmodels ``ppocrv6-medium`` ships: det + three rec tiers + the
-#: PP-DocLayout-M segmenter that ``mode: "layout"`` needs. Named rather than
-#: spelled as a literal in three tests so adding a sixth file is one edit, and
-#: so a reader sees *what* the count is counting.
 OCR_FILE_COUNT = 4
+
+
+def _tagged_ocr():
+    """Exercise tagged multi-file installs independently of the live URL-only catalog."""
+    entry = _entry("ppocrv6-medium")
+    for item, tag in zip(entry["files"], ("det", "rec", "encoder", "decoder")):
+        item["dflag"] = f"test-ocr-{tag}"
+    return entry
 
 
 async def test_every_file_of_an_ocr_entry_goes_through_its_own_tag(tmp_path, monkeypatch):
     """Every bmodel of the OCR model has its own tag: one job, no bare URL."""
-    entry = _entry("ppocrv6-medium")
+    entry = _tagged_ocr()
     files = catalog_file_set(entry)
     assert len(files) == OCR_FILE_COUNT and all(f["dflag"] for f in files)
     tags = {f["dflag"]: (f"served-{i}.bmodel".replace("served", "m"), b"body-%d" % i)
@@ -410,7 +414,7 @@ async def test_every_file_of_an_ocr_entry_goes_through_its_own_tag(tmp_path, mon
 
 async def test_one_unusable_tag_does_not_stop_the_others(tmp_path, monkeypatch):
     """Per-file fallback, reported as partial: three tags, one fixed URL."""
-    entry = _entry("ppocrv6-medium")
+    entry = _tagged_ocr()
     files = catalog_file_set(entry)
     tags = {f["dflag"]: (f"m{i}.bmodel", b"body-%d" % i) for i, f in enumerate(files)}
     dead = files[2]["dflag"]
@@ -530,7 +534,7 @@ def test_a_different_name_means_an_update(tmp_path):
 
 def test_one_stale_file_of_a_set_means_an_update(tmp_path):
     """All but one current is still not the released build."""
-    entry = _entry("ppocrv6-medium")
+    entry = _tagged_ocr()
     files = catalog_file_set(entry)
     names = [f"a{i}.bmodel" for i in range(OCR_FILE_COUNT)]
     directory = _installed(tmp_path, entry["id"], *names[:-1])
@@ -553,10 +557,10 @@ def test_a_directory_missing_only_the_layout_model_reports_an_update(tmp_path):
     stale by exactly that one file -- provided the tag index knows the tag,
     which is why the card makes uploading it a prerequisite.
     """
-    entry = _entry("ppocrv6-medium")
+    entry = _tagged_ocr()
     files = catalog_file_set(entry)
     layout_file = files[-1]
-    assert layout_file["dflag"] == "cv84x6_llm_ppdoclayout-v4-decoder"
+    assert layout_file["dflag"] == "test-ocr-decoder"
     legacy = [f for f in files if f is not layout_file]
     directory = _installed(tmp_path, entry["id"],
                            *[f["dfss"].rsplit("/", 1)[-1] for f in legacy])
@@ -1061,7 +1065,7 @@ async def test_an_update_does_not_downgrade_a_newer_installed_build(
 
 async def test_a_partial_tag_outage_stops_the_whole_update(tmp_path, monkeypatch):
     """One file without a tag is enough: a mixed set is not a released build."""
-    entry = _entry("ppocrv6-medium")
+    entry = _tagged_ocr()
     files = catalog_file_set(entry)
     directory = _installed(tmp_path, entry["id"], "stale-det.bmodel")
     tags = {files[0]["dflag"]: ("new-det.bmodel", b"d"),

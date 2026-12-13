@@ -13,6 +13,7 @@ import struct
 import time
 import uuid
 
+from anyio import move_on_after
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
@@ -367,10 +368,10 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
     )
 
     if req.stream:
-        return StreamingResponse(
+        return _ChatStreamResponse(
             _stream(client, req, req_id, prompt, images, params, store, key,
                     thinking=thinking, tools=tools, ctx=ctx, info=info),
-            media_type="text/event-stream",
+            ctx=ctx, media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
@@ -534,6 +535,30 @@ def _apply_stop_strings(text: str, finish_reason: str, stops: list[str]) -> tupl
     return text, finish_reason
 
 
+class _ChatStreamResponse(StreamingResponse):
+    """Own the generator even when ASGI send fails between two yields."""
+
+    def __init__(self, content, *, ctx: RecordContext | None, **kwargs):
+        super().__init__(content, **kwargs)
+        self.ctx = ctx
+
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        except (asyncio.CancelledError, OSError):
+            try:
+                # Don't rely on async-generator GC to commit partial output.
+                await self.body_iterator.aclose()
+            finally:
+                # A disconnect during response.start never enters _stream.
+                if self.ctx is not None and not self.ctx.finished:
+                    etype, emsg = cancellation_error("streaming generation")
+                    self.ctx.finish(status=STATUS_CANCELLED, error_type=etype,
+                                    error_message=emsg, output_text="", raw_output="",
+                                    prompt_tokens=0, completion_tokens=0, cached_tokens=0)
+            raise
+
+
 async def _stream(client, req, req_id, prompt, images, params, store, key,
                   thinking: bool = False, tools: list[dict] | None = None,
                   ctx: RecordContext | None = None, info=None):
@@ -666,8 +691,6 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                    reasoning_content=parsed.reasoning_content,
                    tool_calls=parsed.tool_calls or None, stop_hit=stopped_by)
     except (asyncio.CancelledError, GeneratorExit):
-        # Client hung up: tell the worker to stop decoding this request.
-        await client.cancel(req_id)
         # The partial answer is the evidence: half a sentence is often enough to
         # see which way a wrong answer was heading, and it is worthless if the
         # only row for the request says "cancelled" with no text.
@@ -678,6 +701,10 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                    response_content=partial.content,
                    reasoning_content=partial.reasoning_content,
                    error_type=etype, error_message=emsg, stop_hit=stopped_by)
+        # Commit before the first cancellation checkpoint. Allow a bounded
+        # worker notification inside Starlette's cancelled task group.
+        with move_on_after(1, shield=True):
+            await client.cancel(req_id)
         raise
     except WorkerError as exc:
         etype = {"invalid_request": "invalid_request_error",

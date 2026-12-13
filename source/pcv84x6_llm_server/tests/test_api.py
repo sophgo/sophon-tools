@@ -292,7 +292,9 @@ def test_catalog_lists_the_release_models(client):
     ]
     assert {m["context"] for m in chat} == {131072}
     chat_by_id = {m["id"]: m for m in chat}
-    assert chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]["md5"] == "24868e136512253f8d04e703db1713c6", "the fused4 Split-K build (MYS-3464)"
+    qwen36 = chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]
+    assert qwen36["size_bytes"] == 19_219_345_408
+    assert qwen36["md5"] == "0308ab4ed38a67ed6baa0ae37e503eac", "v0.6.71 batch build (MYS-3498)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True
@@ -385,8 +387,8 @@ def test_catalog_lists_the_release_models(client):
     assert len(ocr["files"]) == 4
     # The layout encoder+decoder pair is what `mode: "layout"` needs; a set that
     # lost them would ship an OCR model whose layout mode 400s on every request.
-    assert ocr["files"][-2]["dflag"] == "cv84x6_llm_ppdoclayout-v4-encoder"
-    assert ocr["files"][-1]["dflag"] == "cv84x6_llm_ppdoclayout-v4-decoder"
+    assert ocr["files"][-2]["dfss"].endswith("/ppdoclayout-v4-encoder.bmodel")
+    assert ocr["files"][-1]["dfss"].endswith("/ppdoclayout-v4-decoder.bmodel")
     assert ocr["files"][-1]["dfss"].endswith(".bmodel")
     for entry in ocr["files"]:
         assert entry["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")

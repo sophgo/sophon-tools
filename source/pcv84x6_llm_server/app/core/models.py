@@ -1012,6 +1012,7 @@ class ModelManager:
         #: worker is configured with (``admin_api.update_settings``), because the
         #: default limit is a function of it.
         self.max_concurrent_for_limits = 1
+        self._npu_total_bytes: int | None = None
         #: Static device bytes per model id, measured once per process. The
         #: bmodel cannot change under a running service (an update is refused
         #: while loaded and re-scans the model), and parsing a 20 GB file on
@@ -1369,9 +1370,27 @@ class ModelManager:
 
         if self._uses_serial_budget(info):
             return mem_limit.round_up(self.static_bytes(info) + huihui_memory.RUNTIME_BYTES)
-        return mem_limit.default_limit_bytes(
-            info, max_concurrent=self.max_concurrent_for_limits,
-            static=self.static_bytes(info))
+        static = self.static_bytes(info)
+        limit = mem_limit.default_limit_bytes(
+            info, max_concurrent=self.max_concurrent_for_limits, static=static)
+        if not mem_limit.moe_slot_bytes(info):
+            return limit
+
+        # Capacity is stable across loads. Free bytes are not: admission checks
+        # them separately under the budget lock, including other workers' claims.
+        if self._npu_total_bytes is None:
+            from . import monitor
+
+            heaps = monitor.device_memory().get("heaps", [])
+            total = next((h.get("total_bytes") for h in heaps if h["name"] == "npu"), None)
+            if total:
+                self._npu_total_bytes = int(total)
+        if self._npu_total_bytes is not None:
+            ceiling = (self._npu_total_bytes - npu_reserve_bytes()) // (1 << 20) << 20
+            # Keep a nonzero, whole-MiB footprint even if static alone won't
+            # fit. The reserve gate must refuse the load in that case.
+            limit = min(limit, max(mem_limit.round_up(static, 1 << 20), ceiling))
+        return limit
 
     def mem_limit_bytes(self, info: ModelInfo) -> int:
         """The limit in force for ``info``: its own, or the derived default."""

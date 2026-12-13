@@ -187,18 +187,18 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
         19_104_190_464,
         "bf4d7413ac02f62e09a68aa314f0be91",
     )
-    assert QWEN4_128K_ARTIFACTS[3] == (
+    assert QWEN4_128K_ARTIFACTS[4] == (
         "model-manifest.json",
         2_863,
         "e0cd40690f65cfdea96dc210dc6ebb53",
     )
-    assert len(entry["files"]) == 9
+    assert len(entry["files"]) == 10
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])
     assert "ple_w4.bin" in entry["required_files"]
     assert "embed_w8.bin" in entry["required_files"]
 
     file_set = catalog_file_set(entry)
-    assert len(file_set) == 9
+    assert len(file_set) == 10
     assert [f["install_as"] for f in file_set] == [p for p, _, _ in QWEN4_128K_ARTIFACTS]
     assert all(f["target"].startswith(QWEN4_128K_PREFIX) for f in file_set)
     assert catalog_files(QWEN4_128K_ID, entry["dfss"]) == file_set

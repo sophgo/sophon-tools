@@ -67,10 +67,10 @@ def test_the_catalogue_entry_agrees_with_its_own_file_name():
     name = entry["dfss"].rsplit("/", 1)[-1]
     assert kind_of_bmodel(name) == "ocr_vl"
     # One file, so the card click and the id expansion are the same download,
-    # and the entry keeps its own dflag (the update mechanism lives on it).
+    # using the verified fixed target without an unpublished tag.
     files = catalog_file_set(entry)
     assert len(files) == 1
-    assert files[0]["dflag"] == "cv84x6_llm_paddleocr-vl-1.8"
+    assert files[0]["target"] == entry["dfss"] and files[0]["dflag"] is None
 
 
 def test_the_config_directory_is_the_model_config_we_ship():

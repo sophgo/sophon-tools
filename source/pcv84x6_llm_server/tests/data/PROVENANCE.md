@@ -10,7 +10,7 @@
 
 ## 规模与边界
 
-- 34 个文件，共 14934782 字节（约 14.2 MiB）。
+- 36 个文件，共 14946748 字节（约 14.3 MiB）。
 - 最大单文件 `ocr/postprocess.npz` 9.3 MiB，是 OCR 后处理张量 golden；
   其余均小于 2 MiB。
 - **不含**模型权重、bmodel、客户文档、设备日志或任何个人数据。PDF 与图片
@@ -44,6 +44,8 @@
 | `ocr/otsl_golden.json` | 20893 | `527635e117ff7c937f9a629dcb9f92c412b3a32107baa9a4e2617be056e68f9c` |
 | `ocr/postprocess.npz` | 9746867 | `cac266890cc7bec2cda4a43c5176e170747e8d2c864b8fe9a5f777271461e5ce` |
 | `ocr/slanet_inference.yml` | 2035 | `8a6372d3269a6f112fe13a2da7952a84da6e112c10a3146cbb43de5bd01d19fa` |
+| `ocr/sparse_formula.png` | 3469 | `a9eba185eeb80b1c31aec9ea1b83a9563d16d5cd68ebef375d46574d6f660989` |
+| `ocr/sparse_text.png` | 8497 | `7f52dd02593188da95a40f5842d8e82bc92ec310e01fe5faa2e1ad6802154d28` |
 | `ocr/table_truth.json` | 8262 | `dea3b044f85a1f9507e637ffc0e460feb7ace9101c406f470b67fb7097d8828c` |
 | `ocr/tokenizer_golden_paddleocr_vl.json` | 38995 | `e6003da6c484636fd54214bc79449356df7b574d023c4cf200bb1b0b5f0b158c` |
 | `ocr/twocolumn_truth.json` | 4004 | `8efc2dc98b724ed4d1f92d0d4ff7e32199af3531ff88420b28f31e549b095ffd` |
@@ -88,7 +90,7 @@ python3 tools/aux_golden.py --out tests/data/aux_token_golden.json
 `mixed.pdf`（混合）、`blank.pdf`（空页边界）。均为测试构造的小型文档，
 不含客户内容。
 
-### `ocr/`（24 个文件，12 MiB）
+### `ocr/`（26 个文件，11.2 MiB）
 
 OCR 链路的分层 golden，每一项都由仓库内脚本生成：
 
@@ -96,6 +98,7 @@ OCR 链路的分层 golden，每一项都由仓库内脚本生成：
 |---|---|
 | `img/*.png`（10 张） | 测试用图，≤180 KB/张；中文文档、英文报告、中英混合规格书、表格、UI 截图、竖排中文、倾斜长行。后两者专门用于打破朴素预处理。 |
 | `golden.json`、`table_truth.json`、`twocolumn_truth.json`、`otsl_golden.json` | `tools/ocr/make_golden.py`（见 `tools/ocr/README.md`） |
+| `sparse_text.png`、`sparse_formula.png` | MYS-3503 回归构造的两张 560×240 纯文字测试图，内容为 Hello World、Order 12345 和 x + 2 = 10。随单测分发，用于回放版面漏检，不含板端日志。 |
 | `slanet_inference.yml` | PaddleX SLANet 推理配置原文（字符字典 + sentinels），`tools/ocr/table_postprocess.py` 按它构建字典 |
 | `layout_tensors.npz` | `tools/ocr/make_golden.py` 记录的版面检测张量 |
 | `postprocess.npz` | `tools/ocr/make_postprocess_golden.py --onnx-dir <ppocr onnx>`（见 `tools/ocr/README.md` §The tensor golden）。float32 det 概率图 + float16 rec softmax，共 110 个张量 |

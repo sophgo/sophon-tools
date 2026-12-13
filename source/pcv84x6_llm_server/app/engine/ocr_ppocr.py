@@ -750,6 +750,31 @@ def rec_batches(count: int):
         count -= used
 
 
+def _vl_regions(bgr, regions):
+    """Recover sparse scans without changing V4 order, tables or figure routing."""
+    import numpy as np
+
+    height, width = bgr.shape[:2]
+    if not regions:
+        # V4 can miss a standalone expression. Don't send a uniform blank
+        # scan to a generative model, which may invent text on it.
+        if all(np.ptp(bgr[:, :, c]) < 16 for c in range(3)):
+            return []
+    elif len(regions) == 1 and regions[0]["label"] == "text" and max(width, height) <= 784:
+        # A small page fits one VL tile. A contrasting line above or below
+        # the only paragraph is lost if we keep its rectification quad.
+        _, top, _, bottom = regions[0]["box"]
+        margin = max(4, (bottom - top) // 4)
+        outside = (bgr[:max(0, top - margin)], bgr[bottom + margin:])
+        if not any(strip.size and np.ptp(strip[:, :, c]) >= 32
+                   for strip in outside for c in range(3)):
+            return regions
+    else:
+        return regions
+    return [{"label": "text", "score": 0.0, "box": [0, 0, width, height],
+             "whole_page_fallback": True}]
+
+
 class OcrBackend:
     """OCR pipeline. Detection, one multi-stage recognition model and
     the two DocLayoutV4 graphs live in the same model directory.
@@ -1012,6 +1037,7 @@ class OcrBackend:
         bgr = self._decode(image)
         src_h, src_w = bgr.shape[:2]
         regions, layout_ms = self.layout_regions(bgr, src_w, src_h)
+        regions = _vl_regions(bgr, regions)
         return {
             "width": src_w, "height": src_h,
             "layout_ms": round(layout_ms, 2),
@@ -1019,7 +1045,7 @@ class OcrBackend:
                 {"label": region["label"], "score": float(region["score"]),
                  "box": [int(v) for v in region["box"]],
                  "type": _block_type(region["label"]),
-                 **{k: region[k] for k in ("quad", "order") if k in region}}
+                 **{k: region[k] for k in ("quad", "order", "whole_page_fallback") if k in region}}
                 for region in regions
             ],
         }

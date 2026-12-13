@@ -394,8 +394,12 @@ class Scheduler:
         if not per_tok:
             return 0
         tokens = min(self.backend.context_length, req.prompt_len + int(req.params.max_tokens))
-        return int(getattr(self.backend, "linear_state_bytes", 0) or 0) \
-            + per_tok * self._parked_slots(tokens)
+        peak = getattr(self.backend, "request_peak_rows", None)
+        if peak is not None and getattr(self.backend, "supports_batch", False):
+            rows = peak(req.prompt_len, tokens)
+        else:
+            rows = self._parked_slots(tokens)
+        return int(getattr(self.backend, "linear_state_bytes", 0) or 0) + per_tok * rows
 
     def _parked_slots(self, tokens: int) -> int:
         """Bound FA slots across all park/growth histories up to ``tokens``.
@@ -770,6 +774,9 @@ class Scheduler:
                 if getattr(self.backend, "cache_prompt_logits", False):
                     if req.prompt_len >= 8:
                         req.snap_points.append(req.prompt_len)
+                    # The first planned boundary is the reusable system prefix.
+                    # Reserve at most the available slots, in prefix order.
+                    req.snap_points = req.snap_points[:self.prefix_cache.max_entries]
                     hit = self.prefix_cache.lookup(req.prompt_tokens)
                 else:
                     hit = self.prefix_cache.lookup(req.prompt_tokens[:-1])
@@ -1009,6 +1016,11 @@ class Scheduler:
             # Backends that snapshot during prefill have already done so; at
             # this point their state covers the generated tokens too.
             if hasattr(self.backend, "snapshot_points") and not getattr(self.backend, "cache_prompt_logits", False):
+                cacheable = False
+            # A longer, one-turn key would immediately evict the shared
+            # prefix when this request has already used the entire cache.
+            if (req.snap_points and req.snap_points[0] < req.prompt_len
+                    and len(req.snap_points) >= self.prefix_cache.max_entries):
                 cacheable = False
             key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
             cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)

@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.72 全板 15h 回归首轮 7 项缺陷合流修复（Qwen3.6 32K+ pf_fa 死锁根治 + Qwen3.8 长文自适应 MTP-1 + 5 项服务层修复）（fdee4e4a，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`fdee4e4a5fc09c21ac5cf6ffd57bfe2cdfc843ff` 的完整 `native/` 目录，
+子树为 `ebf53e4f32bb42968e3b32b93df355e1a9c0c48c`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `1b678bc2e93c2494cfc6550b013b19beedd65305f574c259ee8d7c8d462ee586`（2527392 字节）。
+
+同步 MYS-3505（`cv84x6-llm-server` PR #199）与 MYS-3506（`cv84x6-llm-server` PR #198）：零 BModel 重编，根治 Qwen3.6 / Huihui-Qwen3.6 32K+ 长文非对齐尾块预填充触发 `qwen36_pf_fa` 4 核非对称多命令组邮箱死锁（跳过 `mq<64 && mk>mq*4160` 危险档并安全升档至预分配 2048 行缓存且初始化清零 `pf_q_buf`），新增 Qwen3.8-27B 长文自适应 MTP-1 门控（`pos>=4096` 自动切单步 + 滑窗接受率 `<35%` 冷却回退，短文均值保持 `10.57 tok/s` 且 8K–64K 全面恢复 `7.91/7.61/7.07/6.18 tok/s`），并合入服务层 5 项修复（OCR `mode=vl` 稀疏整页漏首行/空公式回退、35B MoE 默认总内存预算补齐、DFSS 目录补齐 `qwen4-35b-a3b-128k-v2/ple_trans_v1.bin` 并移除 5 个失效 OCR dflag、Prefix Cache `entries<=2` 淘汰修正、SSE 零首帧断连 404 修复）。完整保留全部 230 个既有 `cv_*`/`llm_*` C API 导出符号（零增删）；`10160` 实测 Qwen3.6 / Huihui-Qwen3.6 16K–64K 原生 12/12 + HTTP 12/12 连续 3/3 全过且零 Coeff 错误与 `mbox fails=0`、384 MiB NaN 投毒 NIAH 5/5 全中、4 路合批 `78.37/78.22 tok/s`、Qwen3.8 4 路 `28.22 tok/s` 与卸载归 `0 B`。
+
 ## v0.6.71 Qwen3.6-35B-A3B & Qwen4-35B-A3B 全系 35B MoE 跨会话合批解码（B∈{2,4}）（8b43ade5，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
