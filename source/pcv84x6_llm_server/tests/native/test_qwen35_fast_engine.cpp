@@ -438,6 +438,17 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
   const std::vector<int> windows = {256, 512, 1024, 2304};
   populate_qwen35_fused4_nets(holder, dims, windows, /*with_vit=*/true);
 
+  const bool batch = std::string(embed_mode) == "mmap";
+  if (batch) {
+    holder.add("qwen35_cb_fa", {}, {}, {}, {});
+    for (int b : {2, 4}) {
+      auto suffix = "_b" + std::to_string(b);
+      holder.add("qwen35_cb_lm" + suffix, {}, {}, {}, {});
+      for (int stage = 0; stage <= 8; ++stage)
+        holder.add("qwen35_cb_" + std::to_string(stage) + suffix, {}, {}, {}, {});
+    }
+  }
+  int fa_calls = 0;
   // Mock lm_head returning deterministic winning token from 4-way split argmax
   int expected_winner = 17;
   int vit_launches = 0;
@@ -451,7 +462,21 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
   fake_bm::on_launch = [&](const char* name, const bm_tensor_t* ins, int in_num,
                            bm_tensor_t* outs, int out_num) {
     std::string net(name);
-    if (net == "qwen35_shift_head") {
+    if (net == "qwen35_cb_fa") {
+      ++fa_calls;
+    } else if (net == "qwen35_cb_0_b4") {
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < i; ++j)
+          CHECK(ins[4 + i*4].device_mem.u.device.device_addr !=
+                ins[4 + j*4].device_mem.u.device.device_addr, "disjoint recurrent rows");
+    } else if (net.find("qwen35_cb_lm_b") == 0) {
+      auto vals = static_cast<float*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr));
+      auto idx = static_cast<int32_t*>(fake_bm::host_ptr(outs[5].device_mem.u.device.device_addr));
+      for (int i = 0; i < ins[0].shape.dims[1] * 4; ++i) {
+        vals[i] = (i % 4 == i / 4) ? 3 : 0;
+        idx[i] = i / 4;
+      }
+    } else if (net == "qwen35_shift_head") {
       // Check initial rec & conv are NOT 0x7FC0 NaN
       if (void* p = fake_bm::host_ptr(ins[1].device_mem.u.device.device_addr)) {
         const auto* u = static_cast<const uint16_t*>(p);
@@ -507,7 +532,7 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
     return;
   }
 
-  CHECK(cv_q35f_net_count(h) == 78, "78 networks discovered");
+  CHECK(cv_q35f_net_count(h) == (batch ? 99 : 78), "network inventory");
   CHECK(cv_q35f_hidden_size(h) == dims.hidden, "hidden_size auto-detected");
   CHECK(cv_q35f_vocab_size(h) == 128, "vocab_size from embed_w8.bin");
   CHECK(cv_q35f_has_vision(h) == 1, "has_vision == 1");
@@ -601,6 +626,26 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
     CHECK(cv_q35f_session_destroy(h, slot_v), "destroy vision slot");
   }
 
+  int ids[] = {slot1, 0, cv_q35f_session_create(h), cv_q35f_session_create(h)};
+  int lens[] = {260, 17, 0, 0};
+  int32_t tokens[] = {1, 2, 3, 4};
+  int dup[] = {0, 0}, result[4]{};
+  CHECK(!cv_q35f_step_batch(h, dup, tokens, 2, result, nullptr), "reject duplicate slots");
+  CHECK(!cv_q35f_step_batch(h, ids, tokens, 5, result, nullptr), "reject oversize batch");
+  for (int n : {1, 2, 3, 4}) {
+    std::vector<float> logits(n * dims.vocab);
+    fa_calls = 0;
+    CHECK(cv_q35f_step_batch(h, ids, tokens, n, result, logits.data()), "batch decode");
+    CHECK(fa_calls == (batch && n > 1 ? n * 8 : 0), "no FA for inactive rows");
+    for (int i = 0; i < 4; ++i) {
+      if (i < n) {
+        ++lens[i];
+        if (batch && n > 1) CHECK(result[i] == i * 33, "row-specific argmax");
+      }
+      CHECK(cv_q35f_session_select(h, ids[i]) && cv_q35f_length(h) == lens[i], "slot isolation");
+    }
+  }
+  for (int i : {2, 3}) CHECK(cv_q35f_session_destroy(h, ids[i]), "release extra slot");
   CHECK(cv_q35f_session_destroy(h, slot1), "destroy slot1");
   CHECK(cv_q35f_reset(h), "reset slot0");
   CHECK(cv_q35f_length(h) == 0, "slot0 len == 0 after reset");

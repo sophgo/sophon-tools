@@ -69,6 +69,11 @@ class Qwen35Fused4Volume:
             ptr, i32p, i32, i32p, i32, i32p, i32p, u16p, C.POINTER(i32), f32p,
         ]
         self.lib.cv_q35f_append.restype = C.c_bool
+        batch = getattr(self.lib, "cv_q35f_step_batch", None)
+        self.supports_batch = batch is not None and manifest.get("decode_batches") == [2, 4]
+        if batch is not None:
+            batch.argtypes = [ptr, C.POINTER(i32), C.POINTER(i32), i32, C.POINTER(i32), f32p]
+            batch.restype = C.c_bool
 
         self.lib.cv_q35f_snapshot_size.argtypes = [ptr]
         self.lib.cv_q35f_snapshot_size.restype = sz
@@ -177,6 +182,19 @@ class Qwen35Fused4Volume:
             if not ok:
                 raise RuntimeError(f"Qwen3.5 ViT forward failed: {self._last_error()}")
         return out
+
+    def step_batch(self, slots, tokens):
+        count = len(slots)
+        if not 1 <= count <= 4 or len(tokens) != count:
+            raise ValueError("Expected 1..4 slot/token pairs")
+        array = C.c_int32 * count
+        result = array()
+        with self._lock:
+            if not self.handle or not self.lib.cv_q35f_step_batch(
+                self.handle, array(*slots), array(*tokens), count, result, None
+            ):
+                raise RuntimeError(f"Qwen3.5 batch failed: {self._last_error()}")
+        return list(result)
 
     def append_slot(self, slot_id: int | None, ids, pos3=None, images=(), return_logits: bool = False):
         """Append tokens (fast L=1 decode or batched prefill with optional M-RoPE & ViT embeddings)."""

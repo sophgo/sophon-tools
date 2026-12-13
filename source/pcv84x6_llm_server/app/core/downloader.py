@@ -322,11 +322,11 @@ QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
 QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
 QWEN35_9B_128K_ARTIFACTS = (
     ("qwen3.5-9b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     6_076_477_440, "8160b4c3c24874fd898addba252f99c8"),
+     6_084_202_496, "44e0957adf39370f7602fcc27fc76524"),
     ("embed_w8.bin",
      1_033_011_264, "c0d57b6875622d390863b449f3abc604"),
     ("model-manifest.json",
-     2_771, "dfff19323b5753f8c6571e2501d25e8b"),
+     2_811, "0e65e8f9562c7392c06cf4d4a6f3cdd1"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",
@@ -343,11 +343,11 @@ QWEN35_4B_128K_ID = "qwen3.5-4b-128k"
 QWEN35_4B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_4B_128K_ID}/"
 QWEN35_4B_128K_ARTIFACTS = (
     ("qwen3.5-4b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     3_647_414_272, "df432fc793f05131683c1794e95aca7e"),
+     3_653_332_992, "b6a765d4ad48c6b7f9a567666d92fd2a"),
     ("embed_w8.bin",
      645_632_064, "3d870bc34d8d30a110110413bd168156"),
     ("model-manifest.json",
-     2_769, "510f3859a523958c4af4d0ffd4d287f9"),
+     2_809, "5cb6d3b0344f07002e1cd3b6d5be3207"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",

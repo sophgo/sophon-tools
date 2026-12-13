@@ -6,7 +6,7 @@ Web 管理页 + VLM 图片输入 + 多会话并发 + 多模型/Agent 进程管�
 
 - **模型覆盖**：官方 DFSS 目录已支持 **17 款**四核优化模型，覆盖对话/VLM、文本与图文向量、重排序、语音转写、文档 OCR/版面识别与视觉决策 6 大类（详表见下文）
 - **轻量零外部 ML 依赖**：板上只需系统 Python 3.10 与 `libsophon`，不安装 torch/sail
-- **进程隔离与并发**：每个模型独立 worker 进程，对话模型支持 O10 零拷贝多槽并发与前缀缓存；默认单模型并发上限 3，支持多辅助模型同板共存
+- **进程隔离与并发**：每个模型独立 worker 进程，对话模型支持零拷贝多槽并发与前缀缓存；`Qwen3.5-9B / 4B` 支持跨会话合批解码（Continuous Batching `B∈{2,4}`，最高 4 路并发拉升至 `3.3×` 总输出吞吐），其余模型默认并发上限 3，支持多辅助模型同板共存
 
 设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)，面向使用者的完整说明在服务内的「文档」页。
 Qwen4-35B-A3B 的部署、运行库与架构说明见[设备接入说明](docs/qwen4.md)。
@@ -14,7 +14,7 @@ Qwen4-35B-A3B 的部署、运行库与架构说明见[设备接入说明](docs/q
 ## 安装（arm64 deb）
 
 ```bash
-sudo apt install ./cv84x6-llm-server_0.6.67_arm64.deb
+sudo apt install ./cv84x6-llm-server_0.6.68_arm64.deb
 ```
 
 一条命令完成解包、Python 检查、数据目录初始化、systemd enable 与启动。包内自带 Web 依赖与统一引擎库，
@@ -44,7 +44,7 @@ sudo apt install ./cv84x6-llm-server_0.6.67_arm64.deb
 
 ## 模型支持与实测性能
 
-以下均为 **CV84X6（4 核 NPU，libsophon + 统一四核融合引擎，v0.6.67 目录）** 单路冷/稳态实机实测数据（测试设备：64 GB EVB 与 32 GB 10152；所有生产模型均满足 `host mem size = 0`、384 MiB NaN 投毒门禁与卸载 ION 归 `0 B`）。
+以下均为 **CV84X6（4 核 NPU，libsophon + 统一四核融合引擎，v0.6.68 目录）** 实机实测数据（测试设备：64 GB 10160 / EVB 与 32 GB 10152；所有生产模型均满足 `host mem size = 0`、384 MiB NaN 投毒门禁与卸载 ION 归 `0 B`）。
 
 ### 1. 对话与多模态大模型（`chat`，`/v1/chat/completions`）
 
@@ -57,10 +57,10 @@ sudo apt install ./cv84x6-llm-server_0.6.67_arm64.deb
 | `qwen3.6-35b-a3b-128k` | MoE W4BF16 + Even/Odd Split-K FA | **47.7 tok/s** | **29.4 tok/s**（64K） | **752–764 tok/s**（2K–8K） | 20.1 / 21.4 GiB | 32 GB / 64 GB 单模型主力 |
 | `huihui-qwen3.6-35b-a3b-128k-r10` | Abliterated MoE W4BF16 + Split-K FA | **48.0 tok/s** | **29.5 tok/s**（64K） | **769 / 767 tok/s**（4K `775`） | 20.1 / 21.4 GiB | 32 GB / 64 GB 单槽实测通过，较旧版直省 3+ GiB |
 | `minicpm-v-4.7-35b-a3b` | MoE W4BF16 + Split-K FA + SigLIP 4x/16x | **47.9 tok/s** | **29.5 tok/s**（64K；32K `36.2`） | **787–803 tok/s**（4K 峰值） | 19.8 / 21.1 GiB | 32 GB / 64 GB 多模态视觉主力 |
-| `qwen3.5-9b-128k` | Dense AutoRound INT4 + W8 `lm_head` | **22.7 tok/s** | **15.7 tok/s**（64K；16K `20.5`） | **1002 / 972 tok/s**（4K `993`） | 6.87 / 8.87 GiB | 32 GB / 64 GB，可与多款辅助模型同板共存 |
-| `qwen3.5-4b-128k` | Dense AutoRound INT4 + W8 `lm_head` | **39.5 tok/s** | **22.1 tok/s**（64K；16K `33.1`） | **1399 / 1347 tok/s**（4K `1389`） | 4.34 / 6.34 GiB | 32 GB 轻量首选（9B + 4B 同载仅 `11.21 GiB`） |
+| `qwen3.5-9b-128k` | Dense AutoRound INT4 + W8 `lm_head` + `B∈{2,4}` 合批 | **22.6 tok/s**（4 路合批 **75.0** / SSE **71.3 tok/s**） | **15.7 tok/s**（64K；4 路 8K 合批 **63.4 tok/s**） | **1002 / 972 tok/s**（4K `993`） | 6.89 / 8.89 GiB | 32 GB / 64 GB；支持 4 路连续合批（`3.32×` 总吞吐），可与多辅助模型共存 |
+| `qwen3.5-4b-128k` | Dense AutoRound INT4 + W8 `lm_head` + `B∈{2,4}` 合批 | **39.1 tok/s**（4 路合批 **114.1** / SSE **108.5 tok/s**） | **22.1 tok/s**（64K；4 路 8K 合批 **89.9 tok/s**） | **1399 / 1347 tok/s**（4K `1389`） | 4.35 / 6.35 GiB | 32 GB 轻量首选；支持 4 路连续合批（`2.94×` 总吞吐，9B+4B 同载 `11.24 GiB`） |
 
-> 注：以上为 `10160`（64 GB）或 `10152`（32 GB）单流实测；`qwen4` 与 `huihui-qwen4` 的 10.56 GB `ple_w4.bin` 默认驻留 Host RAM（64 GB）或 eMMC 2 GiB 缓存（32 GB），不占用 NPU ION。
+> 注：除 `qwen3.5-9b/4b` 括号内标注的多路合批总吞吐外，以上为 `10160`（64 GB）或 `10152`（32 GB）单流实测；`qwen4` 与 `huihui-qwen4` 的 10.56 GB `ple_w4.bin` 默认驻留 Host RAM（64 GB）或 eMMC 2 GiB 缓存（32 GB），不占用 NPU ION。`qwen3.5-9b/4b` 默认单模型并发为 2（合批即可达 `40.1–41.9` / `64.7–67.3 tok/s`），在设置页将并发调至 4（跑 4×4K/8K 时同步调高该模型显存上限）即可跑满 4 路合批。
 
 ### 2. 向量模型（`embedding`，`/v1/embeddings`）
 
@@ -160,7 +160,7 @@ cd source/pcv84x6_llm_server && bash release.sh arm64   # 宿主直接调用（�
 - 引擎库与 qwen3_5 基础配置是**固定输入**（`build/inputs/`，SHA256 校验，来源与重建方式见
   [`build/README.md`](build/README.md)）；Web 控制台从 `web/` 源码 + lockfile 现场构建；
   vendored Python 依赖按 `requirements-vendor-lock.txt` 锁定（= 官方 v0.6.38 实发版本）。
-- **版本号唯一来源**：包版本来自 `app/__init__.py`（当前 0.6.67），`release.sh` 只校验不修改。
+- **版本号唯一来源**：包版本来自 `app/__init__.py`（当前 0.6.68），`release.sh` 只校验不修改。
 - 源码来源：本目录自 v0.6.38 起就是**本仓库的源码**，不再是私有仓库的快照。
   `build/source-commit.txt` 记录构建所用提交（指向本仓库 `sophgo/sophon-tools`），
   包内 `COMMIT` 与之一致；历史上游导入来源见 [`build/README.md`](build/README.md)。
