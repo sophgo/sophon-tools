@@ -186,6 +186,8 @@ def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
 
 QWEN4_128K_ID = "qwen4-35b-a3b-128k"
 QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
+# Optional on existing installations. New downloads always fetch and verify it.
+_QWEN4_PREFETCH = ("ple_trans_v1.bin", 11_959_744, "17f36938842e4a1c15975646cb38845b")
 QWEN4_128K_ARTIFACTS = (
     ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
      19_104_190_464, "bf4d7413ac02f62e09a68aa314f0be91"),
@@ -193,6 +195,7 @@ QWEN4_128K_ARTIFACTS = (
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_w8.bin",
      516_505_664, "479ee01feea20028d4b3e2e79209588d"),
+    _QWEN4_PREFETCH,
     ("model-manifest.json",
      2_863, "e0cd40690f65cfdea96dc210dc6ebb53"),
     ("config/config.json",
@@ -218,8 +221,7 @@ HUIHUI_QWEN4_128K_ARTIFACTS = (
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_w8.bin",
      516_505_664, "479ee01feea20028d4b3e2e79209588d"),
-    ("ple_trans_v1.bin",
-     11_959_744, "17f36938842e4a1c15975646cb38845b"),
+    _QWEN4_PREFETCH,
     ("model-manifest.json",
      2_870, "fca880400b7a19da5868595c489e2077"),
     ("config/config.json",
@@ -440,7 +442,8 @@ MINICPMV47_128K_ARTIFACTS = (
 #: ``required_files`` list also declares matching ``install_as`` paths, so the
 #: two cannot disagree about where a file lands.
 REQUIRED_FILES: dict[str, tuple[str, ...]] = {
-    QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS),
+    QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS
+                         if path != _QWEN4_PREFETCH[0]),
     HUIHUI_QWEN4_128K_ID: tuple(path for path, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
     QWEN36_128K_ID: tuple(path for path, _, _ in QWEN36_128K_ARTIFACTS),
     HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
@@ -792,7 +795,8 @@ CATALOG: list[dict] = [
     # they have to arrive together -- a directory with some of them is refused
     # at load with the missing names.
     #
-    # The `files` form is what makes that one download job instead of five: the
+    # Neither OCR package has published DFSS tags. Pin URLs and digests.
+    # The `files` form is what makes that one download job instead of four: the
     # downloader fetches each into staging and moves the whole set into
     # models/<id>/ in one step, so an interrupted pull never leaves a directory
     # that looks loadable.
@@ -813,14 +817,12 @@ CATALOG: list[dict] = [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "ppocrv6-medium-det_f16_736_4core.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-det-4core",
                 "md5": "692e7ef79400d54147fd0c3551f92f43",
                 "size_bytes": 41873408,
             },
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "ppocrv6-medium-rec.bmodel",
-                "dflag": "cv84x6_llm_ppocrv6-medium-rec-batched",
                 "md5": "578e3dcecb434a500e5f20be2070c7c9",
                 "size_bytes": 338169856,
             },
@@ -830,14 +832,12 @@ CATALOG: list[dict] = [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "ppdoclayout-v4-encoder.bmodel",
-                "dflag": "cv84x6_llm_ppdoclayout-v4-encoder",
                 "md5": "08f926f5277edead33acbf239a26a074",
                 "size_bytes": 65974272,
             },
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "ppdoclayout-v4-decoder.bmodel",
-                "dflag": "cv84x6_llm_ppdoclayout-v4-decoder",
                 "md5": "25d2fe16712805f41b02e2aa35738e8e",
                 "size_bytes": 24076288,
             },
@@ -860,7 +860,6 @@ CATALOG: list[dict] = [
         "title": "PaddleOCR-VL-1.8 文档识别 (四核混合精度 W8-ViT/PF + W4-Dec, seq2048, 视觉 448/560/784, 输出 OTSL)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "paddleocr-vl-1.8_w4bf16_seq2048_bm1684x2_4core_static.bmodel",
-        "dflag": "cv84x6_llm_paddleocr-vl-1.8",
         "md5": "0c33a29eae21ac990497011cbe8ede68",
         "size_bytes": 1465069568,
         "vision": True,
@@ -2370,7 +2369,8 @@ class DownloadManager:
                             if persisted.pop(name, None) is not None:
                                 persisted_dirty = True
                 except FileNotFoundError:
-                    missing.append(name)
+                    if model_id != QWEN4_128K_ID or name != _QWEN4_PREFETCH[0]:
+                        missing.append(name)
                 except OSError:
                     invalid.append(name)
             if persisted_dirty:

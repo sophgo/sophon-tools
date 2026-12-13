@@ -1221,14 +1221,27 @@ struct Qwen36MoeEngine {
     return (it == pf_fa_causal_map.end()) ? -1 : it->second;
   }
 
-  int pick_pf_fa_slice(int rem_valid, int rem_pad, int total_kv) const {
+  // On CV84X6 4-core Qwen3.6 (kv_heads=2), explicit-mask `qwen36_pf_fa` maps
+  // KV heads onto cores 0/1 while cores 2/3 hold 128B dummy ops. When
+  // mk / mq > 4160 (e.g., mq=4 at mk>=24832 or mq=16 at mk>=98560), active
+  // cores 0/1 exceed ~14.5 MB BDC and split into >=2 command groups while idle
+  // cores 2/3 stay at 1 group (`glens=[2..8, 2..8, 1, 1]`), deadlocking the
+  // 4-core mailbox. Always skip such asymmetric multi-group stages and promote
+  // `mq` up to a single-group stage (mq=16 for mk<=65792, mq=64 up to 131072).
+  static constexpr int kPfFaMaxMkPerMq = 4160;
+  static bool is_pf_fa_stage_safe(int mq, int mk) {
+    return mq >= 64 || int64_t(mk) <= int64_t(mq) * kPfFaMaxMkPerMq;
+  }
+
+  int pick_pf_fa_slice(int rem_valid, int rem_buf, int total_kv) const {
     int best = -1;
     int best_cov = -1;
     int best_mk = INT_MAX;
     for (size_t i = 0; i < pf_fa_configs.size(); ++i) {
       const int mq = pf_fa_configs[i].first;
       const int mk = pf_fa_configs[i].second;
-      if (mk < total_kv || mq > rem_pad) continue;
+      if (mk < total_kv || mq > rem_buf) continue;
+      if (!is_pf_fa_stage_safe(mq, mk)) continue;
       const int cov = std::min(mq, rem_valid);
       if (cov > best_cov || (cov == best_cov && mk < best_mk) ||
           (cov == best_cov && mk == best_mk && mq < pf_fa_configs[size_t(best)].first)) {
@@ -1243,9 +1256,10 @@ struct Qwen36MoeEngine {
   bool can_tile_causal_fa(int valid_L, int pad_L, int total_kv) const {
     if (valid_L == pad_L && pick_pf_fa_causal_stage(pad_L, total_kv) >= 0) return true;
     if (!pf_fa_net || pf_fa_configs.empty()) return false;
+    const int buf_limit = std::max(pad_L, pf_max_len);
     int off = 0;
     while (off < valid_L) {
-      const int st = pick_pf_fa_slice(valid_L - off, pad_L - off, total_kv);
+      const int st = pick_pf_fa_slice(valid_L - off, buf_limit - off, total_kv);
       if (st < 0) return false;
       const int mq = pf_fa_configs[size_t(st)].first;
       const int step = std::min(mq, valid_L - off);
@@ -2523,6 +2537,33 @@ struct Qwen36MoeEngine {
     const bool is_padded = (vL < L);
     const int total_kv = pos + vL;
 
+    const int causal_st = (!is_padded && pf_fa_causal_net) ? pick_pf_fa_causal_stage(L, total_kv) : -1;
+
+    struct FaSlice {
+      int off, fa_st, mq, mk, slice_valid;
+    };
+    std::vector<FaSlice> fa_slices;
+    if (causal_st < 0) {
+      fa_slices.reserve(16);
+      const int buf_limit = std::max(L, pf_max_len);
+      int max_mk_used = 0;
+      for (int off = 0; off < vL;) {
+        const int rem = vL - off;
+        const int fa_st = pick_pf_fa_slice(rem, buf_limit - off, total_kv);
+        if (fa_st < 0) return false;
+        const int mq = pf_fa_configs[size_t(fa_st)].first;
+        const int mk = pf_fa_configs[size_t(fa_st)].second;
+        const int slice_valid = std::min(mq, rem);
+        fa_slices.push_back(FaSlice{off, fa_st, mq, mk, slice_valid});
+        max_mk_used = std::max(max_mk_used, mk);
+        off += slice_valid;
+      }
+      // Grow KV before launching pf_pre_net so hk_buf/hv_buf are never reallocated mid-layer.
+      if (kv_cap < max_mk_used) {
+        if (!sync_dev() || !ensure_kv_capacity_and_zero(max_mk_used)) return false;
+      }
+    }
+
     // 1) Pre-FA: direct write to hk_buf[s][pos:] when exact, scratch + D2D(vL) when padded
     {
       const auto* net = pf_pre_net[alid];
@@ -2558,7 +2599,6 @@ struct Qwen36MoeEngine {
     }
 
     // 2) Fast path: 4-core M-tiled causal FA (`qwen36_pf_fa_causal`, mask_size=128, zero mask transfer)
-    const int causal_st = (!is_padded && pf_fa_causal_net) ? pick_pf_fa_causal_stage(L, total_kv) : -1;
     if (causal_st >= 0) {
       const auto* cnet = pf_fa_causal_net;
       const auto& cst = cnet->stages[causal_st];
@@ -2576,25 +2616,6 @@ struct Qwen36MoeEngine {
       const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
       const size_t mask_elem = mask_is_f32 ? 4u : 2u;
       const uint16_t bf_neg = f32_to_bf16(-10000.0f);
-
-      struct FaSlice {
-        int off, fa_st, mq, mk, slice_valid;
-      };
-      std::vector<FaSlice> fa_slices;
-      fa_slices.reserve(16);
-      int max_mk_used = 0;
-      for (int off = 0; off < vL;) {
-        const int rem = vL - off;
-        const int fa_st = pick_pf_fa_slice(rem, L - off, total_kv);
-        if (fa_st < 0) return false;
-        const int mq = pf_fa_configs[size_t(fa_st)].first;
-        const int mk = pf_fa_configs[size_t(fa_st)].second;
-        const int slice_valid = std::min(mq, rem);
-        fa_slices.push_back(FaSlice{off, fa_st, mq, mk, slice_valid});
-        max_mk_used = std::max(max_mk_used, mk);
-        off += slice_valid;
-      }
-      if (!ensure_kv_capacity_and_zero(max_mk_used)) return false;
 
       auto fill_causal_mask = [&](void* dst_vaddr, int off, int mq, int mk, int slice_valid) {
         if (mask_is_f32) {
@@ -2714,6 +2735,11 @@ struct Qwen36MoeEngine {
     int need_kv = total_after;
     const int next_dec_st = pick_decode_stage(0, total_after + 1);
     if (next_dec_st >= 0) need_kv = std::max(need_kv, stage_wins[0][size_t(next_dec_st)]);
+    if (pf_fa_net && !pf_fa_configs.empty()) {
+      const int buf_limit = std::max(pad_L, pf_max_len);
+      const int fst = pick_pf_fa_slice(valid_L, buf_limit, total_after);
+      if (fst >= 0) need_kv = std::max(need_kv, pf_fa_configs[size_t(fst)].second);
+    }
     if (!ensure_kv_capacity_and_zero(need_kv)) return false;
 
     uint16_t* x_dst = static_cast<uint16_t*>(pf_x_vaddr[0]);
@@ -2840,12 +2866,16 @@ struct Qwen36MoeEngine {
       return nullptr;
     };
 
-    // Pre-grow KV once for the entire prompt + next decode window (eliminates mid-prefill d2d reallocs & step0 spike)
+    // Pre-grow KV once for the entire prompt + next decode window + pf_fa mk (eliminates mid-prefill d2d reallocs)
     {
       const int final_after = length + count;
       int need_kv = final_after;
       const int dec_st = pick_decode_stage(0, final_after + 1);
       if (dec_st >= 0) need_kv = std::max(need_kv, stage_wins[0][size_t(dec_st)]);
+      if (has_batched_pf && pf_fa_net && !pf_fa_configs.empty()) {
+        const int fst = pick_pf_fa_slice(std::min(count, pf_max_len), pf_max_len, final_after);
+        if (fst >= 0) need_kv = std::max(need_kv, pf_fa_configs[size_t(fst)].second);
+      }
       if (!ensure_kv_capacity_and_zero(need_kv)) return false;
     }
 
@@ -3477,6 +3507,8 @@ void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
                                    static_cast<unsigned int>(z_core.size())) == BM_SUCCESS);
       std::vector<uint8_t> z_fa(maxL * kQDim * 2u, 0);
       ok &= (bm_memcpy_s2d_partial(e->dev, e->pf_fa_out_buf, z_fa.data(),
+                                   static_cast<unsigned int>(z_fa.size())) == BM_SUCCESS);
+      ok &= (bm_memcpy_s2d_partial(e->dev, e->pf_q_buf, z_fa.data(),
                                    static_cast<unsigned int>(z_fa.size())) == BM_SUCCESS);
     }
 

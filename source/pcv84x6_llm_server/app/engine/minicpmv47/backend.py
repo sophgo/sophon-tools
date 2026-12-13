@@ -272,6 +272,9 @@ class MiniCPMV47Backend(EngineBackend):
         return getattr(self.volume, "supports_batch", False)
 
     def kv_peak_rows(self, tokens: int) -> int:
+        return self.request_peak_rows(tokens, tokens)
+
+    def request_peak_rows(self, prompt_tokens: int, total_tokens: int) -> int:
         """Worst simultaneous KV rows including prefix restore and prefill tail.
 
         A short prefill tile after a prefix can require a larger key window
@@ -279,11 +282,13 @@ class MiniCPMV47Backend(EngineBackend):
         static key bucket, then apply native choose_kv_target rounding.
         """
         sizes = [2048] + sorted(w for w in self.manifest["windows"] if w > 2048)
-        need = tokens
+        # Decode grows the live KV window, but cannot trigger a *prefill*
+        # FA tile. Charging the output to prefill jumps 8192+1 to 64K.
+        need = total_tokens
         configs = self.manifest.get("fa_configs", ())
         pads = self.manifest.get("prefill_lens", ())
         for mq, mk in configs:
-            if mq > tokens or mk < tokens:
+            if mq > prompt_tokens or mk < prompt_tokens:
                 continue
             # pick_pf_fa_slice ranks coverage first, then the smallest
             # fitting key window. In particular 128x131072 cannot win
@@ -291,7 +296,7 @@ class MiniCPMV47Backend(EngineBackend):
             # has width 128, and full slices consume multiples of 256
             # until this fallback becomes necessary.
             pad = min((p for p in pads if p >= mq), default=mq)
-            best = min(k for q, k in configs if mq <= q <= pad and k >= tokens)
+            best = min(k for q, k in configs if mq <= q <= pad and k >= prompt_tokens)
             need = max(need, best)
         for i, size in enumerate(sizes):
             if size >= need:

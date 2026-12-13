@@ -1146,3 +1146,38 @@ def test_orphan_free_space_does_not_offer_to_delete_the_only_copy(tmp_path):
     assert sorted(names) == ["a-rec.bmodel.bak", "x.bmodel.part"], names
     assert report["bytes"] == len(b"duplicate") + len(b"half")
     assert [Path(p).name for p in report["recoverable"]] == ["a-det.bmodel.bak"]
+
+
+def test_ocr_catalog_uses_verified_fixed_targets_only():
+    from app.core.downloader import catalog_entry, catalog_file_set
+
+    files = [f for model in ("ppocrv6-medium", "paddleocr-vl-1.8")
+             for f in catalog_file_set(catalog_entry(model))]
+    assert len(files) == 5
+    assert all(not f["dflag"] for f in files)
+    root = "open@sophgo.com:/tools/cv84x6_llm_server/"
+    assert {f["target"]: (f["size_bytes"], f["md5"]) for f in files} == {
+        root + "ppocrv6-medium-det_f16_736_4core.bmodel": (41873408, "692e7ef79400d54147fd0c3551f92f43"),
+        root + "ppocrv6-medium-rec.bmodel": (338169856, "578e3dcecb434a500e5f20be2070c7c9"),
+        root + "ppdoclayout-v4-encoder.bmodel": (65974272, "08f926f5277edead33acbf239a26a074"),
+        root + "ppdoclayout-v4-decoder.bmodel": (24076288, "25d2fe16712805f41b02e2aa35738e8e"),
+        root + "paddleocr-vl-1.8_w4bf16_seq2048_bm1684x2_4core_static.bmodel":
+            (1465069568, "0c33a29eae21ac990497011cbe8ede68"),
+    }
+
+
+def test_official_qwen4_prefetch_table_checked_when_present(tmp_path):
+    from app.core.downloader import DownloadManager, catalog_entry, catalog_file_set
+
+    entry = catalog_entry("qwen4-35b-a3b-128k")
+    tables = [f for f in catalog_file_set(entry) if f["install_as"] == "ple_trans_v1.bin"]
+    assert len(tables) == 1
+    table = tables[0]
+    assert table["target"].endswith("/qwen4-35b-a3b-128k-v2/ple_trans_v1.bin")
+    assert (table["size_bytes"], table["md5"]) == (11959744, "17f36938842e4a1c15975646cb38845b")
+    manager = DownloadManager(tmp_path / "models", tmp_path / "staging")
+    missing, _ = manager.check_catalog_bundle(entry, tmp_path)
+    assert "ple_trans_v1.bin" not in missing  # Existing v0.6.71 installs still load.
+    (tmp_path / "ple_trans_v1.bin").write_bytes(bytes(11959744))
+    _, invalid = manager.check_catalog_bundle(entry, tmp_path)
+    assert invalid == ["ple_trans_v1.bin"]

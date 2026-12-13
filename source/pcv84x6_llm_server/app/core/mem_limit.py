@@ -276,6 +276,24 @@ def static_bytes(info) -> int:
     return estimate_static_bytes(info)
 
 
+def moe_slot_bytes(info) -> int:
+    """Peak for an 8K prompt + 512 output tokens on the fused 35B volumes.
+
+    Mirror kv_peak_rows including overlapping old/new buffers. These backends
+    keep prefix snapshots in host RAM. Round fixed state up to whole MiB.
+    """
+    if getattr(info, "qwen4_volume", False):
+        # Dense KV + linear state + history (183730176 B), two QSA archives
+        # and their two sets of ten padded key tables.
+        return (176 << 20) + (8192 + 16384 + 2 * 4096) * 20480
+    if getattr(info, "minicpmv47_volume", False):
+        # A short prefill tail can select a 16K FA bucket.
+        return (36 << 20) + (12544 + 16640) * 20480
+    if getattr(info, "qwen36_volume", False):
+        return (36 << 20) + (8448 + 12544) * 20480
+    return 0
+
+
 def runtime_allowance_bytes(info, *, max_concurrent: int, backend=None) -> int:
     """The runtime footprint the derived default budgets for ``info``, in bytes.
 
@@ -298,7 +316,10 @@ def runtime_allowance_bytes(info, *, max_concurrent: int, backend=None) -> int:
         per_tok, linear = _session_cost(info, backend)
         tokens = prompt_completion_tokens(info)
         sessions = max(1, int(max_concurrent or 1))
-        if getattr(info, "qwen38_volume", False):
+        slot = moe_slot_bytes(info)
+        if slot:
+            raw = sessions * slot
+        elif getattr(info, "qwen38_volume", False):
             # 16 FA layers, K+V each 4x256 BF16. Allow four independent
             # 8K prompts (8448 bucket) and one layer of the old window.
             # 72 MiB recurrence + 7.5 MiB double conv + draft KV per slot.

@@ -461,3 +461,35 @@ def test_admission_at_next_decode_step(batch, arrives, steps, monkeypatch):
         await sched.stop()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("entries", [1, 2])
+async def test_small_cache_keeps_system_prefix_across_turns(entries):
+    from app.engine.mock import MockSession
+
+    class Session(MockSession):
+        @property
+        def consumed_tokens(self):
+            return self._tokens
+
+    class Backend(MockBackend):
+        cache_prompt_logits = True
+
+        def snapshot_points(self, tokens):
+            return [128]
+
+        async def new_session(self):
+            return Session(self)
+
+    cache = PrefixCache(max_entries=entries)
+    sched = Scheduler(Backend("m", context_length=512), cache)
+    system = list(range(128))
+    await sched.start()
+    try:
+        for i in range(3):
+            req = await sched.generate(str(i), system + [200 + i] * 16, params(), _noop)
+            assert req.cached_tokens == (128 if i else 0)
+            assert cache.has(system)
+            assert len(cache) <= entries
+    finally:
+        await sched.stop()

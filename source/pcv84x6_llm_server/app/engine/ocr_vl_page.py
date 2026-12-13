@@ -973,7 +973,6 @@ async def recognise_page(
         task = prompt_for(label)
         started = time.perf_counter()
         text, error = "", None
-        timing: dict = {}
 
         if task is None:
             placeholder = FIGURE_PLACEHOLDERS.get(label, "[图片]")
@@ -981,16 +980,22 @@ async def recognise_page(
         else:
             try:
                 crop = _group_crop(bgr, boxes, head.get("merge_aligns"), members)
-                reply = await recognise(crop, task)
-                text = normalize_content(str(reply.get("text") or ""), label)
-                timing = reply.get("timings") or {}
-                tokens += int(reply.get("tokens") or 0)
+                # A missed standalone formula has no layout class. Try its
+                # dedicated instruction only if whole-page OCR found no text.
+                tasks = (task, PROMPT_FORMULA) if head.get("whole_page_fallback") else (task,)
+                for task in tasks:
+                    reply = await recognise(crop, task)
+                    timing = reply.get("timings") or {}
+                    vit_ms += float(timing.get("vit_ms") or 0.0)
+                    prefill_ms += float(timing.get("prefill_ms") or 0.0)
+                    decode_ms += float(timing.get("decode_ms") or 0.0)
+                    tokens += int(reply.get("tokens") or 0)
+                    text = normalize_content(str(reply.get("text") or ""), label)
+                    if text.strip():
+                        break
             except Exception as exc:  # noqa: BLE001 - one region must not sink the page
                 error = f"{type(exc).__name__}: {exc}"
         elapsed_ms = (time.perf_counter() - started) * 1e3
-        vit_ms += float(timing.get("vit_ms") or 0.0)
-        prefill_ms += float(timing.get("prefill_ms") or 0.0)
-        decode_ms += float(timing.get("decode_ms") or 0.0)
 
         entries = []
         for position, (member, box) in enumerate(zip(members, boxes)):

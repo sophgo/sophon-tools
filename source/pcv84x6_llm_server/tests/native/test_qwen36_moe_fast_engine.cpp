@@ -827,12 +827,173 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   unsetenv("CV_Q36M_MOE_SYNC_LAUNCH");
 }
 
+void test_long_context_pf_fa_safety() {
+  const std::vector<int> windows = {
+      64, 256, 16640, 24832, 33024, 49408, 65792, 98560, 131072,
+  };
+  constexpr int kVocab = 128;
+  constexpr int kHidden = 2048;
+
+  std::string tmpl = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/q36m_lc_XXXXXX";
+  char* dir = mkdtemp(tmpl.data());
+  CHECK(dir != nullptr, "mkdtemp long_context");
+  if (!dir) return;
+  const std::string bmodel_path = write_temp_embed_w8(dir, kVocab, kHidden);
+
+  setenv("CV_Q36M_EMBED_MEM", "mmap", 1);
+  setenv("CV_Q36M_PACKED_SCALES", "host", 1);
+  setenv("CV_Q36M_MOE_SYNC_LAUNCH", "1", 1);
+
+  int unsafe_fa_launches = 0;
+  bool q_pad_clean = true;
+  bool mask_pad_clean = true;
+
+  // Helper to build a minimal valid snapshot at any arbitrary token_len so we can
+  // exercise 16K / 24K / 32K / 48K / 64K / 96K suffix prefills in milliseconds.
+  auto restore_at_len = [&](void* h, int target_len) -> bool {
+    struct SnapHdr {
+      uint32_t magic, version;
+      int32_t length, max_pos, conv_bank, num_linear, num_stages;
+      int32_t reserved[9];
+    };
+    static_assert(sizeof(SnapHdr) == 64, "64-byte SnapshotHeader");
+    SnapHdr hdr{};
+    hdr.magic = kSnapMagic;
+    hdr.version = kSnapVersion;
+    hdr.length = target_len;
+    hdr.max_pos = target_len - 1;
+    hdr.conv_bank = 0;
+    hdr.num_linear = 30;
+    hdr.num_stages = 10;
+    const size_t one_stage_conv = 3u * 8192u * 4u * 2u;
+    const size_t one_rec = 32u * 128u * 128u * 2u;
+    const size_t kv_b = size_t(target_len) * (2u * 256u * 2u);
+    const size_t total = sizeof(hdr) + 10u * one_stage_conv + 30u * one_rec + 10u * 2u * kv_b;
+    std::vector<uint8_t> blob(total, 0);
+    std::memcpy(blob.data(), &hdr, sizeof(hdr));
+    return cv_q36m_snapshot_restore(h, blob.data(), blob.size());
+  };
+
+  auto run_tier = [&](int target_len, const int32_t* suffix, int suffix_len,
+                      int exp_launches, int exp_mk, int exp_mq, const char* label) {
+    fake_bm::reset();
+    fake_bm::poison_alloc_u16 = 0x7FC0u;
+    FakeNetHolder holder;
+    populate_qwen36_moe_fused4_nets(holder, windows, kVocab, /*with_vit=*/false);
+    {
+      auto it = std::find_if(fake_bm::nets.begin(), fake_bm::nets.end(),
+                             [](const fake_bm::FakeNet* n) { return n->name == "qwen36_pf_fa"; });
+      if (it != fake_bm::nets.end()) fake_bm::nets.erase(it);
+      std::vector<std::vector<std::vector<int>>> fin, fout;
+      for (int mk : windows) {
+        std::vector<int> mqs = {4, 16, 64, 256};
+        if (mk >= 98560) mqs = {4, 16, 64};
+        else if (mk >= 49408) mqs = {4, 16, 64, 128};
+        for (int mq : mqs) {
+          if (mk < mq) continue;
+          fin.push_back({{1, mq, 16, 256}, {1, mk, 2, 256}, {1, mk, 2, 256}, {1, 1, mq, mk}});
+          fout.push_back({{1, mq, 16, 256}});
+        }
+      }
+      holder.add_multi("qwen36_pf_fa", fin,
+                       {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16},
+                       fout, {BM_BFLOAT16});
+    }
+    int fa_launches = 0;
+    int last_fa_mq = 0;
+    int last_fa_mk = 0;
+    fake_bm::on_launch = [&](const char* name,
+                             const bm_tensor_t* ins, int in_num,
+                             bm_tensor_t* outs, int out_num) {
+      (void)in_num;
+      std::string net(name);
+      if (net == "qwen36_lm_head" && out_num >= 6) {
+        if (auto* v = static_cast<float*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr))) {
+          v[0] = 5.0f; v[1] = 1.0f; v[2] = 1.0f; v[3] = 1.0f;
+        }
+        if (auto* idx = static_cast<int32_t*>(fake_bm::host_ptr(outs[5].device_mem.u.device.device_addr))) {
+          idx[0] = 7; idx[1] = 0; idx[2] = 0; idx[3] = 0;
+        }
+      } else if (net == "qwen36_pf_fa") {
+        ++fa_launches;
+        const int mq = ins[0].shape.dims[1];
+        const int mk = ins[1].shape.dims[1];
+        last_fa_mq = mq;
+        last_fa_mk = mk;
+        if (mq < 64 && int64_t(mk) > int64_t(mq) * 4160LL) {
+          ++unsafe_fa_launches;
+        }
+        if (mq > 4) {
+          if (const auto* qp = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[0].device_mem.u.device.device_addr))) {
+            for (int r = 4; r < mq; ++r) {
+              if (qp[size_t(r) * 4096u] == 0x7FC0u) q_pad_clean = false;
+            }
+          }
+          if (const auto* mp = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[3].device_mem.u.device.device_addr))) {
+            const uint16_t bf_neg = f32_to_bf16(-10000.0f);
+            for (int r = 4; r < mq; ++r) {
+              const uint16_t* row = mp + size_t(r) * mk;
+              if (row[0] != 0u || row[1] != bf_neg) mask_pad_clean = false;
+            }
+          }
+        }
+      } else if (net.find("_mid") != std::string::npos && out_num >= 4) {
+        const int L = outs[2].shape.dims[1];
+        if (auto* idx = static_cast<int32_t*>(fake_bm::host_ptr(outs[2].device_mem.u.device.device_addr))) {
+          for (int i = 0; i < L * 8; ++i) idx[i] = i % 8;
+        }
+        if (auto* w = static_cast<float*>(fake_bm::host_ptr(outs[3].device_mem.u.device.device_addr))) {
+          for (int i = 0; i < L * 8; ++i) w[i] = 0.125f;
+        }
+      }
+    };
+
+    void* h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 131072);
+    CHECK(h != nullptr, label);
+    if (h) {
+      int next_tok = -1;
+      CHECK(restore_at_len(h, target_len), label);
+      CHECK(cv_q36m_append(h, suffix, suffix_len, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+            label);
+      CHECK(cv_q36m_length(h) == target_len + suffix_len &&
+                fa_launches == exp_launches && last_fa_mk == exp_mk && last_fa_mq == exp_mq,
+            label);
+      cv_q36m_close(h);
+      CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+            "0 leaked ION allocs after tier");
+    }
+  };
+
+  int32_t suffix9[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  int32_t suffix4[4] = {1, 2, 3, 4};
+
+  run_tier(16300, suffix4, 4, 10, 16640, 4,  "16K suffix uses safe mq=4 mk=16640");
+  run_tier(24500, suffix4, 4, 10, 24832, 16, "24K suffix promotes unsafe mq=4 to safe mq=16");
+  run_tier(32604, suffix9, 9, 20, 33024, 16, "32K exact MYS-3502 suffix promotes mq=4 to mq=16");
+  run_tier(49000, suffix4, 4, 10, 49408, 16, "48K suffix promotes unsafe mq=4 to safe mq=16");
+  run_tier(65175, suffix9, 9, 20, 65792, 16, "64K suffix promotes unsafe mq=4 to safe mq=16");
+  run_tier(98500, suffix4, 4, 10, 98560, 64, "96K suffix skips mq=4 & mq=16, promotes to mq=64");
+
+  CHECK(unsafe_fa_launches == 0, "zero asymmetric multi-group pf_fa launches across 16K..96K");
+  CHECK(q_pad_clean, "pf_q_buf padding rows clean of 0x7FC0 NaN poison");
+  CHECK(mask_pad_clean, "pf_fa_mask padding rows attend strictly to kv[0]");
+
+  fake_bm::poison_alloc_u16 = 0;
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  rmdir(dir);
+  unsetenv("CV_Q36M_EMBED_MEM");
+  unsetenv("CV_Q36M_PACKED_SCALES");
+  unsetenv("CV_Q36M_MOE_SYNC_LAUNCH");
+}
+
 }  // namespace
 
 int main() {
   test_cpu_helpers();
   test_engine_full_lifecycle("mmap", "host", "mmap+host_scales");
   test_engine_full_lifecycle("host", "ion", "host+ion_scales");
+  test_long_context_pf_fa_safety();
   std::printf("test_qwen36_moe_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

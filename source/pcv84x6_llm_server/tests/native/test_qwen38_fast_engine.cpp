@@ -760,6 +760,174 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
   unsetenv("CV_Q38F_EMBED_MEM");
 }
 
+void test_adaptive_mtp_gating() {
+  ModelDims d;
+  d.hidden = 5120;
+  d.kv_heads = 4;
+  d.q_heads = 24;
+  d.lin_nh = 48;
+  d.conv_dim = 10240;
+  d.vocab = 128;
+
+  std::string tmpl = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".") + "/q38f_mtp_gate_XXXXXX";
+  char* dir = mkdtemp(tmpl.data());
+  CHECK(dir != nullptr, "mkdtemp adaptive mtp");
+  if (!dir) return;
+  const std::string bmodel_path = write_temp_embed_w8(dir, d.vocab, d.hidden);
+  const std::string norm_path = std::string(dir) + "/mtp_norm.bin";
+  {
+    std::vector<float> gain(5120, 1.f);
+    std::ofstream norm(norm_path, std::ios::binary);
+    norm.write(reinterpret_cast<const char*>(gain.data()), gain.size() * sizeof(float));
+  }
+
+  auto run_scenario = [&](const char* max_pos_env, const char* adaptive_env,
+                          const char* min_acc_env, const char* win_env,
+                          const char* cool_env, auto&& fn) {
+    fake_bm::reset();
+    FakeNetHolder holder;
+    const std::vector<int> windows = {64, 256, 4352, 8448};
+    populate_qwen35_fused4_nets(holder, d, windows, /*with_vit=*/false);
+    for (const auto* net : {"qwen38_mtp_pre", "qwen38_mtp_post", "qwen38_verify_rec"}) {
+      holder.add(net, {{1}}, {BM_BFLOAT16}, {{1}}, {BM_BFLOAT16});
+    }
+
+    if (max_pos_env) setenv("CV_Q38F_MTP_MAX_POS", max_pos_env, 1); else unsetenv("CV_Q38F_MTP_MAX_POS");
+    if (adaptive_env) setenv("CV_Q38F_MTP_ADAPTIVE", adaptive_env, 1); else unsetenv("CV_Q38F_MTP_ADAPTIVE");
+    if (min_acc_env) setenv("CV_Q38F_MTP_MIN_ACCEPT", min_acc_env, 1); else unsetenv("CV_Q38F_MTP_MIN_ACCEPT");
+    if (win_env) setenv("CV_Q38F_MTP_WINDOW", win_env, 1); else unsetenv("CV_Q38F_MTP_WINDOW");
+    if (cool_env) setenv("CV_Q38F_MTP_COOLDOWN", cool_env, 1); else unsetenv("CV_Q38F_MTP_COOLDOWN");
+    setenv("CV_Q38F_EMBED_MEM", "mmap", 1);
+
+    int draft_calls = 0;
+    int decode_head_calls = 0;
+    bool reject = false;
+    bool drafting = false;
+    fake_bm::on_launch = [&](const char* name, const bm_tensor_t*, int,
+                             bm_tensor_t* outs, int out_num) {
+      std::string net(name);
+      if (net == "qwen38_mtp_post") {
+        ++draft_calls;
+        drafting = true;
+      } else if (net == "qwen35_shift_head") {
+        ++decode_head_calls;
+        drafting = false;
+      } else if (net == "qwen35_lm_head" && out_num >= 6) {
+        const int tok = (reject && !drafting) ? 77 : 81;
+        drafting = false;
+        if (auto* v = static_cast<float*>(fake_bm::host_ptr(outs[4].device_mem.u.device.device_addr))) {
+          v[0] = 1.f; v[1] = 2.f; v[2] = 9.f; v[3] = 3.f;
+        }
+        if (auto* ix = static_cast<int32_t*>(fake_bm::host_ptr(outs[5].device_mem.u.device.device_addr))) {
+          ix[0] = 1; ix[1] = 2; ix[2] = tok - 64; ix[3] = 4;
+        }
+      }
+    };
+
+    void* h = cv_q38f_open(bmodel_path.c_str(), 0, 127, 8448);
+    CHECK(h != nullptr, "open q38f for adaptive mtp scenario");
+    if (h) {
+      fn(h, draft_calls, decode_head_calls, reject);
+      cv_q38f_close(h);
+      CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+            "0 leaked ION allocs after adaptive mtp scenario");
+    }
+    unsetenv("CV_Q38F_MTP_MAX_POS");
+    unsetenv("CV_Q38F_MTP_ADAPTIVE");
+    unsetenv("CV_Q38F_MTP_MIN_ACCEPT");
+    unsetenv("CV_Q38F_MTP_WINDOW");
+    unsetenv("CV_Q38F_MTP_COOLDOWN");
+    unsetenv("CV_Q38F_EMBED_MEM");
+  };
+
+  // 1) Context-length cutoff (CV_Q38F_MTP_MAX_POS=10):
+  //    pos < 10 uses MTP; once pos >= 10 falls back to decode_one_fast (draft_calls stops growing).
+  run_scenario("10", "0", nullptr, nullptr, nullptr,
+               [&](void* h, int& draft_calls, int& decode_head_calls, bool& reject) {
+    reject = false;
+    int32_t p8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    int next_tok = -1, preds[4]{};
+    CHECK(cv_q38f_append(h, p8, 8, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+          "prefill 8 for max_pos test");
+    // pos=8 < 10 -> runs MTP (k=2 -> commits 3 rows -> pos=11)
+    const int d0 = draft_calls;
+    const int n1 = cv_q38f_speculate(h, next_tok, 2, preds);
+    CHECK(n1 == 3 && draft_calls == d0 + 2 && cv_q38f_length(h) == 11,
+          "pos=8 < max_pos=10 runs MTP");
+    // pos=11 >= 10 -> falls back to decode_one_fast (0 drafts, +1 shift_head, returns 1)
+    const int d1 = draft_calls;
+    const int dh1 = decode_head_calls;
+    const int n2 = cv_q38f_speculate(h, preds[n1 - 1], 2, preds);
+    CHECK(n2 == 1 && draft_calls == d1 && decode_head_calls == dh1 + 1 &&
+          cv_q38f_length(h) == 12 && preds[0] == 81,
+          "pos=11 >= max_pos=10 falls back to decode_one_fast");
+  });
+
+  // 2) CV_Q38F_MTP_MAX_POS=0 disables MTP from pos=0.
+  run_scenario("0", "1", nullptr, nullptr, nullptr,
+               [&](void* h, int& draft_calls, int& decode_head_calls, bool& reject) {
+    reject = false;
+    int32_t tok = 5;
+    int next_tok = -1, preds[4]{};
+    CHECK(cv_q38f_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+          "seed max_pos=0");
+    const int dh0 = decode_head_calls;
+    CHECK(cv_q38f_speculate(h, next_tok, 2, preds) == 1 && draft_calls == 0 &&
+          decode_head_calls == dh0 + 1,
+          "CV_Q38F_MTP_MAX_POS=0 forces decode_one_fast immediately");
+  });
+
+  // 3) Sliding-window acceptance-rate gate + cooldown + re-probe + per-slot isolation.
+  run_scenario("4096", "1", "0.35", "4", "3",
+               [&](void* h, int& draft_calls, int& decode_head_calls, bool& reject) {
+    reject = true;  // 0% draft acceptance (draft=81, target=77)
+    int32_t tok = 3;
+    int next_tok = -1, preds[4]{};
+    CHECK(cv_q38f_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+          "seed slot0 for adaptive acceptance gate");
+    // 4 probe steps populate sliding window W=4 with 0% acceptance -> triggers cooldown=3.
+    for (int i = 0; i < 4; ++i) {
+      const int d_before = draft_calls;
+      const int n = cv_q38f_speculate(h, next_tok, 2, preds);
+      CHECK(n == 1 && draft_calls == d_before + 2 && preds[0] == 77,
+            "window warmup step runs MTP");
+      next_tok = preds[0];
+    }
+    // Next 3 steps MUST be in cooldown (decode_one_fast, zero drafts!).
+    const int d_cool = draft_calls;
+    const int dh_cool = decode_head_calls;
+    for (int i = 0; i < 3; ++i) {
+      const int n = cv_q38f_speculate(h, next_tok, 2, preds);
+      CHECK(n == 1 && draft_calls == d_cool && preds[0] == 77,
+            "cooldown step bypasses MTP and runs decode_one_fast");
+      next_tok = preds[0];
+    }
+    CHECK(decode_head_calls == dh_cool + 3, "3 cooldown steps ran shift_head");
+
+    // Multi-slot isolation: create slot1 while slot0 was cooling; slot1 starts fresh in MTP!
+    const int slot1 = cv_q38f_session_create(h);
+    CHECK(slot1 > 0 && cv_q38f_session_select(h, slot1), "create & select slot1");
+    int next1 = -1;
+    CHECK(cv_q38f_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next1, nullptr),
+          "seed slot1");
+    reject = false;  // 100% acceptance on slot1
+    const int d_s1 = draft_calls;
+    CHECK(cv_q38f_speculate(h, next1, 2, preds) == 3 && draft_calls == d_s1 + 2,
+          "slot1 runs MTP independently of slot0 cooldown");
+    CHECK(cv_q38f_session_destroy(h, slot1) && cv_q38f_session_select(h, 0), "back to slot0");
+
+    // Step after cooldown expired MUST re-probe MTP and stay in MTP when acceptance recovers!
+    const int d_reprobe = draft_calls;
+    CHECK(cv_q38f_speculate(h, next_tok, 2, preds) == 3 && draft_calls == d_reprobe + 2,
+          "slot0 re-probes MTP after cooldown and recovers on high acceptance");
+  });
+
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  std::remove(norm_path.c_str());
+  rmdir(dir);
+}
+
 }  // namespace
 
 void test_speculative_prefix() {
@@ -792,6 +960,7 @@ int main() {
   for (auto mode : {"mmap", "host", "ion"}) {
     test_engine_lifecycle_and_features(d, mode, "27B");
   }
+  test_adaptive_mtp_gating();
 
   std::printf("test_qwen38_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
