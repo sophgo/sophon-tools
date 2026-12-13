@@ -15,6 +15,8 @@ extern "C" {
 
 void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity);
 void cv_mc47_close(void* handle);
+bool cv_mc47_supports_batch(void* handle);
+bool cv_mc47_step_batch(void* handle, const int32_t* ids, const int32_t* tokens, int n, int32_t* next);
 int cv_mc47_net_count(void* handle);
 const char* cv_mc47_net_name(void* handle, int index);
 int cv_mc47_vit_max_patches(void* handle);

@@ -227,6 +227,7 @@ class MiniCPMV47Backend(EngineBackend):
             raise ValueError(f"Unsupported MiniCPM-V-4.7 downsample_mode: {mode!r} (expected '16x' or '4x')")
         self.downsample_mode = mode
         self._model_id = model_id
+        self.manifest = manifest
 
         lib = lib_path or os.getenv("CV84X6_LLM_LIB") or (
             Path(__file__).resolve().parents[3] / "lib/libcv84x6_llm.so"
@@ -263,6 +264,52 @@ class MiniCPMV47Backend(EngineBackend):
         self.linear_state_bytes = int(self.volume.linear_state_bytes)
         self.host_cache_cap = default_max_bytes()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmv47-npu")
+
+    batch_env = "CV84X6_MC47_BATCH"
+
+    @property
+    def supports_batch(self) -> bool:
+        return getattr(self.volume, "supports_batch", False)
+
+    def kv_peak_rows(self, tokens: int) -> int:
+        """Worst simultaneous KV rows including prefix restore and prefill tail.
+
+        A short prefill tile after a prefix can require a larger key window
+        than decode. For each query size account for the smallest fitting
+        static key bucket, then apply native choose_kv_target rounding.
+        """
+        sizes = [2048] + sorted(w for w in self.manifest["windows"] if w > 2048)
+        need = tokens
+        configs = self.manifest.get("fa_configs", ())
+        pads = self.manifest.get("prefill_lens", ())
+        for mq, mk in configs:
+            if mq > tokens or mk < tokens:
+                continue
+            # pick_pf_fa_slice ranks coverage first, then the smallest
+            # fitting key window. In particular 128x131072 cannot win
+            # against 256x65536 for a <=64K context: no prefill tile
+            # has width 128, and full slices consume multiples of 256
+            # until this fallback becomes necessary.
+            pad = min((p for p in pads if p >= mq), default=mq)
+            best = min(k for q, k in configs if mq <= q <= pad and k >= tokens)
+            need = max(need, best)
+        for i, size in enumerate(sizes):
+            if size >= need:
+                return size + (sizes[i - 1] if i else 0)
+        raise ValueError("Requested context exceeds compiled decode capacity")
+
+    async def step_batch(self, sessions):
+        if not all(s.owner is self and s.batch_ready for s in sessions):
+            raise ValueError("Sessions must be ready on this backend")
+        tokens = [s.pending for s in sessions]
+        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+                            tokens, executor=self._executor)
+        for s, pending, nxt in zip(sessions, tokens, result):
+            s.consumed_tokens.append(pending)
+            s._slot_len += 1
+            s._token_len = s._slot_len
+            s.pending = s.next_id = nxt
+        return result
 
     @property
     def model_id(self) -> str:
@@ -534,6 +581,16 @@ class MiniCPMV47Session(Session):
             first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
         )
         return True
+
+    @property
+    def prefetch_solo_only(self):
+        return self.owner.supports_batch
+
+    @property
+    def batch_ready(self) -> bool:
+        # Drain a paused burst before consuming its last token in a batch.
+        return (not self._closed and self.pending is not None and
+                self._burst_fut is None and not self._burst_ready)
 
     async def step_timed(self) -> tuple[int, float, bool]:
         while self._burst_fut is not None or self._burst_ready:

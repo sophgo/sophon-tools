@@ -306,6 +306,41 @@ void populate_101_minicpmv47_nets(FakeNetHolder& h, std::vector<bm_device_mem_t>
   add_coeffs("minicpmv47_shift_tail", 1);
 }
 
+void add_batch_graphs(FakeNetHolder& h) {
+  using Shapes = std::vector<std::vector<int>>;
+  using Types = std::vector<bm_data_type_t>;
+  auto bf = [](size_t n) { return Types(n, BM_BFLOAT16); };
+  std::vector<Shapes> keys, contexts;
+  for (int w : {64, 256, 1024, 4096}) {
+    keys.push_back({{1,1,16,256},{1,w,2,256},{1,w,2,256},{1,1,1,w}});
+    contexts.push_back({{1,1,4096}});
+  }
+  h.add_multi("minicpmv47_cb_fa", keys, bf(4), contexts, bf(1));
+  for (int b : {2,4}) {
+    auto suffix = "_b"+std::to_string(b);
+    h.add("minicpmv47_cb_lm"+suffix, {{1,b,2048}}, bf(1),
+          {{b,62080},{b,62080},{b,62080},{b,62080},{b,4},{b,4}},
+          {BM_BFLOAT16,BM_BFLOAT16,BM_BFLOAT16,BM_BFLOAT16,BM_FLOAT32,BM_INT32});
+    for (int lid = 0; lid < 40; ++lid) {
+      auto name = "minicpmv47_cb_L"+std::to_string(lid);
+      Shapes in = {{1,b,2048}}, out = {{1,b,2048},{1,b,8}};
+      if (lid%4 == 3) {
+        Shapes pre = {{1,b,16,256},{1,b,4096}};
+        pre.resize(2+2*b,{1,1,2,256});
+        h.add(name+"_pre"+suffix,{{1,b,2048},{1,b,1,64},{1,b,1,64}},bf(3),pre,bf(pre.size()));
+        in.insert(in.end(),{{1,b,4096},{1,b,4096}});
+      } else {
+        for (int i=0;i<b;++i) {
+          in.insert(in.end(),{{1,4,8192},{1,32,128,128}});
+          out.push_back({1,4,8192});
+        }
+      }
+      auto types=bf(out.size());
+      h.add(name+suffix,in,bf(in.size()),out,types);
+    }
+  }
+}
+
 void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
   char tmpl[] = "/tmp/mc47_ut_XXXXXX";
   char* tdir = ::mkdtemp(tmpl);
@@ -409,6 +444,9 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
   CHECK(h != nullptr, "cv_mc47_open succeeds on 101-net fixture");
   if (!h) return;
   CHECK(cv_mc47_net_count(h) == 101, "101 networks loaded");
+  CHECK(!cv_mc47_supports_batch(h), "legacy inventory disables decode batching");
+  int duplicate[2] = {0, 0}, next[2]{};
+  CHECK(!cv_mc47_step_batch(h, duplicate, duplicate, 2, next), "duplicate slots rejected before launch");
   CHECK(cv_mc47_vit_max_patches(h) == 512, "vit_max_patches discovered = 512");
   CHECK(cv_mc47_length(h) == 0 && cv_mc47_max_pos(h) == -1, "post-warmup state cleanly reset");
 
@@ -525,6 +563,57 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
 
   fake_bm::on_launch = nullptr;
   cv_mc47_close(h);
+
+  add_batch_graphs(nets);
+  for (auto* graph : fake_bm::nets) {
+    if (graph->name != "minicpmv47_cb_L3_b2") continue;
+    graph->in_dt[2] = BM_FLOAT32;
+    auto invalid = cv_mc47_open(bm_path.c_str(), 0, 248044, 4096);
+    CHECK(!invalid, "reject FP32 gate before submitting asynchronous commands");
+    if (invalid) cv_mc47_close(invalid);
+    graph->in_dt[2] = BM_BFLOAT16;
+  }
+  h = cv_mc47_open(bm_path.c_str(), 0, 248044, 4096);
+  CHECK(cv_mc47_supports_batch(h), "complete batch volume enables batching");
+  if (h) {
+    int32_t ids[4], input[4]{12,13,14,15}, output[4]{};
+    for (int& id : ids) id = cv_mc47_session_create(h);
+    int32_t dup[] = {ids[0],ids[0]};
+    CHECK(!cv_mc47_step_batch(h,dup,input,2,output), "reject repeated live slot");
+    fake_bm::on_launch = [&](const char* name,const bm_tensor_t* ins,int,const bm_tensor_t* outs,int) {
+      const int b = ins[0].shape.dims[1];
+      if (std::strstr(name,"_cb_lm_")) {
+        float vals[16]{};
+        int32_t idx[16]{};
+        for (int i=0;i<b;++i) { vals[i*4]=1; idx[i*4]=100+i; }
+        dev_write_any(outs[4].device_mem.u.device.device_addr,vals,b*16);
+        dev_write_any(outs[5].device_mem.u.device.device_addr,idx,b*16);
+      }
+    };
+    int lengths[4]{};
+    for (int n : {2,4,3,2}) {
+      fake_bm::launches.clear();
+      CHECK(cv_mc47_step_batch(h,ids,input,n,output),"decode step succeeds");
+      int layers=0, fa=0;
+      for (auto& launch : fake_bm::launches) {
+        if (launch.net.find("minicpmv47_cb_L")==0 && launch.in_dims[0][1]==(n==2?2:4)) ++layers;
+        if (launch.net=="minicpmv47_cb_fa") ++fa;
+      }
+      CHECK(layers==50,"one shared backbone per batch");
+      CHECK(fa==10*n,"no FA launched for padding");
+      for (int i=0;i<4;++i) {
+        if (i<n) {
+          ++lengths[i];
+          CHECK(output[i]==100+i,"lane-specific argmax");
+        }
+        CHECK(cv_mc47_session_select(h,ids[i]) && cv_mc47_length(h)==lengths[i] &&
+              cv_mc47_max_pos(h)==lengths[i]-1,"inactive slots unchanged across switches");
+      }
+    }
+    for (int id : ids) CHECK(cv_mc47_session_destroy(h,id),"release batch slot");
+    fake_bm::on_launch=nullptr;
+    cv_mc47_close(h);
+  }
 
   // Free test-owned dummy coeff mem
   {
