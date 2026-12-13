@@ -298,7 +298,15 @@ def runtime_allowance_bytes(info, *, max_concurrent: int, backend=None) -> int:
         per_tok, linear = _session_cost(info, backend)
         tokens = prompt_completion_tokens(info)
         sessions = max(1, int(max_concurrent or 1))
-        raw = (linear + per_tok * tokens) * sessions + DEFAULT_PREFIX_CACHE_BYTES
+        if getattr(info, "qwen38_volume", False):
+            # 16 FA layers, K+V each 4x256 BF16. Allow four independent
+            # 8K prompts (8448 bucket) and one layer of the old window.
+            # 72 MiB recurrence + 7.5 MiB double conv + draft KV per slot.
+            # The three verifier checkpoints and masks are shared.
+            rows = 8448 + 4352 // 16
+            raw = sessions * ((82 << 20) + rows * 65536) + (220 << 20)
+        else:
+            raw = (linear + per_tok * tokens) * sessions + DEFAULT_PREFIX_CACHE_BYTES
     else:
         raw = AUX_WORKING_BYTES.get(kind, AUX_WORKING_BYTES["default"])
     return int(raw * (1.0 + RUNTIME_HEADROOM))

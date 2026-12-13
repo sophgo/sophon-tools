@@ -22,6 +22,7 @@ from .downloader import (
     HUIHUI_QWEN4_128K_ID,
     MINICPMV47_128K_ID,
     QWEN35_4B_128K_ID,
+    QWEN38_27B_128K_ID,
     QWEN35_9B_128K_ID,
     QWEN36_128K_ID,
     QWEN4_128K_ID,
@@ -314,6 +315,7 @@ class ModelInfo:
     vector_family: str = ""
     qwen4_volume: bool = False
     qwen35_volume: bool = False
+    qwen38_volume: bool = False
     qwen36_volume: bool = False
     minicpmv47_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
@@ -650,12 +652,22 @@ def discover_models(root: Path) -> list[ModelInfo]:
             mc47 = None if (qwen4 or qwen35 or qwen36) else mc47_manifest(primary)
         except (OSError, ValueError, AttributeError):
             mc47 = None
+        from ..engine.qwen38.layout import volume_manifest as qwen38_volume_manifest
+        try:
+            qwen38 = qwen38_volume_manifest(primary) if not (qwen4 or qwen35 or qwen36 or mc47) else None
+        except (OSError, ValueError, AttributeError):
+            qwen38 = None
         meta = read_bmodel_meta(primary)
         if qwen4:
             from ..engine.qwen4.layout import external_weight_files
             ext_ok = all(p.is_file() for p in external_weight_files(qwen4, primary.parent))
             has_config = (primary.parent / "config/tiktoken.model").is_file() and ext_ok
             meta.update(context_length=qwen4["capacity"], supports_vision=bool(qwen4["grid"]))
+        elif qwen38:
+            from ..engine.qwen38.layout import external_weight_files as q38_files
+            has_config = (primary.parent / "config/tokenizer.json").is_file() and all(
+                p.is_file() for p in q38_files(qwen38, primary.parent))
+            meta.update(context_length=qwen38["capacity"], supports_vision=bool(qwen38.get("has_vit")))
         elif qwen35:
             from ..engine.qwen35.layout import external_weight_files as qwen35_external_weight_files
             ext_ok = all(p.is_file() for p in qwen35_external_weight_files(qwen35, primary.parent))
@@ -704,10 +716,11 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 bmodel_files=[str(p.relative_to(entry)) for p in ordered],
                 has_config=has_config,
                 qwen4_volume=bool(qwen4),
+                qwen38_volume=bool(qwen38),
                 qwen35_volume=bool(qwen35),
                 qwen36_volume=bool(qwen36),
                 minicpmv47_volume=bool(mc47),
-                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(qwen36) or bool(mc47)),
+                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(qwen36) or bool(mc47) or bool(qwen38)),
                 context_length=meta["context_length"],
                 supports_vision=meta["supports_vision"],
                 # The catalogue says which builds share a vector space; any other
@@ -1040,7 +1053,7 @@ class ModelManager:
         """
         marker = config_marker_for(info.kind)
         own = Path(info.path) / "config"
-        if info.qwen4_volume or info.qwen35_volume or info.qwen36_volume or info.minicpmv47_volume or (own / marker).exists():
+        if info.qwen4_volume or info.qwen35_volume or info.qwen38_volume or info.qwen36_volume or info.minicpmv47_volume or (own / marker).exists():
             return own
         if info.kind == "asr" and (
             is_firered_asr2(info.model_id)
@@ -1089,12 +1102,14 @@ class ModelManager:
                 # Not running: capabilities still come from the file name.
                 if (
                     old.qwen4_volume != new.qwen4_volume
+                    or old.qwen38_volume != new.qwen38_volume
                     or old.qwen35_volume != new.qwen35_volume
                     or old.qwen36_volume != new.qwen36_volume
                     or old.minicpmv47_volume != new.minicpmv47_volume
                 ) and not old.loaded:
                     old.supports_sampling = new.supports_sampling
                 old.qwen4_volume = new.qwen4_volume
+                old.qwen38_volume = new.qwen38_volume
                 old.qwen35_volume = new.qwen35_volume
                 old.qwen36_volume = new.qwen36_volume
                 old.minicpmv47_volume = new.minicpmv47_volume
@@ -3227,7 +3242,7 @@ class ModelManager:
         """
         model_id = info.model_id
         if (
-            model_id in (HUIHUI_ID, QWEN4_128K_ID, HUIHUI_QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, MINICPMV47_128K_ID)
+            model_id in (HUIHUI_ID, QWEN4_128K_ID, HUIHUI_QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, QWEN38_27B_128K_ID, MINICPMV47_128K_ID)
             or (model_id == QWEN36_128K_ID and info.qwen36_volume)
         ):
             if self.check_catalog_bundle is None:

@@ -435,3 +435,29 @@ def test_worker_decode_tps_formula_zero_inflation():
     span_eos = reos.finished_at - reos.first_token_at
     tps_eos = round(reos.decode_steps / span_eos, 1)
     assert tps_eos == 40.0
+
+
+@pytest.mark.parametrize("batch,arrives,steps", [(True, True, 1), (True, False, 8), (False, True, 8)])
+def test_admission_at_next_decode_step(batch, arrives, steps, monkeypatch):
+    monkeypatch.delenv("CV84X6_Q35_BATCH", raising=False)
+
+    async def scenario():
+        backend = MockBackend("arrival")
+        backend.supports_batch = batch
+        sched = Scheduler(backend, decode_quantum=8)
+        first = sched.enqueue("first", [10, 11], params(max_tokens=16), None)
+        sched._admit()
+        first.session = await backend.new_session()
+        await first.session.feed_prompt(first.prompt_tokens)
+        first.state = "decode"
+
+        async def join(_):
+            if arrives and not sched._queue:
+                sched.enqueue("second", [12, 13], params(), None)
+
+        first.on_token = join
+        await sched._advance(first)
+        assert len(first.generated) == steps
+        await sched.stop()
+
+    asyncio.run(scenario())

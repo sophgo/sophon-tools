@@ -118,6 +118,13 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
 
 g++ -std=c++17 -O1 -g -Wall -Wextra \
   -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/qwen38_fast_engine.cpp" "$here/fake_bm.cpp" "$here/test_qwen38_fast_engine.cpp" \
+  -o "$out/test_qwen38_fast_engine" -lpthread
+
+"$out/test_qwen38_fast_engine"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
   "$repo/native/src/minicpmv47_fast_engine.cpp" "$here/fake_bm.cpp" "$here/test_minicpmv47_fast_engine.cpp" \
   -o "$out/test_minicpmv47_fast_engine" -lpthread
 

@@ -224,8 +224,9 @@ class Scheduler:
         # which silently replaced the configured cache (and its NPU budget).
         self.prefix_cache = prefix_cache if prefix_cache is not None else PrefixCache()
         self.max_concurrent = max_concurrent
+        batch_env = getattr(backend, "batch_env", "CV84X6_Q35_BATCH")
         self._batch = (getattr(backend, "supports_batch", False)
-                       and os.getenv("CV84X6_Q35_BATCH", "1").lower() not in ("off", "false", "0"))
+                       and os.getenv(batch_env, "1").lower() not in ("off", "false", "0"))
         # Requests waiting for a slot. Past this the worker refuses (HTTP 429)
         # instead of letting a backlog grow without bound behind 3 slots.
         self.max_queue = max_queue
@@ -854,6 +855,8 @@ class Scheduler:
             # sessions' sinks and prefills running. Without it a slice would be
             # an uninterruptible synchronous loop of N NPU steps.
             await asyncio.sleep(0)
+            if self._batch and self._queue:
+                break
 
     async def _decode_one(self, req: Request, *, sole_active: bool = False, quantum_rem: int = 0) -> bool:
         """Advance ``req`` by one token. False once the request has finished.
@@ -901,6 +904,9 @@ class Scheduler:
         # on_token IPC/SSE so CPU/socket work overlaps NPU AND consecutive tokens
         # launch with zero inter-token cross-thread wakeup bubbles.
         can_prefetch = sole_active or (quantum_rem > 0)
+        if (self._batch and self._queue) or (
+                not sole_active and getattr(req.session, "prefetch_solo_only", False)):
+            can_prefetch = False
         if can_prefetch and not is_stop and not req.cancelled:
             start_burst = getattr(req.session, "start_prefetch_burst", None)
             prefetch = getattr(req.session, "prefetch_next", None)
