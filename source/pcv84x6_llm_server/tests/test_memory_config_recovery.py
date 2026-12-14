@@ -900,17 +900,22 @@ def test_six_clients_connecting_and_disconnecting_leave_no_orphan_socket():
     from app.core.client import WorkerClient
 
     async def handler(reader, writer):
-        with contextlib.suppress(Exception):
-            while True:
-                line = await reader.readline()
-                if not line:
-                    return
-                msg = json.loads(line)
-                writer.write((json.dumps({
-                    "op": msg["op"], "req_id": msg.get("req_id"),
-                    "mem_runtime_budget_bytes": 1000 * MIB,
-                }) + "\n").encode())
-                await writer.drain()
+        try:
+            with contextlib.suppress(Exception):
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        return
+                    msg = json.loads(line)
+                    writer.write((json.dumps({
+                        "op": msg["op"], "req_id": msg.get("req_id"),
+                        "mem_runtime_budget_bytes": 1000 * MIB,
+                    }) + "\n").encode())
+                    await writer.drain()
+        finally:
+            # Python 3.12+ waits for each accepted transport in server.wait_closed().
+            writer.close()
+            await writer.wait_closed()
 
     async def cycle() -> None:
         server = await asyncio.start_server(handler, "127.0.0.1", 0)

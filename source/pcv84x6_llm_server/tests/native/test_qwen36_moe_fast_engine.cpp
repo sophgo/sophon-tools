@@ -1,6 +1,8 @@
 // Host-side unit tests for 4-core static fused Qwen3.6-35B-A3B (128K MoE + Vision) fast engine.
+#include "bf16_fixture.h"
 #include "fake_bm.h"
 #include "qwen36_moe_fast_engine.h"
+#include "../../native/src/cv84x6_static_vit.h"
 #include "../../native/src/cv84x6_vit_guard.h"
 
 #include <cmath>
@@ -632,6 +634,9 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   setenv("CV_Q36M_PACKED_SCALES", packed_mode, 1);
   setenv("CV_Q36M_MOE_SYNC_LAUNCH", "1", 1);  // Deterministic single-thread launches for fake_bm assertions
 
+  if (std::string(embed_mode) == "mmap") {
+    check_bf16_open(dir, kVocab, kHidden, [&] { return cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280); }, cv_q36m_close);
+  }
   void* h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
   const std::string open_msg = std::string("cv_q36m_open ") + tag;
   CHECK(h != nullptr, open_msg.c_str());
@@ -656,6 +661,16 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   int next_tok = -1;
   CHECK(cv_q36m_append(h, p16.data(), 16, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
         "cold prefill L=16");
+  CHECK(!cv_q36m_append(h, p16.data(), INT32_MAX, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+        "reject overflowing context length before reading tokens");
+  CHECK(!cv_q36m_append(h, p16.data(), 1, nullptr, 1, nullptr, nullptr, nullptr, &next_tok, nullptr),
+        "reject null image spans");
+  {
+    int32_t off = 1, count = INT32_MAX;
+    uint16_t row = 0;
+    CHECK(!cv_q36m_append(h, p16.data(), 1, nullptr, 1, &off, &count, &row, &next_tok, nullptr),
+          "reject overflowing image span");
+  }
   const int quarter = kVocab / 4;
   CHECK(next_tok == 2 * quarter + expected_winner, "4-way split argmax exact winner");
   CHECK(cv_q36m_length(h) == 16 && cv_q36m_max_pos(h) == 15, "length=16, max_pos=15 after prefill");
@@ -1131,6 +1146,169 @@ void test_vit_guard_and_fault_isolation() {
   rmdir(dir);
 }
 
+void test_static_multi_bucket_vit() {
+  // 1) Pure helper tests: bucket selection, BF16/F32 packing, zero-padding, mask boundary, output crop
+  {
+    cv84x6_vit::StaticVitSpec spec{};
+    spec.is_static = true;
+    spec.max_patches = 2304;
+    spec.patch_dim = 8;
+    spec.out_hidden = 4;
+    spec.px_dtype = BM_BFLOAT16;
+    spec.pw_dtype = BM_BFLOAT16;
+    spec.mask_dtype = BM_BFLOAT16;
+    spec.out_dtype = BM_BFLOAT16;
+    spec.buckets = {{256, 5}, {576, 4}, {768, 3}, {1024, 2}, {1536, 1}, {2304, 0}};
+
+    int bk = 0;
+    CHECK(spec.select_stage(196, &bk) == 5 && bk == 256, "196 patches -> bucket 256 (stage 5)");
+    CHECK(spec.select_stage(576, &bk) == 4 && bk == 576, "576 patches -> bucket 576 (stage 4)");
+    CHECK(spec.select_stage(768, &bk) == 3 && bk == 768, "768 patches -> bucket 768 (stage 3)");
+    CHECK(spec.select_stage(1296, &bk) == 1 && bk == 1536, "1296 patches -> bucket 1536 (stage 1)");
+    CHECK(spec.select_stage(2160, &bk) == 0 && bk == 2304, "2160 patches -> bucket 2304 (stage 0)");
+    CHECK(spec.select_stage(2304, &bk) == 0 && bk == 2304, "2304 patches -> bucket 2304 (stage 0)");
+    CHECK(spec.select_stage(0, &bk) == -1 && spec.select_stage(2308, &bk) == -1 &&
+              spec.select_stage(198, &bk) == -1,
+          "invalid patch counts rejected");
+
+    std::vector<float> px(196u * 8u, 1.25f);
+    std::vector<int32_t> pid(196u * 2u, 7);
+    std::vector<int32_t> pidx(196u * 4u, 11);
+    std::vector<float> pw(196u * 4u, 0.25f);
+    cv84x6_vit::StaticVitPackedHost packed{};
+    CHECK(cv84x6_vit::pack_static_vit_inputs(spec, 256, 196, px.data(), pid.data(), pidx.data(),
+                                             pw.data(), &packed),
+          "pack_static_vit_inputs BF16 ok");
+    const auto* px_u16 = reinterpret_cast<const uint16_t*>(packed.px_bytes.data());
+    const auto* pw_u16 = reinterpret_cast<const uint16_t*>(packed.pw_bytes.data());
+    const auto* mk_u16 = reinterpret_cast<const uint16_t*>(packed.mask_bytes.data());
+    const uint16_t neg_bf16 = cv84x6_vit::f32_to_bf16_rne(-10000.0f);
+    CHECK(px_u16[0] == f32_to_bf16(1.25f) && px_u16[195u * 8u + 7u] == f32_to_bf16(1.25f) &&
+              px_u16[196u * 8u] == 0u && px_u16[255u * 8u + 7u] == 0u,
+          "BF16 pixel valid/pad boundary exact");
+    CHECK(packed.pid[195u * 2u] == 7 && packed.pid[196u * 2u] == 0 && packed.pid[255u * 2u + 1u] == 0,
+          "pos_ids zero-padded");
+    CHECK(packed.pidx[195u * 4u] == 11 && packed.pidx[196u * 4u] == 0 && packed.pidx[255u * 4u + 3u] == 0,
+          "pos_idx zero-padded");
+    CHECK(pw_u16[195u * 4u] == f32_to_bf16(0.25f) && pw_u16[196u * 4u] == 0u && pw_u16[255u * 4u + 3u] == 0u,
+          "pos_weight zero-padded");
+    CHECK(mk_u16[0] == 0u && mk_u16[195] == 0u && mk_u16[196] == neg_bf16 && mk_u16[255] == neg_bf16,
+          "BF16 attention_mask boundary exact");
+  }
+
+  // 2) Full Qwen36MoeEngine with static 6-bucket 5-input BF16 ViT (descending stage order)
+  char tmpl[] = "/tmp/q36m_staticvit_XXXXXX";
+  char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr, "mkdtemp staticvit");
+  const int kVocab = 256;
+  const std::string bmodel_path = write_temp_embed_w8(dir, kVocab, 2048);
+
+  fake_bm::reset();
+  fake_bm::poison_alloc_u16 = 0x7FC0u;  // Simulate recycled 0x7FC0 NaN ION pages
+  FakeNetHolder holder;
+  populate_qwen36_moe_fused4_nets(holder, {256, 512}, kVocab, /*with_vit=*/false);
+  // Register 6-bucket static BF16 ViT in descending order (matching compiled BModel)
+  {
+    const std::vector<int> desc_buckets = {2304, 1536, 1024, 768, 576, 256};
+    std::vector<std::vector<std::vector<int>>> vins, vouts;
+    for (int N : desc_buckets) {
+      vins.push_back({{N, 16}, {N, 2}, {N, 4}, {N, 4, 1}, {1, 1, 1, N}});
+      vouts.push_back({{N / 4, 2048}});
+    }
+    holder.add_multi("vit", vins,
+                     {BM_BFLOAT16, BM_INT32, BM_INT32, BM_BFLOAT16, BM_BFLOAT16},
+                     vouts, {BM_BFLOAT16});
+  }
+
+  int expected_bucket = 0;
+  int expected_valid = 0;
+  int static_vit_launches = 0;
+  bool launch_checks_ok = true;
+  const uint16_t neg_bf16 = cv84x6_vit::f32_to_bf16_rne(-10000.0f);
+
+  fake_bm::on_launch = [&](const std::string& net, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    if (net == "vit") {
+      ++static_vit_launches;
+      if (in_num != 5 || out_num != 1) {
+        launch_checks_ok = false;
+        return;
+      }
+      const int N = ins[0].shape.dims[0];
+      if (N != expected_bucket || ins[4].shape.num_dims != 4 || ins[4].shape.dims[3] != N ||
+          outs[0].shape.dims[0] != N / 4 || outs[0].shape.dims[1] != 2048) {
+        launch_checks_ok = false;
+        return;
+      }
+      const auto* px = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[0].device_mem.u.device.device_addr));
+      const auto* pid = static_cast<const int32_t*>(fake_bm::host_ptr(ins[1].device_mem.u.device.device_addr));
+      const auto* pidx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+      const auto* pw = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[3].device_mem.u.device.device_addr));
+      const auto* mk = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[4].device_mem.u.device.device_addr));
+      if (!px || !pid || !pidx || !pw || !mk) {
+        launch_checks_ok = false;
+        return;
+      }
+      // Verify padded rows [expected_valid, N) are strictly zeroed and masked with -10000
+      for (int i = 0; i < N; ++i) {
+        const uint16_t want_mk = (i < expected_valid) ? 0u : neg_bf16;
+        if (mk[i] != want_mk) launch_checks_ok = false;
+        if (i >= expected_valid) {
+          if (px[size_t(i) * 16u] != 0u || pid[size_t(i) * 2u] != 0 ||
+              pidx[size_t(i) * 4u] != 0 || pw[size_t(i) * 4u] != 0u) {
+            launch_checks_ok = false;
+          }
+        }
+      }
+      // Write distinct per-row markers for valid rows and NaN for padded rows
+      auto* dst = static_cast<uint16_t*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+      if (dst) {
+        const int valid_m = expected_valid / 4;
+        for (int r = 0; r < N / 4; ++r) {
+          const uint16_t val = (r < valid_m) ? f32_to_bf16(float((r % 32) + 1)) : 0x7FC0u;
+          for (int c = 0; c < 2048; ++c) dst[size_t(r) * 2048u + size_t(c)] = val;
+        }
+      }
+    }
+  };
+
+  setenv("CV_Q36M_EMBED_MEM", "mmap", 1);
+  setenv("CV_Q36M_PACKED_SCALES", "host", 1);
+  void* h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 512);
+  CHECK(h != nullptr, "static-vit engine loaded");
+  if (h) {
+    CHECK(cv_q36m_has_vision(h) == 1 && cv_q36m_vit_max_patches(h) == 2304,
+          "static vit detected with max_patches=2304");
+    // Run large bucket BEFORE small bucket to prove zero stale residue in padded tail
+    const std::pair<int, int> cases[] = {
+        {2304, 2304}, {2160, 2304}, {1296, 1536}, {768, 768}, {576, 576}, {196, 256},
+    };
+    for (const auto& tc : cases) {
+      expected_valid = tc.first;
+      expected_bucket = tc.second;
+      std::vector<float> px(size_t(tc.first) * 16u, 0.5f);
+      std::vector<int32_t> pid(size_t(tc.first) * 2u, 3);
+      std::vector<int32_t> pidx(size_t(tc.first) * 4u, 5);
+      std::vector<float> pw(size_t(tc.first) * 4u, 0.25f);
+      std::vector<uint16_t> out(size_t(tc.first / 4) * 2048u, 0u);
+      CHECK(cv_q36m_vit(h, tc.first, px.data(), pid.data(), pidx.data(), pw.data(), out.data()),
+            ("static vit launch np=" + std::to_string(tc.first)).c_str());
+      const int valid_m = tc.first / 4;
+      CHECK(out[0] == f32_to_bf16(1.0f) &&
+                out[size_t(valid_m - 1) * 2048u] == f32_to_bf16(float(((valid_m - 1) % 32) + 1)),
+            ("static vit output cropped accurately np=" + std::to_string(tc.first)).c_str());
+    }
+    CHECK(static_vit_launches == 6 && launch_checks_ok,
+          "all 6 static multi-bucket launches verified clean with zero pad contamination");
+    cv_q36m_close(h);
+  }
+  unsetenv("CV_Q36M_EMBED_MEM");
+  unsetenv("CV_Q36M_PACKED_SCALES");
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  rmdir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -1139,6 +1317,7 @@ int main() {
   test_engine_full_lifecycle("host", "ion", "host+ion_scales");
   test_long_context_pf_fa_safety();
   test_vit_guard_and_fault_isolation();
+  test_static_multi_bucket_vit();
   std::printf("test_qwen36_moe_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

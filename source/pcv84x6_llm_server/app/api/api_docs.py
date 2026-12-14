@@ -22,7 +22,6 @@ auth dependency, 500 from an unhandled error) are declared once on every route b
 
 from __future__ import annotations
 
-from fastapi import FastAPI
 
 from . import admin_schemas as s
 from . import kb_schemas as k

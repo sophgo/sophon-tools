@@ -293,8 +293,8 @@ def test_catalog_lists_the_release_models(client):
     assert {m["context"] for m in chat} == {131072}
     chat_by_id = {m["id"]: m for m in chat}
     qwen36 = chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]
-    assert qwen36["size_bytes"] == 19_219_345_408
-    assert qwen36["md5"] == "0308ab4ed38a67ed6baa0ae37e503eac", "v0.6.71 batch build (MYS-3498)"
+    assert qwen36["size_bytes"] == 20_097_392_640
+    assert qwen36["md5"] == "c5faf73d56ddd5a18af2bb30b0eb7a22", "v0.6.74 lossless BF16 lm_head build (MYS-3520)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True

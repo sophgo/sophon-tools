@@ -1,4 +1,5 @@
 // Host-side unit tests for Qwen4 Tier 1+2+3 (CPU PLE W4, W8 Embedding, 1D/3D M-RoPE, ION mmap alignment & cleanup).
+#include "bf16_fixture.h"
 #include "fake_bm.h"
 #include "qwen4_cpu_ops.hpp"
 
@@ -401,6 +402,7 @@ void test_engine_51_net_host_ion_alignment_and_cleanup() {
     populate_51_slim_nets(nets, 2304, 576);
     ::setenv("CV_Q4F_PLE_MEM", "host", 1);
 
+    check_bf16_open(dir, 248320, 2048, [&] { return cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304); }, cv_q4f_close);
     void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304);
     CHECK(h != nullptr, "cv_q4f_open succeeds for 51-net CPU-PLE in host mode");
     CHECK(cv_q4f_net_count(h) == 51, "net count is 51");
@@ -416,6 +418,9 @@ void test_engine_51_net_host_ion_alignment_and_cleanup() {
     int32_t tok = 42;
     int next_tok = -1;
     CHECK(cv_q4f_append(h, &tok, 1, nullptr, nullptr, 0, &next_tok, nullptr), "1-token decode succeeds");
+    CHECK(!cv_q4f_append(h, &tok, INT32_MAX, nullptr, nullptr, 0, &next_tok, nullptr),
+          "reject overflowing context length");
+    CHECK(!cv_q4f_append(h, &tok, 1, nullptr, nullptr, 0, nullptr, nullptr), "reject missing output");
     CHECK(fake_bm::launches.size() == 11, "single decode emits EXACTLY 11 TPU launches (stage_0..9 + lm_head)");
     CHECK(fake_bm::syncs == 1, "single decode does EXACTLY 1 bm_thread_sync (single burst!)");
     CHECK(fake_bm::s2d_partial_calls == 0, "single decode uses ZERO bm_memcpy_s2d_partial ioctls!");
@@ -474,6 +479,80 @@ void test_engine_51_net_host_ion_alignment_and_cleanup() {
     CHECK(fake_bm::free_while_mapped_errors == 0, "rollback unmaps BEFORE free");
   }
 
+  // PLEB uses the existing hash descriptor and raw 128-element BF16 rows.
+  const auto path = dir + "/ple_bf16.bin";
+  PleW4Header ph{};
+  std::ifstream(dir + "/ple_w4.bin", std::ios::binary).read(reinterpret_cast<char*>(&ph), sizeof ph);
+  ph.magic = 0x42454c50;
+  ph.row_stride = 256;
+  std::vector<uint16_t> rows(ph.total_rows * 128, 0x3f81);
+  rows.back() = 0x8000;
+  auto write_ple = [&] {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(&ph), sizeof ph);
+    f.write(reinterpret_cast<const char*>(rows.data()), rows.size() * 2);
+  };
+  write_ple();
+  const uint8_t* heads[16];
+  for (int i = 0; i < 16; ++i) heads[i] = reinterpret_cast<uint8_t*>(rows.data() + i * 16 * 128);
+  uint16_t dst[2048]{};
+  ple_lookup_token_bf16(ph, heads, 5, 0, 0, dst);
+  CHECK(dst[0] == 0x3f81 && dst[2047] == 0x8000, "PLEB preserves every bit through the last head");
+  {
+    PleRowCache cache;
+    cache.init(8192, 256);
+    auto* last = reinterpret_cast<uint8_t*>(rows.data() + 255 * 128);
+    cache.insert(255, last, true);
+    const auto snap = dir + "/bf16.hot";
+    CHECK(cache.save_hot_snapshot(snap, ph, 65792, 8192), "save BF16 hot row");
+    cache.clear();
+    cache.init(8192, 256);
+    uint8_t result[256]{};
+    CHECK(cache.load_hot_snapshot_chunked(snap, ph, 65792, nullptr, nullptr) &&
+          cache.lookup(255, result) && !std::memcmp(result, last, 256), "restore full BF16 hot row");
+    unlink(snap.c_str());
+  }
+  for (const char* mode : {"emmc_mmap", "emmc_direct"}) {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_51_slim_nets(nets, 2304, 576);
+    setenv("CV_Q4F_PLE_MEM", mode, 1);
+    setenv("CV_Q4F_PLE_IO_BACKEND", "pread", 1);
+    setenv("CV_Q4F_PLE_CACHE_MB", "0", 1);
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304);
+    int32_t tokens[] = {5, 10, 5, 10};
+    int next = -1;
+    CHECK(h && cv_q4f_append(h, tokens, 4, nullptr, nullptr, 0, &next, nullptr), "BF16 PLE prefill");
+    CHECK(h && cv_q4f_append(h, tokens, 1, nullptr, nullptr, 0, &next, nullptr), "BF16 PLE decode");
+    if (h && std::string(mode) == "emmc_direct") {
+      cv_q4f_ple_stats_reset(h);
+      for (int i = 0; i < 16; ++i)
+        CHECK(cv_q4f_append(h, tokens, 1, nullptr, nullptr, 0, &next, nullptr), "repeat uncached read");
+      CvQ4fPleStats stats{};
+      cv_q4f_ple_stats(h, &stats);
+      CHECK(stats.pread_calls == 256 && stats.misses == 256, "all pread workers accounted before reuse");
+    }
+    unsetenv("CV_Q4F_PLE_IO_BACKEND");
+    cv_q4f_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "PLEB teardown");
+    unsetenv("CV_Q4F_PLE_CACHE_MB");
+  }
+  {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_51_slim_nets(nets, 2304, 576);
+    truncate(path.c_str(), 256);
+    CHECK(!cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304), "reject truncated PLEB");
+    ph.eos_id = ph.vocab_size;
+    write_ple();
+    CHECK(!cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304), "reject out of vocabulary PLEB eos");
+    ph.eos_id = 248044;
+    ph.head_offsets[15] = UINT64_MAX;
+    write_ple();
+    CHECK(!cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304), "reject malformed PLEB");
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "PLEB rollback");
+  }
+  unlink(path.c_str());
   ::unsetenv("CV_Q4F_PLE_MEM");
   ::unlink((dir + "/ple_w4.bin").c_str());
   ::unlink((dir + "/embed_w8.bin").c_str());
@@ -639,6 +718,7 @@ void test_bigram_priority_row_cache_and_snapshot() {
     bad_reload.init(1128ull, kPleW4RowStride, kBoundary, 50);
     CHECK(!bad_reload.load_hot_snapshot_chunked(snap_path, hdr, fbytes, nullptr, nullptr, &loaded),
           "corrupted hot snapshot payload checksum rejected");
+    CHECK(!bad_reload.used_rows() && !loaded, "corrupt rows never become visible to inference");
 
     ::unlink(snap_path.c_str());
     ::rmdir(dir.c_str());
@@ -662,6 +742,13 @@ void test_trans_table_and_session_tracker() {
   CHECK(nu == 3 && out[0] == 20 && out[1] == 30 && out[2] == 40, "PleTransTable O(1) unigram lookup exact");
   CHECK(tbl.lookup_bigram(99, 99, out, 4) == 0, "PleTransTable absent bigram returns 0");
   tbl.close();
+  for (const uint64_t off : {UINT64_MAX - 3, uint64_t(65)}) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(PleTransHeader, unigram_offset));
+    f.write(reinterpret_cast<const char*>(&off), sizeof off);
+    f.close();
+    CHECK(!tbl.open(path), "reject wrapped or unaligned transition table offsets");
+  }
 
   SessionTransitionTracker st;
   st.record(1, 2, 3);
@@ -831,6 +918,14 @@ void test_engine_emmc_async_io_uring_warmup_and_spec() {
     cv_q4f_ple_stats(h, &st);
     CHECK(st.spec_steps >= 2 && st.spec_cand_hits >= 2,
           "static transition table predicts next tokens (10->20->30->40) during decode");
+    // A busy reader can suppress I/O, but every 10 -> 20 prediction still counts.
+    for (int i = 0; i < 8; ++i) {
+      CHECK(cv_q4f_append(h, seq, 1, nullptr, nullptr, 0, &next_tok, nullptr), "predict 20");
+      cv_q4f_ple_stats_reset(h);
+      CHECK(cv_q4f_append(h, seq + 1, 1, nullptr, nullptr, 0, &next_tok, nullptr), "consume 20");
+      cv_q4f_ple_stats(h, &st);
+      CHECK(st.spec_steps == 1 && st.spec_cand_hits == 1, "fresh prediction on every step");
+    }
     cv_q4f_close(h);
     CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "spec close cleans ION");
   }
@@ -3575,7 +3670,9 @@ void test_q4_cb_switch() {
     add("shift_head" + tag, 9, 5 + 3 * b);
     for (int s = 0; s < 9; ++s) add("shift_stage_" + std::to_string(s) + tag, 10, 4 + 3 * b);
     add("shift_tail" + tag, 4, 1);
-    add("lm_head" + tag, 1, 6);
+    nets.add("qwen4_cb_lm_head" + tag, {{1, b, 8192}}, {BM_BFLOAT16},
+             {{b, 62080}, {b, 62080}, {b, 62080}, {b, 62080}, {b, 4}, {b, 4}},
+             {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
   }
   ::setenv("CV_Q4F_PLE_MEM", "host", 1);
   ::setenv("CV_Q4F_ION_KV", "1", 1);

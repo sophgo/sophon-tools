@@ -1276,3 +1276,49 @@ async def test_zero_token_disconnect_commits_before_worker_cancel(tmp_path, monk
             assert row["output_text"] == ""
     finally:
         log.close()
+
+
+async def test_nonstream_cancel_joins_collector_and_records_partial_output(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.api import openai_api
+    from app.core.inference_log import InferenceLogStore
+    from app.schemas import ChatCompletionRequest
+
+    log = InferenceLogStore(tmp_path / "nonstream.db")
+    state = SimpleNamespace(inference_log=log, store=None)
+    request = SimpleNamespace(app=SimpleNamespace(state=state),
+                              url=SimpleNamespace(path="/v1/chat/completions"))
+    req = ChatCompletionRequest(model="m", messages=[{"role": "user", "content": "hi"}])
+    started, closed = asyncio.Event(), asyncio.Event()
+    cancellations = []
+
+    class Client:
+        async def generate(self, *args):
+            try:
+                yield {"op": "delta", "text": "partial"}
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def cancel(self, rid):
+            cancellations.append(rid)
+
+    async def resolve(*args, **kwargs):
+        return SimpleNamespace(kind="chat", model_id="m"), Client()
+
+    monkeypatch.setattr(openai_api, "_resolve_model", resolve)
+    job = asyncio.create_task(openai_api.chat_completions(req, request, None))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        assert closed.is_set() and len(cancellations) == 1
+        item, = log.list(limit=5)["items"]
+        row = log.get(item["id"])
+        assert row["status"] == "cancelled" and row["output_text"] == "partial"
+    finally:
+        log.close()

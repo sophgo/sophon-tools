@@ -183,19 +183,19 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert entry["prefix_cache"] is True
     assert QWEN4_128K_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
     assert QWEN4_128K_ARTIFACTS[0] == (
-        "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
-        19_104_190_464,
-        "bf4d7413ac02f62e09a68aa314f0be91",
+        "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
+        19_834_540_032,
+        "c4511f52ec6cfd01e07035689f50f8a0",
     )
     assert QWEN4_128K_ARTIFACTS[4] == (
         "model-manifest.json",
-        2_863,
-        "e0cd40690f65cfdea96dc210dc6ebb53",
+        2_904,
+        "6c492e83d4932cfad5a57cf38ae237be",
     )
     assert len(entry["files"]) == 10
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])
     assert "ple_w4.bin" in entry["required_files"]
-    assert "embed_w8.bin" in entry["required_files"]
+    assert "embed_bf16.bin" in entry["required_files"]
 
     file_set = catalog_file_set(entry)
     assert len(file_set) == 10
@@ -228,8 +228,8 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
         "prefill_lens": [4, 16, 64, 256, 512, 1024, 2048],
         "ple_layout": "cpu_w4",
         "ple_file": "ple_w4.bin",
-        "embed_layout": "cpu_w8",
-        "embed_file": "embed_w8.bin",
+        "embed_layout": "cpu_bf16",
+        "embed_file": "embed_bf16.bin",
         "rope_layout": "cpu",
         "lm_head_argmax": True,
     }))
@@ -238,13 +238,13 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     (cfg_dir / "preprocessor_config.json").write_text("{}")
     (cfg_dir / "tokenizer_config.json").write_text("{}")
 
-    # Missing ple_w4.bin, embed_w8.bin, and config/tiktoken.model must be reported
+    # Missing ple_w4.bin, embed_bf16.bin, and config/tiktoken.model must be reported
     assert install_incomplete(QWEN4_128K_ID, model_dir) == [
-        "ple_w4.bin", "embed_w8.bin", "config/tiktoken.model",
+        "ple_w4.bin", "embed_bf16.bin", "config/tiktoken.model",
     ]
 
     (model_dir / "ple_w4.bin").write_bytes(b"ple")
-    (model_dir / "embed_w8.bin").write_bytes(b"emb")
+    (model_dir / "embed_bf16.bin").write_bytes(b"emb")
     assert install_incomplete(QWEN4_128K_ID, model_dir) == ["config/tiktoken.model"]
 
     (cfg_dir / "tiktoken.model").write_bytes(b"tok")
@@ -285,7 +285,7 @@ def test_huihui_qwen4_128k_catalog_entry_and_discover(tmp_path):
     )
     assert len(entry["files"]) == 10
     assert entry["required_files"] == list(REQUIRED_FILES[HUIHUI_QWEN4_128K_ID])
-    assert {"ple_w4.bin", "embed_w8.bin", "ple_trans_v1.bin"} <= set(entry["required_files"])
+    assert {"ple_w4.bin", "embed_bf16.bin", "ple_trans_v1.bin"} <= set(entry["required_files"])
     file_set = catalog_file_set(entry)
     assert len(file_set) == 10
     assert [f["install_as"] for f in file_set] == [p for p, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS]
@@ -311,8 +311,8 @@ def test_huihui_qwen4_128k_catalog_entry_and_discover(tmp_path):
         "prefill_lens": [4, 16, 64, 256, 512, 1024, 2048],
         "ple_layout": "cpu_w4",
         "ple_file": "ple_w4.bin",
-        "embed_layout": "cpu_w8",
-        "embed_file": "embed_w8.bin",
+        "embed_layout": "cpu_bf16",
+        "embed_file": "embed_bf16.bin",
         "rope_layout": "cpu",
         "lm_head_argmax": True,
     }))
@@ -322,7 +322,7 @@ def test_huihui_qwen4_128k_catalog_entry_and_discover(tmp_path):
     (cfg_dir / "tokenizer_config.json").write_text("{}")
     (cfg_dir / "tiktoken.model").write_bytes(b"tok")
     (model_dir / "ple_w4.bin").write_bytes(b"ple")
-    (model_dir / "embed_w8.bin").write_bytes(b"emb")
+    (model_dir / "embed_bf16.bin").write_bytes(b"emb")
     assert install_incomplete(HUIHUI_QWEN4_128K_ID, model_dir) == ["ple_trans_v1.bin"]
     (model_dir / "ple_trans_v1.bin").write_bytes(b"tr")
     assert install_incomplete(HUIHUI_QWEN4_128K_ID, model_dir) == []

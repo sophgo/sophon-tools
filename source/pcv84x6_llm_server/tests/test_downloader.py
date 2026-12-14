@@ -1161,9 +1161,60 @@ def test_ocr_catalog_uses_verified_fixed_targets_only():
         root + "ppocrv6-medium-rec.bmodel": (338169856, "578e3dcecb434a500e5f20be2070c7c9"),
         root + "ppdoclayout-v4-encoder.bmodel": (65974272, "08f926f5277edead33acbf239a26a074"),
         root + "ppdoclayout-v4-decoder.bmodel": (24076288, "25d2fe16712805f41b02e2aa35738e8e"),
-        root + "paddleocr-vl-1.8_w4bf16_seq2048_bm1684x2_4core_static.bmodel":
-            (1465069568, "0c33a29eae21ac990497011cbe8ede68"),
+        root + "paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel":
+            (1948160000, "b75d18d5ccb720f5915e460c6b785808"),
     }
+
+
+def test_v0674_lossless_catalog_contracts():
+    """All 8 chat models ship native embed_bf16.bin (EMBF) and all 6 aux/specialized
+    models use native BF16 filenames/digests with no stale W4/W8/MIXED labels."""
+    from app.core.downloader import CATALOG, REQUIRED_FILES, _known_magic_ok, catalog_entry
+
+    chat_ids = {
+        "qwen4-35b-a3b-128k",
+        "huihui-qwen4-35b-a3b-128k",
+        "qwen3.6-35b-a3b-128k",
+        "huihui-qwen3.6-35b-a3b-128k-r10",
+        "qwen3.8-27b-128k",
+        "qwen3.5-9b-128k",
+        "qwen3.5-4b-128k",
+        "minicpm-v-4.7-35b-a3b",
+    }
+    for mid in chat_ids:
+        entry = catalog_entry(mid)
+        assert entry is not None, mid
+        install_paths = [f["install_as"] for f in entry["files"]]
+        assert "embed_bf16.bin" in install_paths, (mid, install_paths)
+        assert "embed_w8.bin" not in install_paths, (mid, install_paths)
+        assert "embed_bf16.bin" in REQUIRED_FILES[mid], mid
+        assert "embed_w8.bin" not in REQUIRED_FILES[mid], mid
+        assert _known_magic_ok("embed_bf16.bin", b"EMBF", mid)
+        assert not _known_magic_ok("embed_bf16.bin", b"EMW8", mid)
+        for stale in ("W4 lm_head", "W8 lm_head"):
+            assert stale not in entry["title"], (mid, entry["title"])
+
+    assert catalog_entry("qwen3.8-27b-128k")["dfss"].endswith(
+        "/qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel"
+    )
+    assert catalog_entry("qwen4-35b-a3b-128k")["dfss"].endswith(
+        "/qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel"
+    )
+    assert catalog_entry("huihui-qwen4-35b-a3b-128k")["dfss"].endswith(
+        "/huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel"
+    )
+    assert catalog_entry("fireredasr2-aed")["dfss"].endswith(
+        "/fireredasr2-aed_bf16_buckets5-30s_bm1684x2_4core_static.bmodel"
+    )
+    assert catalog_entry("paddleocr-vl-1.8")["dfss"].endswith(
+        "/paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel"
+    )
+    assert catalog_entry("valen-decision-1.5-0.8b")["dfss"].endswith(
+        "/valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel"
+    )
+    assert catalog_entry("qwen3-asr-0.6b")["md5"] == "f1c6e340d8b519fbc37e5036630600cb"
+    assert catalog_entry("qwen3-asr-1.7b")["md5"] == "18e0596677b1bf4373809c0cf5b4c870"
+    assert len(CATALOG) == 18
 
 
 def test_official_qwen4_prefetch_table_checked_when_present(tmp_path):

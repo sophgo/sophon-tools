@@ -1,6 +1,8 @@
 // Host-side unit tests for 4-core static fused Qwen3.8-27B fast engine.
+#include "bf16_fixture.h"
 #include "fake_bm.h"
 #include "qwen38_fast_engine.h"
+#include "../../native/src/cv84x6_static_vit.h"
 
 #include <cmath>
 #include <cstdio>
@@ -453,7 +455,9 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
     holder.add("qwen38_cb_fa", {}, {}, {}, {});
     for (int b : {2, 4}) {
       auto suffix = "_b" + std::to_string(b);
-      holder.add("qwen38_cb_lm" + suffix, {}, {}, {}, {});
+      holder.add("qwen38_cb_lm" + suffix, {{1, b, dims.hidden}}, {BM_BFLOAT16},
+                 {{b, 32}, {b, 32}, {b, 32}, {b, 32}, {b, 4}, {b, 4}},
+                 {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
       for (int stage = 0; stage <= 8; ++stage)
         holder.add("qwen38_cb_" + std::to_string(stage) + suffix, {}, {}, {}, {});
     }
@@ -557,6 +561,17 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
 
   setenv("CV_Q38F_EMBED_MEM", embed_mode, 1);
   // Note: synthetic embed_w8.bin has vocab=128; real lm_head vocab is 248320, so override dims.vocab=128
+  if (std::string(embed_mode) == "mmap") {
+    for (auto* net : fake_bm::nets) {
+      if (net->name != "qwen35_lm_head") continue;
+      net->info.output_num = 4;
+      auto bad = cv_q38f_open(bmodel_path.c_str(), 0, 127, 2304);
+      CHECK(!bad, "missing dense ArgMax outputs rejected before binding");
+      if (bad) cv_q38f_close(bad);
+      net->info.output_num = 6;
+    }
+    check_bf16_open(dir, 128, dims.hidden, [&] { return cv_q38f_open(bmodel_path.c_str(), 0, 127, 2304); }, cv_q38f_close);
+  }
   void* h = cv_q38f_open(bmodel_path.c_str(), 0, 127, 2304);
   const std::string open_msg = std::string("cv_q38f_open ") + tag + " (" + embed_mode + ")";
   CHECK(h != nullptr, open_msg.c_str());
@@ -580,6 +595,16 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
   int next_tok = -1;
   CHECK(cv_q38f_append(h, p16.data(), 16, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
         "cold prefill L=16");
+  CHECK(!cv_q38f_append(h, p16.data(), INT32_MAX, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+        "reject overflowing context length before reading tokens");
+  CHECK(!cv_q38f_append(h, p16.data(), 1, nullptr, 1, nullptr, nullptr, nullptr, &next_tok, nullptr),
+        "reject null image spans");
+  {
+    int32_t off = 1, count = INT32_MAX;
+    uint16_t row = 0;
+    CHECK(!cv_q38f_append(h, p16.data(), 1, nullptr, 1, &off, &count, &row, &next_tok, nullptr),
+          "reject overflowing image span");
+  }
   const int quarter = (128 + 3) / 4;
   CHECK(next_tok == 2 * quarter + expected_winner, "4-way split argmax exact winner");
   CHECK(cv_q38f_length(h) == 16, "length == 16 after prefill");
@@ -981,6 +1006,138 @@ void test_vit_silent_timeout_latches_fault() {
   rmdir(dir);
 }
 
+void test_static_multi_bucket_vit() {
+  char tmpl[] = "/tmp/q38_staticvit_XXXXXX";
+  char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr, "mkdtemp q38 staticvit");
+  if (!dir) return;
+  ModelDims d;
+  d.hidden = 5120;
+  d.kv_heads = 4;
+  d.q_heads = 24;
+  d.lin_nh = 48;
+  d.conv_dim = 10240;
+  d.vocab = 128;
+  const std::string bmodel_path = write_temp_embed_w8(dir, d.vocab, d.hidden);
+  setenv("CV_Q38F_EMBED_MEM", "mmap", 1);
+
+  fake_bm::reset();
+  fake_bm::poison_alloc_u16 = 0x7FC0u;  // Simulate recycled 0x7FC0 NaN ION pages
+  FakeNetHolder holder;
+  populate_qwen35_fused4_nets(holder, d, {256, 512}, /*with_vit=*/false);
+  {
+    const std::vector<int> desc_buckets = {2304, 1536, 1024, 768, 576, 256};
+    std::vector<std::vector<std::vector<int>>> vins, vouts;
+    for (int N : desc_buckets) {
+      vins.push_back({{N, 16}, {N, 2}, {N, 4}, {N, 4, 1}, {1, 1, 1, N}});
+      vouts.push_back({{N / 4, d.hidden}});
+    }
+    holder.add_multi("vit", vins,
+                     {BM_BFLOAT16, BM_INT32, BM_INT32, BM_BFLOAT16, BM_BFLOAT16},
+                     vouts, {BM_BFLOAT16}, /*is_dynamic=*/false);
+  }
+
+  int expected_bucket = 0;
+  int expected_valid = 0;
+  int static_vit_launches = 0;
+  bool launch_checks_ok = true;
+  bool force_untouched_sentinel = false;
+  const uint16_t neg_bf16 = cv84x6_vit::f32_to_bf16_rne(-10000.0f);
+
+  fake_bm::on_launch = [&](const std::string& net, const bm_tensor_t* ins, int in_num,
+                           bm_tensor_t* outs, int out_num) {
+    if (net != "vit") return;
+    ++static_vit_launches;
+    if (in_num != 5 || out_num != 1) {
+      launch_checks_ok = false;
+      return;
+    }
+    const int N = ins[0].shape.dims[0];
+    if (N != expected_bucket || ins[4].shape.num_dims != 4 || ins[4].shape.dims[3] != N ||
+        outs[0].shape.dims[0] != N / 4 || outs[0].shape.dims[1] != d.hidden) {
+      launch_checks_ok = false;
+      return;
+    }
+    const auto* px = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[0].device_mem.u.device.device_addr));
+    const auto* pid = static_cast<const int32_t*>(fake_bm::host_ptr(ins[1].device_mem.u.device.device_addr));
+    const auto* pidx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+    const auto* pw = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[3].device_mem.u.device.device_addr));
+    const auto* mk = static_cast<const uint16_t*>(fake_bm::host_ptr(ins[4].device_mem.u.device.device_addr));
+    if (!px || !pid || !pidx || !pw || !mk) {
+      launch_checks_ok = false;
+      return;
+    }
+    for (int i = 0; i < N; ++i) {
+      const uint16_t want_mk = (i < expected_valid) ? 0u : neg_bf16;
+      if (mk[i] != want_mk) launch_checks_ok = false;
+      if (i >= expected_valid) {
+        if (px[size_t(i) * 16u] != 0u || pid[size_t(i) * 2u] != 0 ||
+            pidx[size_t(i) * 4u] != 0 || pw[size_t(i) * 4u] != 0u) {
+          launch_checks_ok = false;
+        }
+      }
+    }
+    auto* dst = static_cast<uint16_t*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
+    if (dst) {
+      if (force_untouched_sentinel) {
+        std::fill_n(dst, 32, uint16_t(0x7FC1u));
+        return;
+      }
+      const int valid_m = expected_valid / 4;
+      for (int r = 0; r < N / 4; ++r) {
+        const uint16_t val = (r < valid_m) ? f32_to_bf16(float((r % 32) + 1)) : 0x7FC0u;
+        for (int c = 0; c < d.hidden; ++c) dst[size_t(r) * size_t(d.hidden) + size_t(c)] = val;
+      }
+    }
+  };
+
+  void* h = cv_q38f_open(bmodel_path.c_str(), 0, 127, 512);
+  CHECK(h != nullptr, "q38 static-vit engine loaded");
+  if (h) {
+    CHECK(cv_q38f_has_vision(h) == 1 && cv_q38f_vit_max_patches(h) == 2304,
+          "q38 static vit detected with max_patches=2304");
+    const std::pair<int, int> cases[] = {
+        {2304, 2304}, {2160, 2304}, {1296, 1536}, {768, 768}, {576, 576}, {196, 256},
+    };
+    for (const auto& tc : cases) {
+      expected_valid = tc.first;
+      expected_bucket = tc.second;
+      std::vector<float> px(size_t(tc.first) * 16u, 0.5f);
+      std::vector<int32_t> pid(size_t(tc.first) * 2u, 3);
+      std::vector<int32_t> pidx(size_t(tc.first) * 4u, 5);
+      std::vector<float> pw(size_t(tc.first) * 4u, 0.25f);
+      std::vector<uint16_t> out(size_t(tc.first / 4) * size_t(d.hidden), 0u);
+      CHECK(cv_q38f_vit(h, tc.first, px.data(), pid.data(), pidx.data(), pw.data(), out.data()),
+            ("q38 static vit launch np=" + std::to_string(tc.first)).c_str());
+      const int valid_m = tc.first / 4;
+      CHECK(out[0] == f32_to_bf16(1.0f) &&
+                out[size_t(valid_m - 1) * size_t(d.hidden)] ==
+                    f32_to_bf16(float(((valid_m - 1) % 32) + 1)),
+            ("q38 static vit output cropped accurately np=" + std::to_string(tc.first)).c_str());
+    }
+    CHECK(static_vit_launches == 6 && launch_checks_ok,
+          "q38 all 6 static multi-bucket launches verified clean with zero pad contamination");
+
+    // Verify untouched sentinel latches fault on static path too
+    force_untouched_sentinel = true;
+    expected_valid = 196;
+    expected_bucket = 256;
+    std::vector<float> px(196u * 16u, 0.5f);
+    std::vector<int32_t> pid(196u * 2u, 1);
+    std::vector<int32_t> pidx(196u * 4u, 1);
+    std::vector<float> pw(196u * 4u, 0.25f);
+    std::vector<uint16_t> out(49u * size_t(d.hidden), 0u);
+    CHECK(!cv_q38f_vit(h, 196, px.data(), pid.data(), pidx.data(), pw.data(), out.data()),
+          "q38 static vit fails on untouched sentinel");
+    cv_q38f_close(h);
+    CHECK(fake_bm::active_allocs.empty(), "q38 static vit 0 leaked ION allocs after close");
+  }
+  unsetenv("CV_Q38F_EMBED_MEM");
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  rmdir(dir);
+}
+
 }  // namespace
 
 void test_speculative_prefix() {
@@ -1015,6 +1172,7 @@ int main() {
   }
   test_adaptive_mtp_gating();
   test_vit_silent_timeout_latches_fault();
+  test_static_multi_bucket_vit();
 
   std::printf("test_qwen38_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

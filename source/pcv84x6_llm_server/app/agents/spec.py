@@ -26,7 +26,6 @@ cannot touch the operator's real ``~``, ``/etc`` or ``/usr``.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import platform
 import shutil

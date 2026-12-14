@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Sequence
+from typing import Sequence
 
 # A token is just an int for our purposes; the tokenizer lives in the backend
 # because it ships with the model directory.

@@ -1,8 +1,10 @@
 // Zero-copy pipelined 4-core static Qwen4-35B-A3B engine:
-// - Tier 1: CPU PLE W4 lookup (uint64 N-gram hash + ARM64 NEON unpack, host/ion/auto placement)
-// - Tier 2: CPU 1D/3D M-RoPE + CPU W8 grouped token embedding (11-launch single-burst decode)
+// - Tier 1: CPU PLE BF16/W4 lookup (uint64 N-gram hash, mmap, direct I/O or ION)
+// - Tier 2: CPU 1D/3D M-RoPE + CPU BF16/W8 token embedding (11-launch single-burst decode)
 // - Tier 3: CV84X6 ION mmap zero-copy I/O (WC+dsb inputs, Cached+invalidate outputs, Cached+flush 128K QSA KV)
 // - 100% backwards compatible with legacy 61-net (quad4) and 73-net (head16) all-TPU BModels.
+#include "cv84x6_embed_table.h"
+#include "cv84x6_lm_head.h"
 #include <bmruntime_interface.h>
 #include <bmlib_runtime.h>
 #include <errno.h>
@@ -76,11 +78,9 @@ namespace {
 
 using cv84x6::q4cpu::bf16_to_f32;
 using cv84x6::q4cpu::cpu_dsb_sy;
-using cv84x6::q4cpu::embed_unpack_row_bf16;
-using cv84x6::q4cpu::EmbedW8Header;
 using cv84x6::q4cpu::f32_to_bf16;
 using cv84x6::q4cpu::kPleMaxHeads;
-using cv84x6::q4cpu::kPleW4RowStride;
+using cv84x6::q4cpu::kPleBf16RowStride;
 using cv84x6::q4cpu::MRopeCpu;
 using cv84x6::q4cpu::ple_hash_window;
 using cv84x6::q4cpu::ple_lookup_token_bf16;
@@ -89,7 +89,6 @@ using cv84x6::q4cpu::PleRowCache;
 using cv84x6::q4cpu::PleTransTable;
 using cv84x6::q4cpu::PleW4Header;
 using cv84x6::q4cpu::SessionTransitionTracker;
-using cv84x6::q4cpu::validate_embed_header;
 using cv84x6::q4cpu::validate_ple_header;
 using cv84x6::q4cpu::vision_normalize_cpu;
 using cv84x6::q4cpu::vision_positions_cpu;
@@ -148,22 +147,6 @@ inline std::string dir_of_path(const char* path) {
   std::string s(path ? path : "");
   size_t pos = s.find_last_of('/');
   return (pos == std::string::npos) ? std::string(".") : s.substr(0, pos);
-}
-
-inline uint64_t read_host_mem_available_bytes() {
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) return 0;
-  char line[256];
-  uint64_t avail_kb = 0;
-  while (std::fgets(line, sizeof(line), f)) {
-    unsigned long long val = 0;
-    if (std::sscanf(line, "MemAvailable: %llu kB", &val) == 1) {
-      avail_kb = static_cast<uint64_t>(val);
-      break;
-    }
-  }
-  std::fclose(f);
-  return avail_kb * 1024ull;
 }
 
 inline uint64_t read_ion_npu_free_bytes() {
@@ -309,7 +292,7 @@ class PleDirectPool {
     job_dst_ = dst_rows;
     job_count_ = count;
     job_next_.store(0, std::memory_order_relaxed);
-    job_done_.store(0, std::memory_order_relaxed);
+    workers_done_.store(0, std::memory_order_relaxed);
     job_ok_.store(true, std::memory_order_relaxed);
     job_calls_.store(0, std::memory_order_relaxed);
     job_bytes_.store(0, std::memory_order_relaxed);
@@ -322,9 +305,9 @@ class PleDirectPool {
 
     run_worker_slice(main_buf_);
 
-    if (job_done_.load(std::memory_order_acquire) < count) {
+    if (workers_done_.load(std::memory_order_acquire) < size_t(num_threads_)) {
       std::unique_lock<std::mutex> lk(done_mu_);
-      done_cv_.wait(lk, [&]() { return job_done_.load(std::memory_order_acquire) >= count; });
+      done_cv_.wait(lk, [&]() { return workers_done_.load(std::memory_order_acquire) == size_t(num_threads_); });
     }
     if (out_calls) *out_calls += job_calls_.load(std::memory_order_relaxed);
     if (out_bytes) *out_bytes += job_bytes_.load(std::memory_order_relaxed);
@@ -359,14 +342,16 @@ class PleDirectPool {
       if (!read_one(job_rows_[idx], job_dst_ + idx * row_stride_, buf, &local_calls, &local_bytes)) {
         local_ok = false;
       }
-      if (job_done_.fetch_add(1, std::memory_order_release) + 1 == job_count_) {
-        std::lock_guard<std::mutex> lk(done_mu_);
-        done_cv_.notify_one();
-      }
     }
     if (local_calls) job_calls_.fetch_add(local_calls, std::memory_order_relaxed);
     if (local_bytes) job_bytes_.fetch_add(local_bytes, std::memory_order_relaxed);
     if (!local_ok) job_ok_.store(false, std::memory_order_relaxed);
+    // Publish errors and counters before permitting the next batch to reuse
+    // job_* fields. Every participant must have left the claim loop.
+    if (workers_done_.fetch_add(1, std::memory_order_acq_rel) + 1 == size_t(num_threads_)) {
+      std::lock_guard<std::mutex> lk(done_mu_);
+      done_cv_.notify_one();
+    }
   }
 
   void worker_loop(int wid) {
@@ -403,7 +388,7 @@ class PleDirectPool {
   uint8_t* job_dst_ = nullptr;
   size_t job_count_ = 0;
   std::atomic<size_t> job_next_{0};
-  std::atomic<size_t> job_done_{0};
+  std::atomic<size_t> workers_done_{0};
   std::atomic<bool> job_ok_{true};
   std::atomic<uint64_t> job_calls_{0};
   std::atomic<uint64_t> job_bytes_{0};
@@ -884,17 +869,13 @@ struct FastEngine {
   int32_t spec_last_prev0 = -1;
   int32_t spec_last_prev1 = -1;
   std::vector<uint32_t> spec_last_fetched;
+  bool spec_track_fetches = false;  // guarded by spec_meta_mu
   std::atomic<uint64_t> spec_prefetch_rows_atomic{0};
   std::atomic<uint64_t> spec_budget_cutoffs_atomic{0};
   std::atomic<uint64_t> spec_bg_calls_atomic{0};
   std::atomic<uint64_t> spec_bg_bytes_atomic{0};
 
-  EmbedW8Header embed_hdr{};
-  const uint8_t* embed_base_ptr = nullptr;
-  void* embed_host_mmap = nullptr;
-  size_t embed_host_mmap_size = 0;
-  bm_device_mem_t embed_ion_mem{};
-  uint64_t embed_bytes_loaded = 0;
+  cv84x6::EmbedTable embed;
 
   MRopeCpu mrope{};
 
@@ -3168,19 +3149,9 @@ struct FastEngine {
   void kick_speculative_prefetch(int32_t prev0, int32_t prev1) {
     if (!spec_prefetch_enabled || ple_mem_mode != PleMemMode::EmmcDirect || !ple_row_cache.enabled()) return;
     if (!spec_thread.joinable()) return;
-    if (spec_busy.load(std::memory_order_acquire)) return;  // never pile up on cmdq_en=0 bus
-
-    // Adaptive deadline tightening under high eMMC latency (e.g., 20 MB/s background write jitter)
-    const double base_budget_ms = std::max(0.0, std::min(20.0, spec_budget_ms));
-    const double cur_row_ms = ema_row_us / 1000.0;
-    // Reserve ~16 * cur_row_ms safety margin when storage slows down; skip completely if > 1.2 ms/row
-    double eff_budget_ms = base_budget_ms;
-    if (cur_row_ms > 1.2) {
-      eff_budget_ms = 0.0;
-    } else if (cur_row_ms > 0.35) {
-      eff_budget_ms = std::max(0.0, base_budget_ms - (cur_row_ms - 0.35) * 14.0);
-    }
-
+    // Prediction accuracy belongs to the next token even if the previous
+    // read is still in flight. Never queue a second job behind that read.
+    double cur_row_ms;
     int32_t cands[12]{};
     int nc = 0;
     predict_next_candidates(prev0, prev1, cands, &nc);
@@ -3191,7 +3162,21 @@ struct FastEngine {
       spec_last_num_cands = nc;
       for (int i = 0; i < nc; ++i) spec_last_cands[i] = cands[i];
       spec_last_fetched.clear();
+      spec_track_fetches = !spec_busy.load(std::memory_order_acquire);
+      if (!spec_track_fetches) return;
+      cur_row_ms = ema_row_us / 1000.0;
     }
+
+    // Adaptive deadline tightening under high eMMC latency (e.g., 20 MB/s background write jitter)
+    const double base_budget_ms = std::max(0.0, std::min(20.0, spec_budget_ms));
+    // Reserve ~16 * cur_row_ms safety margin when storage slows down; skip completely if > 1.2 ms/row
+    double eff_budget_ms = base_budget_ms;
+    if (cur_row_ms > 1.2) {
+      eff_budget_ms = 0.0;
+    } else if (cur_row_ms > 0.35) {
+      eff_budget_ms = std::max(0.0, base_budget_ms - (cur_row_ms - 0.35) * 14.0);
+    }
+
     if (nc == 0 || eff_budget_ms < 1.0) {
       if (nc > 0 && eff_budget_ms < 1.0) {
         spec_budget_cutoffs_atomic.fetch_add(1, std::memory_order_relaxed);
@@ -3218,7 +3203,7 @@ struct FastEngine {
     uint64_t seen = 0;
     std::vector<uint32_t> miss_rows;
     miss_rows.reserve(192);
-    uint8_t batch_buf[8 * kPleW4RowStride];
+    uint8_t batch_buf[8 * kPleBf16RowStride];
     while (true) {
       int32_t prev0 = 0, prev1 = 0;
       int32_t cands[12]{};
@@ -3278,16 +3263,17 @@ struct FastEngine {
         const double tr0 = now_us();
         if (bg_ple_io.read_batch(sub, batch_buf, cnt, &calls, &bytes)) {
           const double dt_row = (now_us() - tr0) / static_cast<double>(cnt);
-          ema_row_us = ema_row_us * 0.85 + dt_row * 0.15;
           spec_bg_calls_atomic.fetch_add(calls, std::memory_order_relaxed);
           spec_bg_bytes_atomic.fetch_add(bytes, std::memory_order_relaxed);
           spec_prefetch_rows_atomic.fetch_add(cnt, std::memory_order_relaxed);
           for (size_t i = 0; i < cnt; ++i) {
             // Insert with mark_ref=false so unhit speculative rows evict before real hot rows!
-            ple_row_cache.insert(sub[i], batch_buf + i * kPleW4RowStride, /*mark_ref=*/false);
+            ple_row_cache.insert(sub[i], batch_buf + i * ple_hdr.row_stride, /*mark_ref=*/false);
           }
           std::lock_guard<std::mutex> mlk(spec_meta_mu);
-          for (size_t i = 0; i < cnt; ++i) spec_last_fetched.push_back(sub[i]);
+          ema_row_us = ema_row_us * 0.85 + dt_row * 0.15;
+          if (spec_track_fetches)
+            spec_last_fetched.insert(spec_last_fetched.end(), sub, sub + cnt);
         }
       }
 
@@ -3299,7 +3285,7 @@ struct FastEngine {
     }
   }
 
-  bool load_ple_w4(const std::string& path, const std::string& base_dir, PleMemMode mode) {
+  bool load_ple(const std::string& path, const std::string& base_dir, PleMemMode mode) {
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
       std::fprintf(stderr, "[q4f] missing external PLE table: %s\n", path.c_str());
@@ -3311,8 +3297,10 @@ struct FastEngine {
       return false;
     }
     const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
-    if (!pread_all(fd, &ple_hdr, sizeof(ple_hdr), 0) || !validate_ple_header(ple_hdr, fbytes)) {
-      std::fprintf(stderr, "[q4f] invalid ple_w4.bin header or size (%llu B): %s\n",
+    if (!pread_all(fd, &ple_hdr, sizeof(ple_hdr), 0) || !validate_ple_header(ple_hdr, fbytes) ||
+        (ple_hdr.magic == cv84x6::q4cpu::kPleBf16Magic &&
+         (ple_hdr.vocab_size != kVocab || ple_hdr.eos_id >= ple_hdr.vocab_size))) {
+      std::fprintf(stderr, "[q4f] invalid PLE header or size (%llu B): %s\n",
                    static_cast<unsigned long long>(fbytes), path.c_str());
       ::close(fd);
       return false;
@@ -3320,10 +3308,10 @@ struct FastEngine {
     if (mode == PleMemMode::Host) {
       const char* async = std::getenv("CV_Q4F_PLE_ASYNC_WARMUP");
       const bool lazy = async && std::strcmp(async, "1") == 0;
-      const int flags = lazy ? MAP_PRIVATE : MAP_PRIVATE | MAP_POPULATE;
+      const int flags = lazy ? MAP_SHARED : MAP_SHARED | MAP_POPULATE;
       void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, flags, fd, 0);
       if (p == MAP_FAILED) {
-        p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE, fd, 0);
+        p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) {
           std::fprintf(stderr, "[q4f] mmap failed for %s (%llu B)\n", path.c_str(),
                        static_cast<unsigned long long>(fbytes));
@@ -3344,7 +3332,7 @@ struct FastEngine {
         ple_head_ptrs[h] = data_base + ple_hdr.head_offsets[h] * ple_hdr.row_stride;
       }
     } else if (mode == PleMemMode::EmmcMmap) {
-      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE, fd, 0);
+      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_SHARED, fd, 0);
       if (p == MAP_FAILED) {
         std::fprintf(stderr, "[q4f] on-demand mmap failed for %s (%llu B)\n", path.c_str(),
                      static_cast<unsigned long long>(fbytes));
@@ -3523,7 +3511,7 @@ struct FastEngine {
 
     uint32_t rows[kPleMaxHeads];
     ple_hash_window(ple_hdr, tok, prev, older, rows);
-    uint8_t row_bufs[kPleMaxHeads][kPleW4RowStride];
+    uint8_t row_bufs[kPleMaxHeads][kPleBf16RowStride];
     struct MissItem {
       uint32_t grow;
       uint32_t head;
@@ -3558,7 +3546,7 @@ struct FastEngine {
                   [](const MissItem& a, const MissItem& b) { return a.grow < b.grow; });
       }
       uint32_t miss_grows[kPleMaxHeads];
-      uint8_t miss_data[kPleMaxHeads * kPleW4RowStride];
+      uint8_t miss_data[kPleMaxHeads * kPleBf16RowStride];
       for (size_t m = 0; m < n_miss; ++m) miss_grows[m] = misses_arr[m].grow;
       const double tr0 = now_us();
       if (!fg_ple_io.read_batch(miss_grows, miss_data, n_miss,
@@ -3566,16 +3554,19 @@ struct FastEngine {
         return false;
       }
       const double dt_row = (now_us() - tr0) / static_cast<double>(n_miss);
-      ema_row_us = ema_row_us * 0.85 + dt_row * 0.15;
+      {
+        std::lock_guard<std::mutex> mlk(spec_meta_mu);
+        ema_row_us = ema_row_us * 0.85 + dt_row * 0.15;
+      }
       for (size_t m = 0; m < n_miss; ++m) {
-        const uint8_t* src = miss_data + m * kPleW4RowStride;
+        const uint8_t* src = miss_data + m * ple_hdr.row_stride;
         ple_row_cache.insert(miss_grows[m], src, /*mark_ref=*/true);
-        std::memcpy(row_bufs[misses_arr[m].head], src, kPleW4RowStride);
+        std::memcpy(row_bufs[misses_arr[m].head], src, ple_hdr.row_stride);
       }
       ple_stats.cache_used_rows = ple_row_cache.used_rows();
     }
     for (uint32_t h = 0; h < nh; ++h) {
-      ple_unpack_row_bf16(row_bufs[h], dst_2048_bf16 + h * 128u);
+      ple_unpack_row_bf16(ple_hdr, row_bufs[h], dst_2048_bf16 + h * 128u);
     }
     return true;
   }
@@ -3673,7 +3664,7 @@ struct FastEngine {
     for (int i = 0; i < n; ++i) {
       for (uint32_t h = 0; h < nh; ++h) {
         const size_t slot = size_t(i) * nh + h;
-        ple_unpack_row_bf16(raw_rows.data() + slot * stride, tmp_ple + h * 128u);
+        ple_unpack_row_bf16(ple_hdr, raw_rows.data() + slot * stride, tmp_ple + h * 128u);
       }
       std::memcpy(dst_ple_bf16 + size_t(i) * kHidden, tmp_ple, kHidden * 2);
     }
@@ -3697,57 +3688,6 @@ struct FastEngine {
     ple_stats.cache_used_rows = ple_row_cache.used_rows();
   }
 
-  bool load_embed_w8(const std::string& path, PleMemMode mode) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      std::fprintf(stderr, "[q4f] missing external embedding table: %s\n", path.c_str());
-      return false;
-    }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(EmbedW8Header))) {
-      ::close(fd);
-      return false;
-    }
-    const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
-    if (!pread_all(fd, &embed_hdr, sizeof(embed_hdr), 0) ||
-        !validate_embed_header(embed_hdr, fbytes, kVocab, kHidden)) {
-      std::fprintf(stderr, "[q4f] invalid embed_w8.bin header or size (%llu B): %s\n",
-                   static_cast<unsigned long long>(fbytes), path.c_str());
-      ::close(fd);
-      return false;
-    }
-    const size_t payload_bytes = static_cast<size_t>(fbytes - embed_hdr.data_offset);
-    if (mode != PleMemMode::Ion) {
-      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-      if (p == MAP_FAILED) {
-        p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_PRIVATE, fd, 0);
-        if (p == MAP_FAILED) {
-          ::close(fd);
-          return false;
-        }
-        ::madvise(p, static_cast<size_t>(fbytes), MADV_WILLNEED);
-      }
-      ::close(fd);
-      embed_host_mmap = p;
-      embed_host_mmap_size = static_cast<size_t>(fbytes);
-      embed_base_ptr = static_cast<const uint8_t*>(p) + embed_hdr.data_offset;
-    } else {
-      void* vaddr = nullptr;
-      if (!alloc_mapped(&embed_ion_mem, &vaddr, payload_bytes, /*cached=*/true)) {
-        ::close(fd);
-        return false;
-      }
-      if (!pread_all(fd, vaddr, payload_bytes, embed_hdr.data_offset)) {
-        ::close(fd);
-        return false;
-      }
-      ::close(fd);
-      embed_base_ptr = static_cast<const uint8_t*>(vaddr);
-    }
-    embed_bytes_loaded = fbytes;
-    return true;
-  }
-
   ~FastEngine() {
     stop_background_workers();
     if (hot_cache_auto_save && ple_mem_mode == PleMemMode::EmmcDirect &&
@@ -3762,10 +3702,7 @@ struct FastEngine {
       ::munmap(ple_host_mmap, ple_host_mmap_size);
       ple_host_mmap = nullptr;
     }
-    if (embed_host_mmap) {
-      ::munmap(embed_host_mmap, embed_host_mmap_size);
-      embed_host_mmap = nullptr;
-    }
+    embed.close();
     // Park active slot back into slots map and strictly unmap/free every per-slot ION buffer first!
     if (active_slot_id >= 0) {
       auto it_act = slots.find(active_slot_id);
@@ -4762,7 +4699,7 @@ struct FastEngine {
       FgBusyGuard fg_guard(this);
       const double t0 = profile ? now_us() : 0.0;
 
-      // 1) CPU PLE W4 + CPU W8 Embed + CPU 1D M-RoPE into L1-hot stack buffers
+      // 1) CPU PLE + Embed + CPU 1D M-RoPE into L1-hot stack buffers
       const int32_t prev_t = ple_prev[1];
       const int32_t older_t = ple_prev[0];
       if (tok == eos_id) {
@@ -4780,7 +4717,7 @@ struct FastEngine {
       ple_stats.decode_steps += 1;
 
       uint16_t h_emb[kHidden];
-      embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(tok) * embed_hdr.row_stride, kHidden, h_emb);
+      embed.lookup_bf16(tok, h_emb);
 
       float h_cos_f32[kRopeDim], h_sin_f32[kRopeDim];
       uint16_t h_cos_bf[kRopeDim], h_sin_bf[kRopeDim];
@@ -7100,7 +7037,7 @@ struct FastEngine {
         std::memcpy(sin_p + size_t(i) * kRopeDim, s_bf, kRopeDim * 2);
       }
 
-      // 2) CPU PLE W4 + Embed W8 unpack strictly for vL tokens into WC mmap pf_ple_buf & pf_res_buf
+      // 2) CPU PLE + Embed lookup strictly for vL tokens into WC mmap pf_ple_buf & pf_res_buf
       // O5-1: Layer 0 (lid==0) does NOT consume ple_emb (only lid==1 does!). When Chunk 0 runs in
       // emmc_direct mode, unpack embed_w8 immediately, launch Layer 0 on TPU, and overlap Chunk 0 PLE
       // eMMC reads with Layer 0 (~105 ms hidden!), joining strictly before Layer 1 (lid==1).
@@ -7131,7 +7068,7 @@ struct FastEngine {
             for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
           } else {
             const int32_t t = token_ids[done + i];
-            embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+            embed.lookup_bf16(t, tmp_emb);
           }
           tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
         }
@@ -7161,7 +7098,7 @@ struct FastEngine {
               for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
             } else {
               const int32_t t = token_ids[done + i];
-              embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+              embed.lookup_bf16(t, tmp_emb);
             }
             tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
           }
@@ -8392,7 +8329,7 @@ struct FastEngine {
             for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
           } else {
             const int32_t t = token_ids[done + i];
-            embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+            embed.lookup_bf16(t, tmp_emb);
           }
           tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
         }
@@ -8422,7 +8359,7 @@ struct FastEngine {
               for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
             } else {
               const int32_t t = token_ids[done + i];
-              embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+              embed.lookup_bf16(t, tmp_emb);
             }
             tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
           }
@@ -8703,7 +8640,7 @@ struct FastEngine {
           std::memcpy(pf_sin_p + size_t(i) * kRopeStrideElems, s_bf, kRopeDim * 2);
         }
 
-        // 2) CPU PLE W4 + Embed W8 unpack into WC mmap pf_ple_buf[ple_bank_idx] & pf_res_buf
+        // 2) CPU PLE + Embed lookup into WC mmap pf_ple_buf[ple_bank_idx] & pf_res_buf
         uint16_t* pf_res_p = static_cast<uint16_t*>(pf_res_vaddr);
         uint16_t* pf_ple_p = static_cast<uint16_t*>(pf_ple_vaddr[ple_bank_idx]);
         if (direct_mode) {
@@ -8724,7 +8661,7 @@ struct FastEngine {
               for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
             } else {
               const int32_t t = token_ids[done + i];
-              embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+              embed.lookup_bf16(t, tmp_emb);
             }
             tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
           }
@@ -8745,7 +8682,7 @@ struct FastEngine {
                 for (int k = 0; k < kHidden; ++k) tmp_emb[k] = f32_to_bf16(row_f[k]);
               } else {
                 const int32_t t = token_ids[done + i];
-                embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(t) * embed_hdr.row_stride, kHidden, tmp_emb);
+                embed.lookup_bf16(t, tmp_emb);
               }
               tile4_row_bf16(pf_res_p + size_t(i) * kResDim, tmp_emb);
             }
@@ -9137,7 +9074,7 @@ struct FastEngine {
     if (patch >= 0 && img_embed_opt) {
       for (int k = 0; k < kHidden; ++k) h_emb[k] = f32_to_bf16(img_embed_opt[k]);
     } else {
-      embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(tok) * embed_hdr.row_stride, kHidden, h_emb);
+      embed.lookup_bf16(tok, h_emb);
     }
 
     const int local_grp_start = grp_start - hist_base;
@@ -9618,7 +9555,7 @@ struct FastEngine {
       if (patch >= 0 && img_embed_opt) {
         for (int k = 0; k < kHidden; ++k) h_emb[k] = f32_to_bf16(img_embed_opt[k]);
       } else {
-        embed_unpack_row_bf16(embed_base_ptr + static_cast<size_t>(tok) * embed_hdr.row_stride, kHidden, h_emb);
+        embed.lookup_bf16(tok, h_emb);
       }
 
       tile4_row_bf16(static_cast<uint16_t*>(res0_vaddr), h_emb);
@@ -10156,6 +10093,7 @@ struct FastEngine {
         g[s + 1] = get("qwen4_cb_shift_stage_" + std::to_string(s) + suffix, 10, 4 + 3 * b);
       g[10] = get("qwen4_cb_shift_tail" + suffix, 4, 1);
       g[11] = get("qwen4_cb_lm_head" + suffix, 1, 6);
+      if (!cv84x6::valid_lm_head(g[11], b, kResDim, kLmChunk, false, true)) return true;
       for (const auto* n : g)
         if (!n) return true;
     }
@@ -10467,7 +10405,7 @@ struct FastEngine {
       pool4.run([&](int tid, int nt) {
         for (int r = tid; r < count * nh; r += nt) {
           const int h = r % nh, i = r / nh;
-          ple_unpack_row_bf16(ple_head_ptrs[h] + size_t(rows[i][h]) * ple_hdr.row_stride,
+          ple_unpack_row_bf16(ple_hdr, ple_head_ptrs[h] + size_t(rows[i][h]) * ple_hdr.row_stride,
                               ple[i] + h * cv84x6::q4cpu::kPleHeadDim);
         }
       });
@@ -10485,7 +10423,7 @@ struct FastEngine {
       if (!select_session(ids[i])) return false;
       auto& l = lanes[i];
       uint16_t h[kHidden];
-      embed_unpack_row_bf16(embed_base_ptr + size_t(tok[i]) * embed_hdr.row_stride, kHidden, h);
+      embed.lookup_bf16(tok[i], h);
       tile4_row_bf16(emb[i], h);
       float c[kRopeDim], sn[kRopeDim];
       position = mrope.step(position, -1, c, sn, cos[i], sin[i]);
@@ -10583,7 +10521,12 @@ struct FastEngine {
   bool append(const int32_t* token_ids, int count,
               const int32_t* patches, const float* image_embeds, int num_image_embeds,
               int* out_next, float* out_logits) {
-    if (failed || !token_ids || count < 1 || length + count > capacity) return false;
+    if (failed || !token_ids || !out_next || count < 1 || count > capacity - length) return false;
+    int needed_rows = 0;
+    for (int i = 0; i < count; ++i) {
+      if (token_ids[i] < 0 || token_ids[i] >= kVocab) return false;
+      if (patches && patches[i] >= 0 && (!image_embeds || ++needed_rows > num_image_embeds)) return false;
+    }
     // Latch engine-wide `failed` ONLY on true TPU/bmlib hardware faults (launch/sync failure),
     // never on per-request software/validation errors — keeps other O10 slots and reset() alive.
     auto handle_append_fail = [&]() -> bool {
@@ -11949,6 +11892,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
   }
   const char* ov_log_env = std::getenv("CV_Q4F_LOG_QSA_OVERLAP");
   e->log_qsa_overlap = (ov_log_env && std::strcmp(ov_log_env, "1") == 0);
+  if (!cv84x6::valid_lm_head(e->lm_head_net, 1, kResDim, kLmChunk, true, true)) return nullptr;
   e->use_lm_argmax = (e->lm_head_net->output_num >= kLmChunks + 2);
   e->conv_is_channel_last = e->conv_packed || (!e->use_shift_stage && e->stage_net[0]->stages[0].input_shapes[1].dims[1] == kConvK);
 
@@ -12354,12 +12298,13 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       }
     }
   } else {
-    // Resolve CV_Q4F_PLE_MEM = host | ion | auto | emmc_mmap | emmc_direct (default: host; strictly INT4 ple_w4.bin)
     const std::string base_dir = dir_of_path(path);
-    const std::string ple_path = base_dir + "/ple_w4.bin";
-    const std::string emb_path = base_dir + "/embed_w8.bin";
+    const auto ple_path = cv84x6::table_path(base_dir, "ple");
+    const auto emb_path = cv84x6::table_path(base_dir);
     const char* env_mode = std::getenv("CV_Q4F_PLE_MEM");
-    std::string mode_str = (env_mode && env_mode[0]) ? std::string(env_mode) : std::string("host");
+    // Avoid populating the entire BF16 table (about 38 GiB) at startup.
+    const char* fallback = ple_path == base_dir + "/ple_w4.bin" ? "host" : "emmc_mmap";
+    std::string mode_str = (env_mode && env_mode[0]) ? env_mode : fallback;
     if (mode_str == "host") {
       e->ple_mem_mode = PleMemMode::Host;
     } else if (mode_str == "ion") {
@@ -12372,7 +12317,7 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
       struct stat sp{}, se{};
       uint64_t need_bytes = (::stat(ple_path.c_str(), &sp) == 0 ? uint64_t(sp.st_size) : 0ull) +
                             (::stat(emb_path.c_str(), &se) == 0 ? uint64_t(se.st_size) : 0ull);
-      uint64_t avail = read_host_mem_available_bytes();
+      uint64_t avail = cv84x6::host_available_bytes();
       e->ple_mem_mode = (avail >= need_bytes + (4ull << 30)) ? PleMemMode::Host : PleMemMode::Ion;
     } else {
       std::fprintf(stderr,
@@ -12380,14 +12325,18 @@ void* cv_q4f_open(const char* path, int dev_id, int eos_id, int capacity) {
                    mode_str.c_str());
       return nullptr;
     }
-    if (!e->load_ple_w4(ple_path, base_dir, e->ple_mem_mode)) return nullptr;
-    if (!e->load_embed_w8(emb_path, e->ple_mem_mode)) return nullptr;
+    if (!e->load_ple(ple_path, base_dir, e->ple_mem_mode)) return nullptr;
+    const char* embed_mode = e->ple_mem_mode == PleMemMode::Ion ? "ion" : "mmap";
+    if (!e->embed.load(emb_path, e->dev, kVocab, kHidden, embed_mode)) {
+      std::fprintf(stderr, "[q4f] cannot load embedding table: %s\n", emb_path.c_str());
+      return nullptr;
+    }
     std::fprintf(stderr,
                  "[q4f] hybrid CPU front-end enabled: ple_mem=%s ple_bytes=%llu embed_bytes=%llu "
                  "cache_rows=%llu (bigram=%llu trigram=%llu) cache_bytes=%llu io=%s align=%zu spec=%d\n",
                  ple_mem_mode_name(e->ple_mem_mode),
                  static_cast<unsigned long long>(e->ple_bytes_loaded),
-                 static_cast<unsigned long long>(e->embed_bytes_loaded),
+                 static_cast<unsigned long long>(e->embed.bytes()),
                  static_cast<unsigned long long>(e->ple_row_cache.capacity_rows()),
                  static_cast<unsigned long long>(e->ple_row_cache.bigram_capacity_rows()),
                  static_cast<unsigned long long>(e->ple_row_cache.trigram_capacity_rows()),

@@ -2,44 +2,29 @@ import json
 import os
 from pathlib import Path
 
-
-def _safe_rel_filename(name) -> str:
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
-        raise ValueError(f"Invalid Qwen4 external weight filename: {name!r}")
-    return name
+from ..external_tables import mem_available_bytes, safe_filename, table_path
 
 
 def external_weight_files(manifest: dict, model_dir: Path) -> list[Path]:
-    """Return paths of optional external CPU weight files declared by a Qwen4 manifest."""
-    out: list[Path] = []
-    for key in ("ple_file", "embed_file"):
-        fn = manifest.get(key)
-        if fn:
-            out.append(Path(model_dir) / _safe_rel_filename(fn))
-    return out
-
-
-def _proc_mem_available_bytes() -> int | None:
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemAvailable:"):
-                parts = line.split()
-                return int(parts[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        return None
-    return None
+    return [
+        table_path(manifest, model_dir, kind) for kind in ("ple", "embed")
+        if manifest.get(f"{kind}_file") is not None
+        or manifest.get(f"{kind}_layout") in ("cpu_w4", "cpu_w8", "cpu_bf16")
+    ]
 
 
 def effective_ple_mem_mode(manifest: dict, model_dir: Path, avail_host_bytes: int | None = None) -> str:
     """Resolve effective placement ('host'|'ion'|'emmc_mmap'|'emmc_direct'|'tpu') for Qwen4 external weights."""
-    if manifest.get("ple_layout") != "cpu_w4":
+    if manifest.get("ple_layout") not in ("cpu_w4", "cpu_bf16"):
         return "tpu"
-    raw = (os.environ.get("CV_Q4F_PLE_MEM") or "host").strip().lower()
+    legacy = table_path(manifest, model_dir, "ple").name == "ple_w4.bin"
+    default = "host" if legacy and (manifest.get("ple_layout") == "cpu_w4" or (model_dir / "ple_w4.bin").is_file()) else "emmc_mmap"
+    raw = (os.environ.get("CV_Q4F_PLE_MEM") or default).strip().lower()
     if raw in ("host", "ion", "emmc_mmap", "emmc_direct"):
         return raw
     if raw == "auto":
         ext_bytes = sum(p.stat().st_size for p in external_weight_files(manifest, model_dir) if p.is_file())
-        avail = _proc_mem_available_bytes() if avail_host_bytes is None else avail_host_bytes
+        avail = mem_available_bytes() if avail_host_bytes is None else avail_host_bytes
         if avail is not None and avail >= ext_bytes + (4 << 30):
             return "host"
         return "ion"
@@ -55,7 +40,7 @@ def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | N
         manifest = volume_manifest(model)
     except (OSError, ValueError):
         return None
-    if not manifest or manifest.get("ple_layout") != "cpu_w4":
+    if not manifest or manifest.get("ple_layout") not in ("cpu_w4", "cpu_bf16"):
         return None
     files = external_weight_files(manifest, model.parent)
     ext_bytes = sum(p.stat().st_size for p in files if p.is_file())
@@ -67,13 +52,9 @@ def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | N
         host_bytes = 0
         ion_extra_bytes = ext_bytes
     else:
-        # eMMC modes keep embed_w8.bin in Host RAM and (for emmc_direct) allocate a compact row cache (default 2 GiB).
-        embed_fn = manifest.get("embed_file")
-        embed_bytes = (
-            (model.parent / embed_fn).stat().st_size
-            if embed_fn and (model.parent / embed_fn).is_file()
-            else 0
-        )
+        # Keep the legacy W8 reserve. BF16 uses reclaimable page cache.
+        embed = table_path(manifest, model.parent)
+        embed_bytes = embed.stat().st_size if embed.name == "embed_w8.bin" and embed.is_file() else 0
         cache_mb = 0
         if mode == "emmc_direct":
             raw_cache = os.environ.get("CV_Q4F_PLE_CACHE_MB")
@@ -120,7 +101,7 @@ def volume_manifest(model):
         raise ValueError("Invalid Qwen4 vision grid")
     for key in ("ple_file", "embed_file"):
         if manifest.get(key) is not None:
-            _safe_rel_filename(manifest[key])
+            safe_filename(manifest[key])
     return manifest
 
 
@@ -217,7 +198,7 @@ def fused4_networks(
 
     if embed_layout in (None, "tpu"):
         names.add("token_embedding")
-    elif embed_layout != "cpu_w8":
+    elif embed_layout not in ("cpu_w8", "cpu_bf16"):
         raise ValueError(f"Unsupported Qwen4 embedding layout: {embed_layout}")
 
     if ple_layout == "quad4":
@@ -226,7 +207,7 @@ def fused4_networks(
     elif ple_layout in (None, "head16"):
         names.add("ple_ids")
         names.update(f"ple_head_{i:02d}" for i in range(16))
-    elif ple_layout != "cpu_w4":
+    elif ple_layout not in ("cpu_w4", "cpu_bf16"):
         raise ValueError(f"Unsupported Qwen4 PLE layout: {ple_layout}")
 
     for i, kind in enumerate(text["layer_types"]):

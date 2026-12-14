@@ -171,3 +171,16 @@ def test_zero_budget_disables_caching_without_leaking():
     s = _Snap(100)
     pc.put([1, 2, 3], s)
     assert len(pc) == 0 and s.released
+
+
+def test_oversize_snapshot_preserves_live_entries_and_old_value():
+    pc = PrefixCache(max_entries=2, max_bytes=100)
+    old, other = _Snap(40), _Snap(50)
+    pc.put([1, 2], old)
+    pc.put([3, 4], other)
+    for key in ([1, 2], [5, 6]):
+        huge = _Snap(101)
+        pc.put(key, huge)
+        assert huge.released and not old.released and not other.released
+        assert pc.nbytes == 90 and pc.stats.evictions == 0
+        assert pc.lookup([1, 2, 3]) == (2, old)

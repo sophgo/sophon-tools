@@ -43,7 +43,7 @@ from . import models as model_resolve
 from . import parse as doc_parse
 from .chunker import Chunk, chunk_text, normalise
 from .retrieval import EMBED_BATCH, InputRefused, embed_passages
-from .store import KbError, KbStore, write_bytes_atomic
+from .store import KbError, KbStore
 
 logger = logging.getLogger(__name__)
 

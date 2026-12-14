@@ -24,7 +24,7 @@ import os
 import struct
 import time
 from collections.abc import Sequence as SequenceABC
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Sequence
 
 from .base import Token
@@ -349,16 +349,18 @@ class PrefixCache:
 
     def put(self, tokens: Sequence[Token], snapshot: object) -> None:
         n = len(tokens)
-        if n < 2 or self.max_bytes <= 0:
-            self._release(CacheEntry(length=n, snapshot=snapshot, last_used=0))
-            return  # too short to be worth a slot, or caching is switched off
+        entry = CacheEntry(length=n, snapshot=snapshot, last_used=time.time())
+        entry.nbytes = getattr(snapshot, "nbytes", 0) or n * 4096
+        # A snapshot that cannot fit even alone must not evict useful prefixes,
+        # including the old value for this very key.
+        if n < 2 or self.max_entries <= 0 or entry.nbytes > self.max_bytes:
+            self._release(entry)
+            return
         key = _hash_tokens(tokens)
         if key in self._by_hash:
             # Same prefix again: refresh instead of duplicating.
             old = self._pop_entry(key)
             self._release(old)
-        entry = CacheEntry(length=n, snapshot=snapshot, last_used=time.time())
-        entry.nbytes = getattr(snapshot, "nbytes", 0) or entry.length * 4096
         self._by_hash[key] = entry
         self._inc_length(n)
         self._bytes += entry.nbytes

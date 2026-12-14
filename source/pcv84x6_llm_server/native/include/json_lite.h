@@ -1,7 +1,6 @@
-// Minimal JSON reader, enough for tokenizer.json.
+// Minimal JSON reader for tokenizer.json and external weight manifests.
 //
-// tokenizer.json is the only JSON this service parses at inference time, and it
-// has a fixed shape (objects, arrays, strings, numbers, bool, null). A pull
+// The input has a fixed shape (objects, arrays, strings, numbers, bool, null). A pull
 // parser over the raw bytes keeps it small: no DOM, no allocations beyond the
 // strings we keep. Numbers are only ever read as integers (ids) or into a
 // double for the odd float field.
@@ -16,7 +15,7 @@
 namespace cv84x6 {
 namespace json {
 
-struct Value;
+class Value;
 
 // Objects keep insertion order: a tokenizer's "added_tokens" order decides
 // which duplicate id wins, so the order must be preserved, not just the set.

@@ -11,7 +11,6 @@ serializes requests and limits the number queued behind a running prefill.
 
 from __future__ import annotations
 
-import asyncio
 import ctypes
 import logging
 import os

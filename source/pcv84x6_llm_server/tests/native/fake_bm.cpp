@@ -21,12 +21,6 @@ inline int32_t fake_token(unsigned long long output_addr) {
   return static_cast<int32_t>((output_addr >> 8) % 30000);
 }
 
-inline void write_u32(unsigned long long addr, unsigned int size, int32_t v) {
-  auto* p = static_cast<unsigned char*>(fake_bm::host_ptr(addr));
-  if (!p || size < sizeof(v)) return;
-  std::memcpy(p, &v, sizeof(v));
-}
-
 inline int32_t read_u32(const void* p) {
   int32_t v = 0;
   std::memcpy(&v, p, sizeof(v));

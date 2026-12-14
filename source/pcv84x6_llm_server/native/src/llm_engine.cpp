@@ -285,7 +285,11 @@ struct Engine::Impl {
 
   template <typename... Args>
   bool fail_mask(const char* format, Args... args) noexcept {
-    std::snprintf(mask_error, sizeof(mask_error), format, args...);
+    if constexpr (sizeof...(args) == 0) {
+      std::snprintf(mask_error, sizeof(mask_error), "%s", format);
+    } else {
+      std::snprintf(mask_error, sizeof(mask_error), format, args...);
+    }
     return false;
   }
 

@@ -189,15 +189,15 @@ QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k
 # Optional on existing installations. New downloads always fetch and verify it.
 _QWEN4_PREFETCH = ("ple_trans_v1.bin", 11_959_744, "17f36938842e4a1c15975646cb38845b")
 QWEN4_128K_ARTIFACTS = (
-    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
-     19_104_190_464, "bf4d7413ac02f62e09a68aa314f0be91"),
+    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
+     19_834_540_032, "c4511f52ec6cfd01e07035689f50f8a0"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
-    ("embed_w8.bin",
-     516_505_664, "479ee01feea20028d4b3e2e79209588d"),
+    ("embed_bf16.bin",
+     1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
     _QWEN4_PREFETCH,
     ("model-manifest.json",
-     2_863, "e0cd40690f65cfdea96dc210dc6ebb53"),
+     2_904, "6c492e83d4932cfad5a57cf38ae237be"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -215,15 +215,15 @@ HUIHUI_QWEN4_128K_PREFIX = (
     f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_QWEN4_128K_ID}/"
 )
 HUIHUI_QWEN4_128K_ARTIFACTS = (
-    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb.bmodel",
-     19_104_190_464, "3b6839006accf4971f0a6696eb229325"),
+    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
+     19_834_540_032, "c3070b9b5220e02102b44809f97dfbab"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
-    ("embed_w8.bin",
-     516_505_664, "479ee01feea20028d4b3e2e79209588d"),
+    ("embed_bf16.bin",
+     1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
     _QWEN4_PREFETCH,
     ("model-manifest.json",
-     2_870, "fca880400b7a19da5868595c489e2077"),
+     2_911, "e6d724abb0a7205fc30ac004773e8ce8"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -238,14 +238,14 @@ HUIHUI_QWEN4_128K_ARTIFACTS = (
 
 HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
 HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
-# The manifest selects Qwen36MoeBackend. The CPU embedding lives beside the BModel.
+# The manifest selects Qwen36MoeBackend. The CPU BF16 embedding lives beside the BModel.
 HUIHUI_ARTIFACTS = (
     ("huihui-qwen3.6-35b-a3b-abliterated-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     19_219_345_408, "6d4f89b160de65512247bcca9cd28834"),
-    ("embed_w8.bin",
-     516_505_664, "537e6b60620eb440f70f532f29d1b831"),
+     20_097_392_640, "860cfa686e7463bb08e73cd06455417b"),
+    ("embed_bf16.bin",
+     1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
     ("model-manifest.json",
-     3_795, "9bbd21e584e017e0de2f4b103510eee7"),
+     3_899, "e0f597449ddee1ea9d8e97811e66a3ee"),
     ("config/config.json",
      42_811, "89a60343c310a396061f97381272ccf4"),
     ("config/generation_config.json",
@@ -265,8 +265,8 @@ HUIHUI_ARTIFACTS = (
 FIRERED_ASR2_ID = "fireredasr2-aed"
 FIRERED_ASR2_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{FIRERED_ASR2_ID}/"
 FIRERED_ASR2_ARTIFACTS = (
-    ("fireredasr2-aed_bf16enc_w8bf16dec_buckets5-30s_bm1684x2_4core_static.bmodel",
-     2_005_950_464, "0a051d9b7ae956942304ed6b0f100109"),
+    ("fireredasr2-aed_bf16_buckets5-30s_bm1684x2_4core_static.bmodel",
+     2_359_050_240, "b37ff1db04563134a31d6fb159fbf974"),
     ("cmvn.ark",
      1_311, "c628616668d6f596daebb964910df15b"),
     ("dict.txt",
@@ -274,7 +274,7 @@ FIRERED_ASR2_ARTIFACTS = (
     ("train_bpe1000.model",
      251_707, "0796b591b25cb2beeb0674d85bd765d8"),
     ("model-manifest.json",
-     1_874, "9b16348bfb1754204be733a235959f64"),
+     1_846, "88d18f1b531406b1dd5cead559b2075c"),
 )
 
 QWEN3_RERANKER_ID = "qwen3-reranker-0.6b"
@@ -309,11 +309,11 @@ WEMM_OMNI_3B_ID = "wemm-embedding-omni-3b"
 WEMM_OMNI_3B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_3B_ID}/"
 WEMM_OMNI_3B_ARTIFACTS = (
     ("wemm-embedding-omni-3b_bm1684x2_4core_fused4.bmodel",
-     2_306_031_616, "722026883cadfc133b08920b14772d2a"),
+     3_596_279_808, "12fb4639784a204521dae006c2f9a2a1"),
     ("tokens.bf16",
      1_016_127_488, "082b6378a302192f5dbc799dad30d69c"),
     ("model-manifest.json",
-     840, "f033dcc2662ae87948cb7bb2bfdcd07d"),
+     860, "f4fa140be7a374e3abed6c8f8a357722"),
     ("config/embedding_config.json",
      215, "369badbe84ae5a6c89608e8fc3256bc1"),
     ("config/tokenizer.json",
@@ -323,7 +323,7 @@ WEMM_OMNI_3B_ARTIFACTS = (
 QWEN38_27B_128K_ID = "qwen3.8-27b-128k"
 QWEN38_27B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN38_27B_128K_ID}/"
 QWEN38_27B_128K_ARTIFACTS = (
-    ("qwen3.8-27b_vit_w4lm_seq131072_fused4.bmodel", 15945334784, "a8c14514af49c6f21a40d08608430311"),
+    ("qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel", 17957298176, "4c59f24ce39d047a046f076bdeb20ee4"),
     ("config/chat_template.jinja", 8952, "519239a4908bb1f805bbce5fa8c8a242"),
     ("config/config.json", 15874, "79310d7845b4864be7bacb1eb6ff2d1a"),
     ("config/generation_config.json", 214, "f05c15a1d2be3ce7f64f39a049ec6846"),
@@ -331,8 +331,8 @@ QWEN38_27B_128K_ARTIFACTS = (
     ("config/processor_config.json", 1191, "0c49ac5889183510aa4a1ad947d302f8"),
     ("config/tokenizer.json", 19989325, "4010c9c068169f29bca5d89c5d8e967c"),
     ("config/tokenizer_config.json", 1166, "52c66910627ac6acac9246f347d3fc1c"),
-    ("embed_w8.bin", 1291264064, "918902424e618ff46f1b556893ad2efa"),
-    ("model-manifest.json", 3832, "984ed64a115ae205907c31d709bd7a54"),
+    ("embed_bf16.bin", 2542796864, "6eb3f909da2cc33cf764d1d42a4c8ba6"),
+    ("model-manifest.json", 3938, "8a796d9bce78015ab4bc3306b767d695"),
     ("mtp_norm.bin", 20480, "bdccfb2353cd2022669dd1ab77dd3fe2"),
 )
 
@@ -340,11 +340,11 @@ QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
 QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
 QWEN35_9B_128K_ARTIFACTS = (
     ("qwen3.5-9b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     6_084_202_496, "44e0957adf39370f7602fcc27fc76524"),
-    ("embed_w8.bin",
-     1_033_011_264, "c0d57b6875622d390863b449f3abc604"),
+     7_214_964_736, "17b2775aac29111d0844472c69d54f01"),
+    ("embed_bf16.bin",
+     2_034_237_504, "febd8055f0aa6aa2a6acda45531e6e23"),
     ("model-manifest.json",
-     2_811, "0e65e8f9562c7392c06cf4d4a6f3cdd1"),
+     2_915, "11d5a27485df2fb97e9668b3dbaaf933"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",
@@ -361,11 +361,11 @@ QWEN35_4B_128K_ID = "qwen3.5-4b-128k"
 QWEN35_4B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_4B_128K_ID}/"
 QWEN35_4B_128K_ARTIFACTS = (
     ("qwen3.5-4b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     3_653_332_992, "b6a765d4ad48c6b7f9a567666d92fd2a"),
-    ("embed_w8.bin",
-     645_632_064, "3d870bc34d8d30a110110413bd168156"),
+     4_394_205_184, "77e01474dc14518a4b4fbee8c4e586cc"),
+    ("embed_bf16.bin",
+     1_271_398_464, "f9200ecdd57fdba89ef7261d4a0b3e84"),
     ("model-manifest.json",
-     2_809, "5cb6d3b0344f07002e1cd3b6d5be3207"),
+     2_913, "574a4500d1f12fda8c56287552669293"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",
@@ -382,11 +382,11 @@ QWEN36_128K_ID = "qwen3.6-35b-a3b-128k"
 QWEN36_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN36_128K_ID}/"
 QWEN36_128K_ARTIFACTS = (
     ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     19_219_345_408, "0308ab4ed38a67ed6baa0ae37e503eac"),
-    ("embed_w8.bin",
-     516_505_664, "537e6b60620eb440f70f532f29d1b831"),
+     20_097_392_640, "c5faf73d56ddd5a18af2bb30b0eb7a22"),
+    ("embed_bf16.bin",
+     1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
     ("model-manifest.json",
-     3_776, "95afa46967323daf4928d49f3587d632"),
+     3_880, "e44eb9e84925f0b063300c8c72beae07"),
     ("config/config.json",
      16_544, "fa2db2122d9c6212f399e8f04ce544d4"),
     ("config/generation_config.json",
@@ -407,11 +407,11 @@ MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
 MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
 MINICPMV47_128K_ARTIFACTS = (
     ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
-     19_145_013_760, "ffee91e40e11a29f5871cbec96fac3f4"),
-    ("embed_w8.bin",
-     516_139_584, "a0c3d4daa9853a0f2d3f4f6c56fd65ba"),
+     19_846_066_176, "ce1f46eb195d6cef91f4c45450c1f01e"),
+    ("embed_bf16.bin",
+     1_016_397_888, "904ba80cce3887fdb530b913bcdcc57f"),
     ("model-manifest.json",
-     2_534, "9825ab2114a065f18b937ff76e3bbaff"),
+     2_568, "75686ec9fd2da73975f85e6e65ececcd"),
     ("config/config.json",
      42_143, "f97865c3534a1eae6885aaeab9214f31"),
     ("config/generation_config.json",
@@ -475,7 +475,7 @@ CATALOG: list[dict] = [
     {
         "id": QWEN4_128K_ID,
         "kind": "chat",
-        "title": "Qwen4-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, 视觉)",
+        "title": "Qwen4-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
         "dfss": QWEN4_128K_PREFIX + QWEN4_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": QWEN4_128K_PREFIX + path, "install_as": path,
@@ -492,13 +492,11 @@ CATALOG: list[dict] = [
     {
         "id": HUIHUI_QWEN4_128K_ID,
         "kind": "chat",
-        "title": "Huihui-Qwen4-35B-A3B Abliterated 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
-        # huihui-ai/Huihui-Qwen4-35B-A3B-abliterated (MYS-3486, rev ab982bc9):
-        # 141-net 4-core static fused Tier-2 QSA + CPU PLE W4 + eMMC 2G
-        # (`ple_trans_v1.bin` bundled for default speculative PLE prefetch).
-        # 10160 (64 GB): 39.58 tok/s DDR short, 37.28 tok/s eMMC 2G, 30.42-31.16
-        # tok/s 4K-64K QSA, 29.62 tok/s 120K, 672-681 tok/s 2K-40K prefill,
-        # 12/12 384 MiB NaN-poisoned NIAH, min layer FP32 cosine 0.999667.
+        "title": "Huihui-Qwen4-35B-A3B Abliterated 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
+        # huihui-ai/Huihui-Qwen4-35B-A3B-abliterated (MYS-3521, rev ab982bc9):
+        # 169-net 4-core static fused Tier-2 QSA + native BF16 lm_head
+        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
+        # + CPU PLE W4 (`ple_w4.bin` + `ple_trans_v1.bin` speculative prefetch).
         "dfss": HUIHUI_QWEN4_128K_PREFIX + HUIHUI_QWEN4_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": HUIHUI_QWEN4_128K_PREFIX + path, "install_as": path,
@@ -515,7 +513,7 @@ CATALOG: list[dict] = [
     {
         "id": QWEN36_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.6-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Split-K FA, 视觉)",
+        "title": "Qwen3.6-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Split-K FA, 静态 6 档 ViT)",
         "dfss": QWEN36_128K_PREFIX + QWEN36_128K_ARTIFACTS[0][0],
         "dflag": "cv84x6_llm_qwen3.6-35b-a3b-128k",
         "files": [
@@ -533,7 +531,7 @@ CATALOG: list[dict] = [
     {
         "id": HUIHUI_ID,
         "kind": "chat",
-        "title": "Huihui Qwen3.6-35B-A3B（128k，四核融合，无 MTP）",
+        "title": "Huihui Qwen3.6-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, 4core 静态融合, Split-K FA, 静态 6 档 ViT)",
         "dfss": HUIHUI_PREFIX + HUIHUI_ARTIFACTS[0][0],
         "files": [
             {"dfss": HUIHUI_PREFIX + path, "install_as": path,
@@ -551,7 +549,7 @@ CATALOG: list[dict] = [
     {
         "id": QWEN38_27B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.8-27B 长上下文 128k (int4 AutoRound, 4core 静态融合, W4 lm_head, 视觉, MTP-1)",
+        "title": "Qwen3.8-27B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, 4core 静态融合, 静态 6 档 ViT, MTP-1)",
         "dfss": QWEN38_27B_128K_PREFIX + QWEN38_27B_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": QWEN38_27B_128K_PREFIX + path, "install_as": path,
@@ -583,11 +581,10 @@ CATALOG: list[dict] = [
     {
         "id": QWEN35_9B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.5-9B 长上下文 128k (int4 AutoRound, seq131072, 4core 静态融合, W8 lm_head, 视觉)",
-        # 9.65B dense, Intel AutoRound int4 (g128), compiled as a 4-core static
-        # fused volume (MYS-3459): 6.87 GiB static NPU ION (down from 13.0 GiB),
-        # 22.74 tok/s decode, 8K prefill 8.42 s (972 tok/s), CPU W8 embedding
-        # (`embed_w8.bin` mmap on 32 GB boards), 128K lazy ION KV & dynamic ViT.
+        "title": "Qwen3.5-9B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, 静态 6 档 ViT)",
+        # 9.65B dense, Intel AutoRound int4 (g128) + native BF16 lm_head
+        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
+        # + 6-bucket static BF16 ViT + 128K lazy ION KV (MYS-3520).
         "dfss": QWEN35_9B_128K_PREFIX + QWEN35_9B_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": QWEN35_9B_128K_PREFIX + path, "install_as": path,
@@ -604,11 +601,10 @@ CATALOG: list[dict] = [
     {
         "id": QWEN35_4B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.5-4B 长上下文 128k (int4 AutoRound, seq131072, 4core 静态融合, W8 lm_head, 视觉)",
-        # 4.66B dense, Intel AutoRound int4 (g128), compiled as a 4-core static
-        # fused volume (MYS-3459): 4.34 GiB static NPU ION (down from 8.45 GiB),
-        # 39.47 tok/s decode, 8K prefill 6.08 s (1347 tok/s), CPU W8 embedding
-        # (`embed_w8.bin` mmap on 32 GB boards), 128K lazy ION KV & dynamic ViT.
+        "title": "Qwen3.5-4B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, 静态 6 档 ViT)",
+        # 4.66B dense, Intel AutoRound int4 (g128) + native BF16 lm_head
+        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
+        # + 6-bucket static BF16 ViT + 128K lazy ION KV (MYS-3520).
         "dfss": QWEN35_4B_128K_PREFIX + QWEN35_4B_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": QWEN35_4B_128K_PREFIX + path, "install_as": path,
@@ -625,12 +621,10 @@ CATALOG: list[dict] = [
     {
         "id": MINICPMV47_128K_ID,
         "kind": "chat",
-        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16, seq131072, 4core 静态融合, Split-K FA, 4x/16x 视觉)",
+        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Split-K FA, 4x/16x 静态 SigLIP ViT)",
         # 35B-A3B MoE VLM (40L = 30 GDN + 10 FA, 256 experts top-8, SigLIP 4x/16x
-        # static ViT, zero-torch frontend, MYS-3460 + MYS-3463 14-window +256 headroom
-        # & 4-core Split-K Decode FA): 19.76 GiB load ION, 21.05 GiB 64K peak ION,
-        # 47.9 tok/s short decode, 29.5 tok/s 64K decode (2.02x vs v1), 803 tok/s
-        # 4K prefill, 12/12 NaN-poisoned 2K-64K NIAH.
+        # static ViT, native BF16 lm_head right_transpose=True + native BF16 CPU
+        # embedding `embed_bf16.bin`, Split-K FA, B in {1,2,4}, MYS-3520).
         "dfss": MINICPMV47_128K_PREFIX + MINICPMV47_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": MINICPMV47_128K_PREFIX + path, "install_as": path,
@@ -702,7 +696,7 @@ CATALOG: list[dict] = [
     {
         "id": WEMM_OMNI_3B_ID,
         "kind": "embedding",
-        "title": "WeMM-Embedding-Omni-3B 图文向量 (W8BF16 四核多桶融合, seq2048, MRL 2048 维)",
+        "title": "WeMM-Embedding-Omni-3B 图文向量 (原生 BF16 四核多桶融合, seq2048, MRL 2048 维)",
         "dfss": WEMM_OMNI_3B_PREFIX + WEMM_OMNI_3B_ARTIFACTS[0][0],
         "files": [
             {"dfss": WEMM_OMNI_3B_PREFIX + path, "install_as": path,
@@ -745,12 +739,12 @@ CATALOG: list[dict] = [
     {
         "id": "qwen3-asr-0.6b",
         "kind": "asr",
-        "title": "Qwen3-ASR-0.6B 语音转写 (四核多桶融合 BF16-enc/W8-dec, 5/10/20/30/38s)",
+        "title": "Qwen3-ASR-0.6B 语音转写 (四核多桶融合全原生 BF16, 5/10/20/30/38s)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-asr-0.6b_bf16_seq1024_bm1684x2_4core_static_20261103_120455.bmodel",
         "dflag": "cv84x6_llm_qwen3-asr-0.6b",
-        "md5": "0930285fda1d07093595bb05d2380104",
-        "size_bytes": 1389277184,
+        "md5": "f1c6e340d8b519fbc37e5036630600cb",
+        "size_bytes": 1908723712,
         "vision": False,
         "verified": True,
         "context": 512,
@@ -759,12 +753,12 @@ CATALOG: list[dict] = [
     {
         "id": "qwen3-asr-1.7b",
         "kind": "asr",
-        "title": "Qwen3-ASR-1.7B 语音转写 (四核多桶融合 W8-enc/W8-dec, 5/10/20/30/38s)",
+        "title": "Qwen3-ASR-1.7B 语音转写 (四核多桶融合全原生 BF16, 5/10/20/30/38s)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-asr-1.7b_bf16_seq1024_bm1684x2_4core_static_20261103_120829.bmodel",
         "dflag": "cv84x6_llm_qwen3-asr-1.7b",
-        "md5": "54968c937ee8116ccd3dfb9040b4abcd",
-        "size_bytes": 2972123136,
+        "md5": "18e0596677b1bf4373809c0cf5b4c870",
+        "size_bytes": 4736118784,
         "vision": False,
         "verified": True,
         "context": 512,
@@ -773,7 +767,7 @@ CATALOG: list[dict] = [
     {
         "id": FIRERED_ASR2_ID,
         "kind": "asr",
-        "title": "FireRedASR2-AED 语音转写 (bf16-enc/w8bf16-dec, 5/10/20/30s 多桶, 4core)",
+        "title": "FireRedASR2-AED 语音转写 (全原生 BF16, 5/10/20/30s 多桶, 4core)",
         "dfss": FIRERED_ASR2_PREFIX + FIRERED_ASR2_ARTIFACTS[0][0],
         "files": [
             {"dfss": FIRERED_ASR2_PREFIX + path, "install_as": path,
@@ -850,18 +844,17 @@ CATALOG: list[dict] = [
         "context": 736,
         "prefix_cache": False,
     },
-    # PaddleOCR-VL-1.8 (MYS-3483, replaces PaddleOCR-VL-1.5): 4-core static
-    # mixed-precision build (W8BF16 ViT/prefill + W4BF16 sym g64 decode & TPU
-    # ArgMax head, 3 vision buckets 448/560/784, 7 decode windows 512..2048).
-    # Maps ~1.93 GiB NPU memory; loaded and unloaded by hand like a chat model.
+    # PaddleOCR-VL-1.8 (MYS-3521, replaces mixed-precision build): 4-core static
+    # full native BF16 build (BF16 ViT/prefill/decode + BF16 right_transpose=True
+    # lm_head, 3 vision buckets 448/560/784, 7 decode windows 512..2048).
     {
         "id": "paddleocr-vl-1.8",
         "kind": "ocr_vl",
-        "title": "PaddleOCR-VL-1.8 文档识别 (四核混合精度 W8-ViT/PF + W4-Dec, seq2048, 视觉 448/560/784, 输出 OTSL)",
+        "title": "PaddleOCR-VL-1.8 文档识别 (四核全原生 BF16, seq2048, 视觉 448/560/784, 输出 OTSL)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "paddleocr-vl-1.8_w4bf16_seq2048_bm1684x2_4core_static.bmodel",
-        "md5": "0c33a29eae21ac990497011cbe8ede68",
-        "size_bytes": 1465069568,
+                "paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel",
+        "md5": "b75d18d5ccb720f5915e460c6b785808",
+        "size_bytes": 1948160000,
         "vision": True,
         "verified": True,
         "context": 2048,
@@ -890,15 +883,15 @@ CATALOG: list[dict] = [
     {
         "id": "valen-decision-1.5-0.8b",
         "kind": "decisions",
-        "title": "Valen-Decision-1.5-0.8B 决策模型 (四核静态多桶融合 MIXED W8/BF16, seq2048, 视觉 + 决策头)",
+        "title": "Valen-Decision-1.5-0.8B 决策模型 (四核静态多桶融合原生 BF16 + FP16→BF16 ViT, seq2048, 视觉 + 决策头)",
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
+                "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel",
         "files": [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_20261130_132748.bmodel",
-                "md5": "d322fef9d5de30b2047a05e402466b34",
-                "size_bytes": 1532760064,
+                        "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel",
+                "md5": "96403dd3cb7548c96a9f41c615e2e2b0",
+                "size_bytes": 1809981440,
                 # No ``dflag``: this build is not published behind a download
                 # tag, so the fixed address *is* the current file. An entry
                 # without tags is deliberately never offered "有新版本" -- see
@@ -922,8 +915,8 @@ CATALOG: list[dict] = [
         "required_files": list(REQUIRED_FILES["valen-decision-1.5-0.8b"]),
         # The sums of the three files above, so the disk check and the console's
         # "已下载 / 总计" bar mean what they mean elsewhere. This is *not* the
-        # model's device footprint: loading it takes ~1.92 GiB of NPU (MYS-3481).
-        "size_bytes": 1532760064 + 17927586 + 19989325,
+        # model's device footprint: loading it takes ~2.23 GiB of NPU (MYS-3521).
+        "size_bytes": 1809981440 + 17927586 + 19989325,
         "vision": True,
         "verified": True,
         "context": 2048,
@@ -1367,6 +1360,8 @@ BUNDLE_INTEGRITY_FILENAME = ".bundle_integrity_v1.json"
 _BUNDLE_INTEGRITY_VERSION = 1
 _INTEGRITY_SAMPLE_BYTES = 4096
 _KNOWN_FILE_MAGICS: dict[str, bytes] = {
+    "embed_bf16.bin": b"EMBF",
+    "ple_bf16.bin": b"PLEB",
     # Little-endian uint32 magic values written by pack_ple_w4 / pack_embed_w8 (qwen4_cpu_ops.hpp):
     # kPleW4Magic = 0x504C4534 ("PLE4" LE -> b"4ELP"), kEmbedW8Magic = 0x454D4238 ("EMB8" LE -> b"8BME")
     "ple_w4.bin": (0x504C4534).to_bytes(4, "little"),
@@ -1886,7 +1881,7 @@ async def ensure_dfss(
                 # Upgrading reported success but the option is still missing:
                 # an index serving an old wheel. Not fatal -- fall back.
                 _announce(on_line, (
-                    f"升级后的 dfss 仍不支持 --dflag；本次使用固定地址下载"))
+                    "升级后的 dfss 仍不支持 --dflag；本次使用固定地址下载"))
             return python
 
         message = (

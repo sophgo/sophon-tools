@@ -424,7 +424,7 @@ def test_minicpmv47_catalog_entry_and_required_files():
     assert len(files) == len(MINICPMV47_128K_ARTIFACTS) == 10
     install_paths = [f["install_as"] for f in files]
     assert entry["required_files"] == list(REQUIRED_FILES[MINICPMV47_128K_ID]) == install_paths
-    for req in ("embed_w8.bin", "model-manifest.json", "config/config.json", "config/tokenizer.json"):
+    for req in ("embed_bf16.bin", "model-manifest.json", "config/config.json", "config/tokenizer.json"):
         assert req in install_paths
     for f in files:
         assert f["dfss"].startswith(MINICPMV47_128K_PREFIX)

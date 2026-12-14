@@ -4,11 +4,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ..external_tables import embed_plan, safe_filename, table_path
 from ..qwen35.layout import fused4_networks as dense_networks
 
 
 def external_weight_files(manifest: dict, model_dir: Path) -> list[Path]:
-    return [model_dir / "embed_w8.bin", model_dir / "mtp_norm.bin"]
+    return [table_path(manifest, model_dir), model_dir / "mtp_norm.bin"]
+
+
+def qwen38_external_memory_plan(model_path: str | Path, avail_host_bytes: int | None = None) -> dict | None:
+    return embed_plan(model_path, volume_manifest, "CV_Q38F_EMBED_MEM", avail_host_bytes)
 
 
 def fused4_networks(config: dict, manifest: dict) -> set[str]:
@@ -34,8 +39,9 @@ def volume_manifest(model: str | Path) -> dict | None:
             or m.get('hidden_size') != 5120 or m.get('num_layers') != 64
             or m.get('decode_batches', []) not in ([], [2, 4])
             or m.get('mtp_seed_norm', 'mtp_norm.bin') != 'mtp_norm.bin'
-            or m.get('embed_file') != 'embed_w8.bin'
             or type(m.get('capacity')) is not int or not 0 < m['capacity'] <= 131072
             or m.get('network_count') != len(fused4_networks(cfg, m))):
         raise ValueError('Incompatible Qwen3.8-27B manifest')
+    if m.get("embed_file") is not None:
+        safe_filename(m["embed_file"])
     return m
