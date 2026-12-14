@@ -727,6 +727,38 @@ def test_export_is_ndjson_with_every_field_and_newest_first(client):
     assert "中文提问" in client.get("/api/inference-records-export").text
 
 
+async def test_concurrent_exports_reuse_one_db_worker_off_the_event_loop(app):
+    """Large pages must not accumulate in a different thread arena per reader."""
+    import httpx
+
+    log = app.state.inference_log
+    for i in range(201):
+        assert log.record({"id": str(i), "started_at": i + 1})
+
+    readers = set()
+
+    def observe_read(cursor, values):
+        readers.add(threading.current_thread())
+        return sqlite3.Row(cursor, values)
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        assert (await client.post("/api/login", json={"password": "admin"})).is_success
+        log._conn.row_factory = observe_read
+        responses = await asyncio.gather(*(
+            client.get("/api/inference-records-export") for _ in range(4)
+        ))
+        for response in responses:
+            assert response.status_code == 200
+            assert [json.loads(line)["id"] for line in response.text.splitlines()] == [
+                str(i) for i in range(200, -1, -1)
+            ]
+        assert threading.current_thread() not in readers
+        assert len(readers) == 1
+    assert not next(iter(readers)).is_alive()
+
+
 def test_clear_deletes_everything_and_reports_the_count(client, app):
     h = new_key(client)
     for i in range(4):

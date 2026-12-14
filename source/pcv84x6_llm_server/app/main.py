@@ -14,6 +14,7 @@ import contextlib
 import logging
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -216,7 +217,10 @@ def create_app(
         # one owner for its lifetime, on the same shutdown path that reaps the
         # workers it would otherwise try to reap.
         app.state.models.start_idle_sweeper()
-        yield
+        try:
+            yield
+        finally:
+            app.state.export_executor.shutdown()
         # Agents first: they are clients of this service, so stopping them
         # before the models keeps their shutdown from seeing a dead provider.
         await app.state.agents.shutdown()
@@ -270,6 +274,9 @@ def create_app(
         # rebind, but a move that fails before the switch never reaches it, and
         # the log must not stay silent for the rest of the process's life.
         resume_when=lambda: not app.state.storage.busy,
+    )
+    app.state.export_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="record-export"
     )
     app.state.sessions = AdminSessions.load_or_create(data_dir / "session.key")
     app.state.clients = {}

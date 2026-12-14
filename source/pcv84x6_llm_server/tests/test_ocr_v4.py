@@ -126,3 +126,19 @@ def test_multi_stage_weights_resident_on_load(tmp_path, monkeypatch):
     assert backend._rec_engine((320, 4)) is backend._rec_engine((1600, 16))
     asyncio.run(backend.close())
     assert events[2:] == ["close ppocrv6-medium-rec", "close det"]
+
+
+@pytest.mark.parametrize("winner", ["table", "text"])
+def test_vl_routes_one_crop_per_v4_table_text_query(winner):
+    from app.engine.ocr_v4 import regions
+
+    # The 10152 order sheet scored 0.827 for table and 0.537 for text
+    # on one decoder query. A separate text query must still be read.
+    boxes = np.array([[.5, .5, .1, .1, .9, .1, .9, .9, .1, .9],
+                      [.5, .9, .1, .45, .9, .45, .9, .55, .1, .55]])
+    logits = np.full((2, 25), -12.)
+    logits[0, 21:23] = [1.56, .148] if winner == "table" else [.148, 1.56]
+    logits[1, 22] = 3
+    layout = regions(boxes, logits, np.zeros((2, 2)), np.array([[0, 1], [0, 0]]), (100, 200))
+    routed = pp._vl_regions(np.zeros((100, 200, 3), np.uint8), layout)
+    assert [(r["order"], r["label"]) for r in routed] == [(0, winner), (1, "text")]
