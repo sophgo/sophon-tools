@@ -114,7 +114,7 @@ def test_the_bundle_declares_required_files_and_valid_digests(model_id):
     assert len(files) == len(expected) == 8
     install_paths = [f["install_as"] for f in files]
     assert entry["required_files"] == list(REQUIRED_FILES[model_id]) == install_paths
-    for required in ("embed_w8.bin", "model-manifest.json", "config/config.json", "config/tokenizer.json"):
+    for required in ("embed_bf16.bin", "model-manifest.json", "config/config.json", "config/tokenizer.json"):
         assert required in install_paths
     for f in files:
         assert f["dfss"].startswith(

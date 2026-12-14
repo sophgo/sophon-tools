@@ -411,9 +411,9 @@ def test_firered_asr2_catalog_entry_and_required_files(tmp_path: Path):
     assert entry["context"] == 3069
     assert FIRERED_ASR2_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/fireredasr2-aed/"
     assert FIRERED_ASR2_ARTIFACTS[0] == (
-        "fireredasr2-aed_bf16enc_w8bf16dec_buckets5-30s_bm1684x2_4core_static.bmodel",
-        2_005_950_464,
-        "0a051d9b7ae956942304ed6b0f100109",
+        "fireredasr2-aed_bf16_buckets5-30s_bm1684x2_4core_static.bmodel",
+        2_359_050_240,
+        "b37ff1db04563134a31d6fb159fbf974",
     )
     assert len(entry["files"]) == 5
     file_set = catalog_file_set(entry)

@@ -5,9 +5,11 @@
 //   GDN (L in 4..1024), tiled static Causal FA up to 128K, 18-IO 4x/2x/1x packed-scale A16MatMul MoE
 //   with async double-buffered CPU/TPU wave overlap + TPU row gather, and weight-free residual add.
 // - Static 4-core BF16 multi-bucket ViT (`minicpmv47_vit_16x` / `minicpmv47_vit_4x`, N <= 1280).
-// - CPU W8 grouped token embedding (`embed_w8.bin`) + Canvas 3D M-RoPE (`mrope_section=[11,11,10]`).
+// - CPU BF16/W8 token embedding + Canvas 3D M-RoPE (`mrope_section=[11,11,10]`).
 // - O10 multi-slot zero-copy ION sessions + Host-RAM prefix-cache snapshot/restore.
 
+#include "cv84x6_embed_table.h"
+#include "cv84x6_lm_head.h"
 #include "minicpmv47_fast_engine.h"
 #include "qwen4_cpu_ops.hpp"
 
@@ -44,10 +46,7 @@ namespace {
 
 using cv84x6::q4cpu::bf16_to_f32;
 using cv84x6::q4cpu::cpu_dsb_sy;
-using cv84x6::q4cpu::embed_unpack_row_bf16;
-using cv84x6::q4cpu::EmbedW8Header;
 using cv84x6::q4cpu::f32_to_bf16;
-using cv84x6::q4cpu::validate_embed_header;
 
 constexpr int kNumStages = 10;
 constexpr int kLinearPerStage = 3;
@@ -239,11 +238,7 @@ struct MiniCPMV47Engine {
   std::vector<std::pair<int, int>> vit_4x_buckets;   // (patches, stage_idx), sorted asc
   int vit_max_patches = 0;
 
-  // CPU W8 token embedding (`embed_w8.bin`)
-  EmbedW8Header embed_hdr{};
-  void* embed_host_mmap = nullptr;
-  size_t embed_host_mmap_size = 0;
-  const uint8_t* embed_data = nullptr;
+  cv84x6::EmbedTable embed;
   CanvasMRopeCpu mrope{};
 
   // Expert coeff_mem addresses (resolved once at open from shift_head/stage/tail)
@@ -584,10 +579,7 @@ struct MiniCPMV47Engine {
   ~MiniCPMV47Engine() {
     moe_launcher.shutdown();
     pool.shutdown();
-    if (embed_host_mmap && embed_host_mmap != MAP_FAILED) {
-      ::munmap(embed_host_mmap, embed_host_mmap_size);
-      embed_host_mmap = nullptr;
-    }
+    embed.close();
     auto it0 = slots.find(active_slot_id);
     if (it0 != slots.end()) {
       swap_slot_with_active(*it0->second);
@@ -1016,48 +1008,6 @@ struct MiniCPMV47Engine {
     return true;
   }
 
-  // --- CPU W8 embedding loader ---
-  bool load_embed_w8(const std::string& path) {
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-      std::fprintf(stderr, "[mc47] failed to open %s\n", path.c_str());
-      return false;
-    }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(EmbedW8Header))) {
-      ::close(fd);
-      return false;
-    }
-    const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
-    EmbedW8Header hdr{};
-    if (::pread(fd, &hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) {
-      ::close(fd);
-      return false;
-    }
-    if (hdr.hidden_size != kHidden || hdr.vocab_size == 0 || hdr.vocab_size > kPaddedVocab ||
-        !validate_embed_header(hdr, fbytes, hdr.vocab_size, kHidden)) {
-      std::fprintf(stderr, "[mc47] invalid embed_w8 header in %s (vocab=%u hidden=%u)\n",
-                   path.c_str(), hdr.vocab_size, hdr.hidden_size);
-      ::close(fd);
-      return false;
-    }
-    void* mp = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (mp == MAP_FAILED) return false;
-    ::madvise(mp, static_cast<size_t>(fbytes), MADV_WILLNEED);
-    embed_hdr = hdr;
-    embed_host_mmap = mp;
-    embed_host_mmap_size = static_cast<size_t>(fbytes);
-    embed_data = static_cast<const uint8_t*>(mp) + hdr.data_offset;
-    vocab_size = static_cast<int>(hdr.vocab_size);
-    return true;
-  }
-
-  inline void lookup_embed_bf16(int32_t tok, uint16_t* dst_2048) const {
-    const uint8_t* row = embed_data + static_cast<size_t>(tok) * embed_hdr.row_stride;
-    embed_unpack_row_bf16(row, kHidden, dst_2048);
-  }
-
   // --- Pre-interleaved W4BF16 expert scales (0x4100, scale) for 18-IO 4x MoE ---
   bool init_packed_expert_scales() {
     if (!has_batched_pf || !exp_mlp_packed_scales) return true;
@@ -1385,7 +1335,7 @@ struct MiniCPMV47Engine {
     if (img_embed_opt) {
       for (int h = 0; h < kHidden; ++h) x_dst[h] = f32_to_bf16(img_embed_opt[h]);
     } else {
-      lookup_embed_bf16(tok, x_dst);
+      embed.lookup_bf16(tok, x_dst);
     }
 
     // 2) Compute M-RoPE cos/sin [1, 1, 1, 64] BF16
@@ -1642,7 +1592,7 @@ struct MiniCPMV47Engine {
       if (st[i] < 0) return false;
       win[i] = stage_wins[0][st[i]];
       if (!ensure_kv_capacity_and_zero(win[i])) return false;
-      lookup_embed_bf16(tokens[i], static_cast<uint16_t*>(pf_x_vaddr[0])+i*kHidden);
+      embed.lookup_bf16(tokens[i], static_cast<uint16_t*>(pf_x_vaddr[0])+i*kHidden);
       mrope.compute_1d(max_pos+1, static_cast<uint16_t*>(pf_cos_vaddr)+i*kRopeDim,
                         static_cast<uint16_t*>(pf_sin_vaddr)+i*kRopeDim);
       auto mask = masks.data() + i*max_stage_win;
@@ -2771,7 +2721,7 @@ struct MiniCPMV47Engine {
         const float* src_e = image_embeds_f32 + size_t(img_r) * kHidden;
         for (int h = 0; h < kHidden; ++h) row[h] = f32_to_bf16(src_e[h]);
       } else {
-        lookup_embed_bf16(token_ids[gi], row);
+        embed.lookup_bf16(token_ids[gi], row);
       }
       if (pos3_opt) {
         const int32_t pt = pos3_opt[0 * total_count + gi];
@@ -2843,7 +2793,7 @@ struct MiniCPMV47Engine {
               const int32_t* img_row_idx_opt,
               const float* image_embeds_f32, int num_image_rows,
               int* out_next, float* out_logits) {
-    if (failed || !token_ids || count <= 0 || length + count > capacity) return false;
+    if (failed || !token_ids || count <= 0 || count > capacity - length) return false;
     for (int i = 0; i < count; ++i) {
       if (token_ids[i] < 0 || token_ids[i] >= vocab_size) return false;
       if (img_row_idx_opt) {
@@ -3218,9 +3168,12 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     return net_names.count(name) ? bmrt_get_network_info(e->rt, name.c_str()) : nullptr;
   };
 
-  // 1) Load CPU W8 embedding table (`embed_w8.bin` beside bmodel)
-  const std::string emb_path = dir_of_path(bmodel_path) + "/embed_w8.bin";
-  if (!e->load_embed_w8(emb_path)) return nullptr;
+  const auto emb_path = cv84x6::table_path(dir_of_path(bmodel_path));
+  if (!e->embed.load(emb_path, e->dev, kPaddedVocab, kHidden, std::getenv("CV_MC47_EMBED_MEM"), true)) {
+    std::fprintf(stderr, "[mc47] cannot load embedding table: %s\n", emb_path.c_str());
+    return nullptr;
+  }
+  e->vocab_size = e->embed.vocab_size();
 
   // 2) Required Decode shifted networks + LM head
   e->shift_head_net = req_net("minicpmv47_shift_head");
@@ -3231,7 +3184,9 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       !e->lm_head_net || e->lm_head_net->stage_num < 1) {
     return nullptr;
   }
+  if (!cv84x6::valid_lm_head(e->lm_head_net, 1, kHidden, 0, true)) return nullptr;
   e->lm_chunk = e->lm_head_net->stages[0].output_shapes[0].dims[1];
+  if (e->lm_chunk > kLmChunk || e->vocab_size > kLmChunks * e->lm_chunk) return nullptr;
   e->use_lm_argmax = (e->lm_head_net->output_num >= kLmChunks + 2);
 
   for (int s = 0; s < kNumStages - 1; ++s) {

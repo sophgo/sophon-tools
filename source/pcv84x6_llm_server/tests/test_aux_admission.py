@@ -125,3 +125,25 @@ async def test_rerank_also_runs_its_pairs_as_one_request():
     logits, counts = await r.rerank("q", ["d1", "d2", "d3"])
     assert logits == [0.5, 0.5, 0.5] and counts == [3, 3, 3]
     assert r._engine.calls == ["q", "q", "q"]
+
+
+async def test_cancelled_ocr_call_keeps_gate_until_thread_returns():
+    gate = ab._Serialised(2)
+    started, release = threading.Event(), threading.Event()
+
+    def blocking():
+        started.set()
+        release.wait(5)
+
+    job = asyncio.create_task(gate.run(blocking))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        job.cancel()
+        await asyncio.sleep(0)
+        assert gate.lock.locked() and gate.active == 1
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+    assert gate.active == 0 and not gate.lock.locked()
+    assert await gate.run(lambda: 42) == 42

@@ -14,9 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-import io
 import os
-import threading
 from typing import Sequence
 
 from .base import EngineBackend, Session, Token

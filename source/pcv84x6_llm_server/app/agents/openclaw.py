@@ -54,7 +54,6 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shutil
 import tarfile
 from pathlib import Path

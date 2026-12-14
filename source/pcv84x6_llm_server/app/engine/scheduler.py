@@ -35,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 import collections
+import logging
 import os
 import time
 from dataclasses import dataclass, field
@@ -339,11 +340,10 @@ class Scheduler:
             except (asyncio.CancelledError, Exception):
                 pass
             self._task = None
-        for req in list(self._active) + list(self._pending.values()):
-            if req.session is not None:
-                await req.session.close()
-        self._active.clear()
-        self._pending.clear()
+        # _pending includes both active and queued requests. Complete each
+        # exactly once so worker waiters are released even on shutdown.
+        for req in list(self._pending.values()):
+            await self._finish(req, "cancelled")
         self._queue.clear()
 
     # -- public API -----------------------------------------------------
@@ -1004,36 +1004,14 @@ class Scheduler:
         if reason == "cancelled":
             self.cancelled_requests += 1
         if req.session is not None:
-            drain = getattr(req.session, "drain_prefetch", None)
-            if drain is not None:
-                await drain()
-            # Cache the KV of the *prompt* so the next request with the same
-            # prefix skips it. Only worth it if the prompt was long enough.
-            # Only store KV when the backend can prove restore reproduces the
-            # straight run. An unverified snapshot would make a later request
-            # resume from state that never produced this answer.
-            cacheable = getattr(self.backend, "kv_snapshots_verified", True)
-            # Backends that snapshot during prefill have already done so; at
-            # this point their state covers the generated tokens too.
-            if hasattr(self.backend, "snapshot_points") and not getattr(self.backend, "cache_prompt_logits", False):
-                cacheable = False
-            # A longer, one-turn key would immediately evict the shared
-            # prefix when this request has already used the entire cache.
-            if (req.snap_points and req.snap_points[0] < req.prompt_len
-                    and len(req.snap_points) >= self.prefix_cache.max_entries):
-                cacheable = False
-            key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
-            cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)
-            if cacheable and reason != "error" and not (self._batch and reason == "cancelled") and len(key) >= 8 \
-                    and req.cached_tokens < len(key) \
-                    and self._cache_room_for(len(key)):
-                try:
-                    # The snapshot must cover exactly the tokens hashed by the cache.
-                    snap = await req.session.snapshot(len(key))
-                    self.prefix_cache.put(key, snap)
-                except Exception:
-                    pass
-            await req.session.close()
+            try:
+                await self._drain_and_cache(req, reason)
+            except Exception:
+                logging.exception("Could not drain or cache request %s", req.req_id)
+            try:
+                await req.session.close()
+            except Exception:
+                logging.exception("Could not close request %s", req.req_id)
             req.session = None
         if req in self._active:
             self._active.remove(req)
@@ -1041,6 +1019,39 @@ class Scheduler:
         req.state = "done" if reason != "error" else "error"
         if req.done_event is not None:
             req.done_event.set()
+
+    async def _drain_and_cache(self, req: Request, reason: str) -> None:
+        drain = getattr(req.session, "drain_prefetch", None)
+        if drain is not None:
+            await drain()
+        if self._shutdown:
+            return
+        # Cache the KV of the *prompt* so the next request with the same
+        # prefix skips it. Only worth it if the prompt was long enough.
+        # Only store KV when the backend can prove restore reproduces the
+        # straight run. An unverified snapshot would make a later request
+        # resume from state that never produced this answer.
+        cacheable = getattr(self.backend, "kv_snapshots_verified", True)
+        # Backends that snapshot during prefill have already done so; at
+        # this point their state covers the generated tokens too.
+        if hasattr(self.backend, "snapshot_points") and not getattr(self.backend, "cache_prompt_logits", False):
+            cacheable = False
+        # A longer, one-turn key would immediately evict the shared
+        # prefix when this request has already used the entire cache.
+        if (req.snap_points and req.snap_points[0] < req.prompt_len
+                and len(req.snap_points) >= self.prefix_cache.max_entries):
+            cacheable = False
+        key = getattr(req.session, "consumed_tokens", req.prompt_tokens)
+        cacheable = cacheable and getattr(req.prompt_tokens, "cacheable", True)
+        if cacheable and reason != "error" and not (self._batch and reason == "cancelled") and len(key) >= 8 \
+                and req.cached_tokens < len(key) \
+                and self._cache_room_for(len(key)):
+            try:
+                # The snapshot must cover exactly the tokens hashed by the cache.
+                snap = await req.session.snapshot(len(key))
+                self.prefix_cache.put(key, snap)
+            except Exception:
+                pass
 
     # -- helpers used by the worker --------------------------------------
     def enqueue(

@@ -168,6 +168,23 @@ def bmodel_info(path: str | Path) -> dict | None:
     return {"device_bytes": device, "host_bytes": host, "regions": regions}
 
 
+def external_memory_plan(info, model_path, avail_host_bytes=None):
+    """Use the same sidecars for host admission and device memory limits."""
+    if getattr(info, "qwen4_volume", False):
+        from ..engine.qwen4.layout import qwen4_external_memory_plan as plan
+    elif getattr(info, "qwen35_volume", False):
+        from ..engine.qwen35.layout import qwen35_external_memory_plan as plan
+    elif getattr(info, "qwen36_volume", False):
+        from ..engine.qwen36.layout import qwen36_external_memory_plan as plan
+    elif getattr(info, "qwen38_volume", False):
+        from ..engine.qwen38.layout import qwen38_external_memory_plan as plan
+    elif getattr(info, "minicpmv47_volume", False):
+        from ..engine.minicpmv47.layout import minicpmv47_external_memory_plan as plan
+    else:
+        return None
+    return plan(model_path, avail_host_bytes)
+
+
 def estimate_static_bytes(info) -> int:
     """A pre-load estimate of ``info``'s static device footprint, in bytes.
 
@@ -240,14 +257,10 @@ def estimate_static_bytes(info) -> int:
             except OSError:
                 pass
     base = measured + files if measured_any else files
-    # Qwen4 CPU-PLE volumes place ple_w4.bin / embed_w8.bin in Host RAM by default (0 extra ION);
-    # only when CV_Q4F_PLE_MEM=ion (or auto falling back to ion) do they also consume ION heap.
-    if getattr(info, "qwen4_volume", False) and paths:
-        from ..engine.qwen4.layout import qwen4_external_memory_plan
-
-        plan = qwen4_external_memory_plan(paths[0])
-        if plan and plan["ion_extra_bytes"] > 0:
-            base += int(plan["ion_extra_bytes"])
+    if paths:
+        plan = external_memory_plan(info, paths[0])
+        if plan:
+            base += plan["ion_extra_bytes"]
     # Batched 12-stage PP-OCRv6 rec (3 widths x 4 batches, 4-core) allocates its
     # largest batch=16 shared compute workspace at worker load (~2.20-2.31 GiB
     # measured on EVB vs ~457 MiB reported by bmrt_get_bmodel_info). Reserve the

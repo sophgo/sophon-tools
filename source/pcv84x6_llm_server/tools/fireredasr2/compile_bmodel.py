@@ -121,7 +121,7 @@ def main() -> None:
         help="Encoder quantization mode (BF16 recommended on bm1684x2; W8BF16 A16MatMul with M>=128 produces NaN on tpu-mlir 1.30.2)",
     )
     parser.add_argument("--cross-kv-quantize", default="BF16")
-    parser.add_argument("--dec-quantize", default="W8BF16")
+    parser.add_argument("--dec-quantize", default="BF16")
     parser.add_argument("--q-group-size", type=int, default=64)
     parser.add_argument("--jobs", type=int, default=4, help="Parallel compile workers (cap <= 6)")
     parser.add_argument("--skip-existing", action="store_true")

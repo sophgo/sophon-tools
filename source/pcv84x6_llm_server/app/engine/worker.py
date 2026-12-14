@@ -57,7 +57,6 @@ import logging
 import os
 import signal
 import sys
-import time
 
 from .aux_backend import AuxBusy, AuxRequestError
 from .base import GenerateParams

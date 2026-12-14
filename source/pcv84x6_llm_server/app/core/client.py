@@ -7,7 +7,6 @@ import contextlib
 import json
 import secrets
 import socket
-import time
 from dataclasses import dataclass
 from typing import AsyncIterator
 

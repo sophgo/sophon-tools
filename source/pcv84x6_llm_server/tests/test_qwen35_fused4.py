@@ -474,3 +474,19 @@ def test_cached_prompts_join_first_decode_batch():
             await backend.close()
 
     asyncio.run(exercise())
+
+
+def test_native_ion_estimate_includes_external_table(tmp_path, monkeypatch):
+    from app.core.mem_limit import estimate_static_bytes
+
+    bmodel = _populate_volume(tmp_path, with_embed=False)
+    path = bmodel.parent / "model-manifest.json"
+    data = dict(json.loads(path.read_text()), embed_layout="cpu_bf16", embed_file="embed_bf16.bin")
+    path.write_text(json.dumps(data))
+    (bmodel.parent / "embed_bf16.bin").write_bytes(bytes(8192))
+    info, = discover_models(tmp_path)
+    assert info.has_config
+    monkeypatch.setenv("CV_Q35F_EMBED_MEM", "mmap")
+    baseline = estimate_static_bytes(info)
+    monkeypatch.setenv("CV_Q35F_EMBED_MEM", "ion")
+    assert estimate_static_bytes(info) == baseline + 8192

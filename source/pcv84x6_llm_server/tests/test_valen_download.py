@@ -39,8 +39,7 @@ from app.core.models import discover_models
 from app.main import create_app
 
 MODEL_ID = "valen-decision-1.5-0.8b"
-BMODEL = ("valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_dynamic_"
-          "20261130_132748.bmodel")
+BMODEL = "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel"
 
 
 # ---------------------------------------------------------------------------
@@ -161,14 +160,14 @@ def test_the_sizes_and_addresses_are_the_verified_ones(client):
     row = {r["id"]: r for r in client.get("/api/catalog").json()["models"]}[MODEL_ID]
     files = {Path(f["dfss"]).name: f for f in row["files"]}
     assert set(files) == {BMODEL, "heads.npz", "tokenizer.json"}
-    assert files[BMODEL]["md5"] == "d322fef9d5de30b2047a05e402466b34"
-    assert files[BMODEL]["size_bytes"] == 1532760064
+    assert files[BMODEL]["md5"] == "96403dd3cb7548c96a9f41c615e2e2b0"
+    assert files[BMODEL]["size_bytes"] == 1809981440
     assert files["heads.npz"]["md5"] == "cf93a8b3f10b91f5a31321282bfc4149"
     assert files["heads.npz"]["size_bytes"] == 17927586
     assert files["tokenizer.json"]["md5"] == "4010c9c068169f29bca5d89c5d8e967c"
     assert files["tokenizer.json"]["size_bytes"] == 19989325
     # The whole set, which is what the disk check and the progress bar use.
-    assert row["size_bytes"] == 1532760064 + 17927586 + 19989325
+    assert row["size_bytes"] == 1809981440 + 17927586 + 19989325
     for item in row["files"]:
         assert item["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
 

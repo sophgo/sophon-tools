@@ -56,6 +56,11 @@ def test_batch_inventory_and_discovery(tmp_path):
     (folder / "mtp_norm.bin").touch()
     info, = discover_models(tmp_path)
     assert info.has_config and info.supports_vision and not info.supports_sampling
+    (folder / "model-manifest.json").write_text(json.dumps(dict(m, embed_file="embed_bf16.bin")))
+    assert not discover_models(tmp_path)[0].has_config
+    (folder / "embed_bf16.bin").touch()
+    assert discover_models(tmp_path)[0].has_config
+    (folder / "model-manifest.json").write_text(json.dumps(m))
     assert info.context_length == 131072
 
 

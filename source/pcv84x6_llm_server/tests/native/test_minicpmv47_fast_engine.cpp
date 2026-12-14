@@ -4,6 +4,7 @@
 // 16x/4x ViT row-by-row padding & masks, lazy KV growth + NaN immunity, multi-slot
 // concurrent sessions, Host-RAM snapshot/restore, and zero ION leaks.
 
+#include "bf16_fixture.h"
 #include "fake_bm.h"
 #include "minicpmv47_fast_engine.h"
 #include "qwen4_cpu_ops.hpp"
@@ -384,6 +385,9 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
       dev_write_any(outs[4].device_mem.u.device.device_addr, vals, sizeof(vals));
       dev_write_any(outs[5].device_mem.u.device.device_addr, idxs, sizeof(idxs));
       // Also write logit[77] = 15.0 in chunk 0 for full-logits path verification
+      // The fake writes address-dependent words before this hook. Define all logits.
+      std::vector<uint16_t> zeros(62080, 0);
+      for (int c = 0; c < 4; ++c) dev_write_any(outs[c].device_mem.u.device.device_addr, zeros.data(), zeros.size() * 2);
       uint16_t high = f32_to_bf16(15.0f);
       dev_write_any(outs[0].device_mem.u.device.device_addr + 77u * 2u, &high, 2);
     } else if (std::strcmp(name, "minicpmv47_pf_L0_mid") == 0 ||
@@ -440,6 +444,7 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
     ++decode_burst_launches;
   };
 
+  check_bf16_open(dir, 4096, 2048, [&] { return cv_mc47_open(bm_path.c_str(), 0, 248044, 4096); }, cv_mc47_close);
   void* h = cv_mc47_open(bm_path.c_str(), 0, 248044, 4096);
   CHECK(h != nullptr, "cv_mc47_open succeeds on 101-net fixture");
   if (!h) return;
@@ -464,6 +469,9 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
   CHECK(cv_mc47_length(h) == 1 && cv_mc47_max_pos(h) == 0, "length=1, max_pos=0 after 1st decode");
   CHECK(kv_nan_free_checked, "KV NaN-free tail check executed");
 
+  CHECK(!cv_mc47_append(h, &tok0, INT32_MAX, nullptr, nullptr, nullptr, 0, &next_tok, nullptr),
+        "reject overflowing context length");
+
   // 2) Full logits path returns vocab_size logits and ignores padded tail
   std::vector<float> logits(4096, 0.0f);
   CHECK(cv_mc47_append(h, &tok0, 1, nullptr, nullptr, nullptr, 0, &next_tok, logits.data()),
@@ -475,9 +483,9 @@ void test_full_engine_lifecycle_decode_prefill_vit_slots_snapshot() {
     const int vp16 = 160;
     std::vector<float> pix(size_t(3 * 14) * size_t(vp16 * 14), 0.0f);
     for (int r = 0; r < 14; ++r) {
-      std::fill(&pix[size_t(0 * 14 + r) * (vp16 * 14)], &pix[size_t(0 * 14 + r + 1) * (vp16 * 14)], 1.0f);
-      std::fill(&pix[size_t(1 * 14 + r) * (vp16 * 14)], &pix[size_t(1 * 14 + r + 1) * (vp16 * 14)], 2.0f);
-      std::fill(&pix[size_t(2 * 14 + r) * (vp16 * 14)], &pix[size_t(2 * 14 + r + 1) * (vp16 * 14)], 3.0f);
+      std::fill(pix.data() + size_t(0 * 14 + r) * (vp16 * 14), pix.data() + size_t(0 * 14 + r + 1) * (vp16 * 14), 1.0f);
+      std::fill(pix.data() + size_t(1 * 14 + r) * (vp16 * 14), pix.data() + size_t(1 * 14 + r + 1) * (vp16 * 14), 2.0f);
+      std::fill(pix.data() + size_t(2 * 14 + r) * (vp16 * 14), pix.data() + size_t(2 * 14 + r + 1) * (vp16 * 14), 3.0f);
     }
     std::vector<int32_t> pos(vp16, 0), reo(vp16 / 4, 0), win(vp16, 0);
     for (int i = 0; i < vp16; ++i) win[i] = i;

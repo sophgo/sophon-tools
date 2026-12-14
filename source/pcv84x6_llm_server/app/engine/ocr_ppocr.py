@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
-from .aux_backend import AuxBusy, AuxRequestError, _Serialised
+from .aux_backend import AuxRequestError, _Serialised
 from .aux_native import AuxNativeError, NetEngine
 
 logger = logging.getLogger(__name__)

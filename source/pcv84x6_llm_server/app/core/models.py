@@ -3280,59 +3280,19 @@ class ModelManager:
         if self.backend_kind == "native":
             avail = mem_available_bytes()
             host_need = MIN_FREE_FOR_WORKER
-            q4_plan = None
-            if info.qwen4_volume and info.bmodel_files:
-                from ..engine.qwen4.layout import qwen4_external_memory_plan
-                q4_plan = qwen4_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
-                if q4_plan is not None:
-                    host_need += int(q4_plan["host_bytes"])
-                    logger.info(
-                        "Qwen4 CPU-PLE admission %s: ple_mem=%s est_ion=%.1f MiB "
-                        "host_weights=%.1f MiB avail_host=%s",
-                        model_id,
-                        q4_plan["mode"],
-                        self.static_bytes(info) / 2**20,
-                        q4_plan["host_bytes"] / 2**20,
-                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
-                    )
-            elif info.qwen35_volume and info.bmodel_files:
-                from ..engine.qwen35.layout import qwen35_external_memory_plan
-                q35_plan = qwen35_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
-                if q35_plan is not None:
-                    host_need += int(q35_plan["host_bytes"])
-                    logger.info(
-                        "Qwen3.5 fused4 admission %s: embed_mem=%s est_ion=%.1f MiB "
-                        "host_weights=%.1f MiB avail_host=%s",
-                        model_id,
-                        q35_plan["mode"],
-                        self.static_bytes(info) / 2**20,
-                        q35_plan["host_bytes"] / 2**20,
-                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
-                    )
-            elif info.qwen36_volume and info.bmodel_files:
-                from ..engine.qwen36.layout import qwen36_external_memory_plan
-                q36_plan = qwen36_external_memory_plan(Path(info.path) / info.bmodel_files[0], avail_host_bytes=avail)
-                if q36_plan is not None:
-                    host_need += int(q36_plan["host_bytes"])
-                    logger.info(
-                        "Qwen3.6 MoE fused4 admission %s: embed_mem=%s est_ion=%.1f MiB "
-                        "host_weights=%.1f MiB avail_host=%s",
-                        model_id,
-                        q36_plan["mode"],
-                        self.static_bytes(info) / 2**20,
-                        q36_plan["host_bytes"] / 2**20,
-                        f"{avail / 2**20:.1f} MiB" if avail is not None else "unknown",
-                    )
-            elif info.minicpmv47_volume and info.bmodel_files:
-                from ..engine.minicpmv47.layout import minicpmv47_external_memory_plan
-                mc47_plan = minicpmv47_external_memory_plan(Path(info.path) / info.bmodel_files[0])
-                if mc47_plan is not None:
-                    host_need += int(mc47_plan["host_bytes"])
+            from .mem_limit import external_memory_plan
+            plan = None
+            if info.bmodel_files:
+                plan = external_memory_plan(info, Path(info.path) / info.bmodel_files[0], avail)
+            if plan:
+                host_need += plan["host_bytes"]
+                logger.info("External weights admission %s: mode=%s host=%.1f MiB extra ION=%.1f MiB",
+                            model_id, plan["mode"], plan["host_bytes"] / 2**20, plan["ion_extra_bytes"] / 2**20)
             if avail is not None and avail < host_need:
                 extra_msg = ""
-                if q4_plan and q4_plan["host_bytes"] > 0:
+                if info.qwen4_volume and plan and plan["host_bytes"] > 0:
                     extra_msg = (
-                        f"（含 CPU PLE/Embedding 权重 {q4_plan['host_bytes'] >> 20} MB，"
+                        f"（含 CPU PLE/Embedding 权重 {plan['host_bytes'] >> 20} MB，"
                         "或设置 CV_Q4F_PLE_MEM=ion 改走 ION 映射）"
                     )
                 raise SystemMemoryError(

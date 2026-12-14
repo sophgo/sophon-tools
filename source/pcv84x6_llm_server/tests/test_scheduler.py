@@ -493,3 +493,41 @@ async def test_small_cache_keeps_system_prefix_across_turns(entries):
             assert len(cache) <= entries
     finally:
         await sched.stop()
+
+
+async def test_shutdown_closes_active_once_and_unblocks_all_waiters():
+    sched = Scheduler(MockBackend("m"), max_concurrent=1)
+    active, queued = [sched.enqueue(name, [1], params(), None) for name in ("a", "b")]
+    sched._admit()
+    closed = []
+
+    class Session:
+        async def close(self):
+            closed.append(1)
+            raise RuntimeError("close failed")
+
+    active.session = Session()
+    await sched.stop()
+    assert len(closed) == 1
+    for req in (active, queued):
+        assert req.done_event.is_set() and req.finish_reason == "cancelled"
+        assert not sched.cancel(req.req_id)
+
+
+async def test_failed_prefetch_drain_closes_session_and_releases_slot():
+    sched = Scheduler(MockBackend("m"), max_concurrent=1)
+    req = sched.enqueue("a", [1], params(), None)
+    sched._admit()
+    closed = []
+
+    class Session:
+        async def drain_prefetch(self):
+            raise RuntimeError("drain failed")
+
+        async def close(self):
+            closed.append(1)
+
+    req.session = Session()
+    await sched._finish(req, "cancelled")
+    assert req.done_event.is_set() and closed == [1]
+    assert not sched.cancel("a") and not sched._active

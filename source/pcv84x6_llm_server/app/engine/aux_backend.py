@@ -108,10 +108,7 @@ class _Serialised:
 
     async def step(self, fn, *args):
         """One NPU call under the lock; the caller owns admission."""
-        async with self._lock:
-            # The NPU call is blocking C++; keep the event loop free so the
-            # health/stats ops still answer while a request runs.
-            return await asyncio.to_thread(fn, *args)
+        return await _run_uninterruptible(self, fn, *args)
 
 
 async def _run_uninterruptible(gate: _Serialised, fn, *args):
@@ -135,9 +132,9 @@ async def _run_uninterruptible(gate: _Serialised, fn, *args):
     # Interruptible: a request cancelled while still queued never had a segment
     # in flight, so it leaves here without running one.
     await lock.acquire()
-    task = asyncio.create_task(asyncio.to_thread(fn, *args))
     cancelled = False
     try:
+        task = asyncio.create_task(asyncio.to_thread(fn, *args))
         while not task.done():
             try:
                 await asyncio.wait([task])
@@ -178,8 +175,7 @@ async def _run_whole(gate: _Serialised, fn, *args):
     first out instead of interleaving per text, and a cancelled caller cannot
     release the engine while its batch is still on the NPU.
     """
-    async with gate.slot():
-        return await _run_uninterruptible(gate, fn, *args)
+    return await gate.run(fn, *args)
 
 
 class AuxEmbedBackend:

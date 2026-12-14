@@ -27,6 +27,10 @@
 namespace cv84x6 {
 namespace q4cpu {
 
+// PLEB v1 keeps the 256-byte hash descriptor (including per-head row
+// offsets) and stores unmodified little-endian BF16[128] rows at byte 256.
+constexpr uint32_t kPleBf16Magic = 0x42454c50u;
+constexpr uint32_t kPleBf16RowStride = 256u;
 constexpr uint32_t kPleW4Magic = 0x504C4534u;  // "PLE4"
 constexpr uint32_t kPleW4Version = 1u;
 constexpr uint32_t kPleW4HeaderBytes = 256u;
@@ -112,10 +116,12 @@ inline float fp16_to_f32(uint16_t h) {
 }
 
 inline bool validate_ple_header(const PleW4Header& hdr, uint64_t file_bytes) {
-  if (hdr.magic != kPleW4Magic || hdr.version != kPleW4Version) return false;
-  if (hdr.num_heads == 0 || hdr.num_heads > kPleMaxHeads || (hdr.num_heads & 1u) != 0) return false;
-  if (hdr.head_dim != kPleHeadDim || hdr.row_stride != kPleW4RowStride) return false;
-  if (hdr.data_offset < kPleW4HeaderBytes) return false;
+  if (hdr.version != 1 || hdr.num_heads != kPleMaxHeads || hdr.head_dim != kPleHeadDim ||
+      hdr.total_rows > UINT32_MAX) return false;
+  if (hdr.magic == kPleBf16Magic) {
+    if (hdr.row_stride != kPleBf16RowStride || hdr.data_offset != sizeof(hdr)) return false;
+  } else if (hdr.magic != kPleW4Magic || hdr.row_stride != kPleW4RowStride ||
+             hdr.data_offset < kPleW4HeaderBytes) return false;
   if (hdr.total_rows == 0 || file_bytes < hdr.data_offset) return false;
   if (hdr.total_rows > (file_bytes - hdr.data_offset) / hdr.row_stride) return false;
   if (file_bytes != hdr.data_offset + hdr.total_rows * hdr.row_stride) return false;
@@ -214,6 +220,11 @@ inline void ple_unpack_row_bf16(const uint8_t* row_66b, uint16_t* dst_128_bf16) 
 #endif
 }
 
+inline void ple_unpack_row_bf16(const PleW4Header& hdr, const uint8_t* row, uint16_t* dst) {
+  if (hdr.magic == kPleBf16Magic) std::memcpy(dst, row, kPleBf16RowStride);
+  else ple_unpack_row_bf16(row, dst);
+}
+
 // Lookup 16 PLE heads for one token window and unpack to 2048 BF16 values.
 inline void ple_lookup_token_bf16(const PleW4Header& hdr, const uint8_t* const head_ptrs[kPleMaxHeads],
                                   int32_t tok, int32_t prev, int32_t older, uint16_t* dst_2048_bf16) {
@@ -228,7 +239,7 @@ inline void ple_lookup_token_bf16(const PleW4Header& hdr, const uint8_t* const h
 #endif
   }
   for (uint32_t h = 0; h < hdr.num_heads; ++h) {
-    ple_unpack_row_bf16(ptrs[h], dst_2048_bf16 + h * kPleHeadDim);
+    ple_unpack_row_bf16(hdr, ptrs[h], dst_2048_bf16 + h * kPleHeadDim);
   }
 }
 
@@ -260,7 +271,6 @@ inline uint64_t compute_ple_header_hash(const PleW4Header& hdr) {
 
 constexpr uint32_t kPleHotCacheMagic = 0x43484C50u;  // "PLHC"
 constexpr uint32_t kPleHotCacheVersion = 1u;
-constexpr uint32_t kPleHotRecordBytes = 4u + kPleW4RowStride;  // 70 bytes: uint32_t global_row + 66B row
 
 struct PleHotCacheHeader {
   uint32_t magic;
@@ -276,7 +286,7 @@ struct PleHotCacheHeader {
 };
 static_assert(sizeof(PleHotCacheHeader) == 64, "PleHotCacheHeader must be 64 bytes");
 
-// Thread-safe Bigram-prioritized compact 8-way set-associative Clock-LRU row cache for 66B PLE W4 rows.
+// Thread-safe Bigram-prioritized compact 8-way set-associative Clock-LRU row cache for W4 or BF16 PLE rows.
 // Storage overhead: 36B metadata + 8*66B data = 564B per set => 70.5 B/row (~15.23M rows/GiB, ~30.46M rows/2GiB).
 // Splits capacity into a protected Bigram partition (heads 0..7, default 60%) and a Trigram partition (heads 8..15, 40%)
 // so cold Trigram bursts cannot evict high-reuse Bigram rows.
@@ -464,9 +474,10 @@ class PleRowCache {
   // Prioritizes referenced (hot) Bigram rows, then referenced Trigram rows, then remaining valid rows.
   bool save_hot_snapshot(const std::string& path, const PleW4Header& hdr,
                          uint64_t ple_file_bytes, uint64_t max_bytes) {
-    if (!enabled() || row_stride_ != kPleW4RowStride || path.empty()) return false;
+    if (!enabled() || row_stride_ != hdr.row_stride || path.empty()) return false;
+    const size_t record_bytes = sizeof(uint32_t) + row_stride_;
     const uint64_t max_entries = (max_bytes > sizeof(PleHotCacheHeader))
-                                     ? (max_bytes - sizeof(PleHotCacheHeader)) / kPleHotRecordBytes
+                                     ? (max_bytes - sizeof(PleHotCacheHeader)) / record_bytes
                                      : 0ull;
     if (max_entries == 0) return false;
 
@@ -523,7 +534,7 @@ class PleRowCache {
           const uint32_t key = t & kTagKeyMask;
           const uint8_t* row_p = part.data.data() + (s * kWays + w) * row_stride_;
           const size_t pos = out_buf.size();
-          out_buf.resize(pos + kPleHotRecordBytes);
+          out_buf.resize(pos + record_bytes);
           std::memcpy(out_buf.data() + pos, &key, 4);
           std::memcpy(out_buf.data() + pos + 4, row_p, row_stride_);
           ++written;
@@ -562,7 +573,8 @@ class PleRowCache {
                                  const std::function<void()>& yield_if_busy,
                                  uint64_t* out_loaded_rows = nullptr) {
     if (out_loaded_rows) *out_loaded_rows = 0;
-    if (!enabled() || row_stride_ != kPleW4RowStride || path.empty()) return false;
+    if (!enabled() || row_stride_ != hdr.row_stride || path.empty()) return false;
+    const size_t record_bytes = sizeof(uint32_t) + row_stride_;
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     struct stat st{};
@@ -576,61 +588,67 @@ class PleRowCache {
       return false;
     }
     const uint64_t expected_hdr_hash = compute_ple_header_hash(hdr);
-    const uint64_t expected_file_bytes = sizeof(sh) + sh.num_entries * kPleHotRecordBytes;
+    const uint64_t payload = uint64_t(st.st_size) - sizeof(sh);
     if (sh.magic != kPleHotCacheMagic || sh.version != kPleHotCacheVersion ||
-        sh.row_stride != kPleW4RowStride || sh.ple_total_rows != hdr.total_rows ||
+        sh.row_stride != row_stride_ || sh.ple_total_rows != hdr.total_rows ||
         sh.ple_file_bytes != ple_file_bytes || sh.ple_hdr_hash != expected_hdr_hash ||
-        static_cast<uint64_t>(st.st_size) != expected_file_bytes) {
+        payload % record_bytes || sh.num_entries != payload / record_bytes) {
       ::close(fd);
       return false;
     }
     // Note: advise sequential read for maximum ~250 MB/s eMMC throughput!
     ::posix_fadvise(fd, 0, st.st_size, POSIX_FADV_SEQUENTIAL);
 
-    constexpr size_t kChunkRecords = 8192u;  // 8192 * 70B = 573,440B (~2.2 ms per chunk at 260 MB/s)
-    std::vector<uint8_t> buf(kChunkRecords * kPleHotRecordBytes);
-    uint64_t done = 0;
+    constexpr size_t kChunkRecords = 8192u;
+    std::vector<uint8_t> buf(kChunkRecords * record_bytes);
+    // Validate before publishing even one row: foreground lookups can run
+    // during warmup, and rolling back after a bad checksum would be too late.
+    // The writer uses atomic rename, so both passes read the same open inode.
     uint64_t checksum = 14695981039346656037ULL;
-    uint64_t off = sizeof(sh);
-    bool aborted = false;
-
-    while (done < sh.num_entries) {
-      if (should_stop && should_stop()) {
-        aborted = true;
-        break;
-      }
-      if (yield_if_busy) yield_if_busy();
-      if (should_stop && should_stop()) {
-        aborted = true;
-        break;
-      }
-      const size_t batch = static_cast<size_t>(std::min<uint64_t>(kChunkRecords, sh.num_entries - done));
-      const size_t want_bytes = batch * kPleHotRecordBytes;
-      size_t got = 0;
-      while (got < want_bytes) {
-        ssize_t n = ::pread(fd, buf.data() + got, want_bytes - got, static_cast<off_t>(off + got));
-        if (n <= 0) {
+    for (int pass = 0; pass < 2; ++pass) {
+      uint64_t done = 0;
+      while (done < sh.num_entries) {
+        if (should_stop && should_stop()) {
           ::close(fd);
-          return false;
+          return true;
         }
-        got += static_cast<size_t>(n);
-      }
-      off += want_bytes;
-      checksum = fnv1a_64_update(checksum, buf.data(), want_bytes);
-      for (size_t i = 0; i < batch; ++i) {
-        uint32_t key = 0;
-        std::memcpy(&key, buf.data() + i * kPleHotRecordBytes, 4);
-        if (key < hdr.total_rows) {
-          insert(key, buf.data() + i * kPleHotRecordBytes + 4, /*mark_ref=*/true);
+        if (yield_if_busy) yield_if_busy();
+        if (should_stop && should_stop()) {
+          ::close(fd);
+          return true;
         }
+        const size_t batch = std::min<uint64_t>(kChunkRecords, sh.num_entries - done);
+        const size_t want = batch * record_bytes;
+        for (size_t got = 0; got < want;) {
+          const auto off = sizeof(sh) + done * record_bytes + got;
+          ssize_t n = ::pread(fd, buf.data() + got, want - got, static_cast<off_t>(off));
+          if (n <= 0) {
+            ::close(fd);
+            return false;
+          }
+          got += static_cast<size_t>(n);
+        }
+        if (pass == 0) {
+          checksum = fnv1a_64_update(checksum, buf.data(), want);
+        } else {
+          for (size_t i = 0; i < batch; ++i) {
+            uint32_t key;
+            const auto* record = buf.data() + i * record_bytes;
+            std::memcpy(&key, record, sizeof key);
+            if (key < hdr.total_rows) insert(key, record + sizeof key, /*mark_ref=*/true);
+          }
+          if (out_loaded_rows) *out_loaded_rows = done + batch;
+        }
+        done += batch;
       }
-      done += batch;
-      if (out_loaded_rows) *out_loaded_rows = done;
+      if (checksum != sh.payload_checksum) {
+        ::close(fd);
+        return false;
+      }
     }
     ::posix_fadvise(fd, 0, st.st_size, POSIX_FADV_DONTNEED);
     ::close(fd);
-    if (aborted) return true;
-    return checksum == sh.payload_checksum;
+    return true;
   }
 
  private:
@@ -702,8 +720,10 @@ class PleTransTable {
     }
     const uint64_t uni_bytes = uint64_t(h.vocab_size) * uint64_t(h.unigram_k) * sizeof(uint32_t);
     const uint64_t bi_bytes = uint64_t(h.num_bigram_entries) * sizeof(PleTransBigramEntry);
-    if (h.unigram_offset < sizeof(PleTransHeader) || h.unigram_offset + uni_bytes > fbytes ||
-        h.bigram_offset + bi_bytes > fbytes) {
+    if (h.unigram_offset < sizeof(h) || h.unigram_offset % alignof(uint32_t) ||
+        h.unigram_offset > fbytes || uni_bytes > fbytes - h.unigram_offset ||
+        h.bigram_offset < sizeof(h) || h.bigram_offset % alignof(PleTransBigramEntry) ||
+        h.bigram_offset > fbytes || bi_bytes > fbytes - h.bigram_offset) {
       ::close(fd);
       return false;
     }

@@ -104,7 +104,6 @@ from .spec import (
     FetchFn,
     InstallContext,
     ProgressFn,
-    mcp_headers,
     mcp_url,
 )
 

@@ -1,7 +1,10 @@
 // Qwen3.8-27B. The base forward path uses the Qwen3.5 dense
 // graph ABI. The slot layout, verification scratch and C API are isolated so
 // loading the 27B model never changes an existing Qwen3.5 session.
+#include "cv84x6_embed_table.h"
+#include "cv84x6_lm_head.h"
 #include "qwen38_fast_engine.h"
+#include "cv84x6_static_vit.h"
 #include "cv84x6_vit_guard.h"
 
 #include <bmruntime_interface.h>
@@ -177,133 +180,6 @@ struct IonBuf {
   }
 };
 
-// CPU W8 Embedding table supporting mmap (0 anonymous RSS, 0 ION), ion, and host modes.
-struct EmbedTable {
-  enum class Mode { kNone, kMmap, kHost, kIon };
-  Mode mode = Mode::kNone;
-  EmbedW8Header hdr{};
-  int fd = -1;
-  void* mmap_base = nullptr;
-  size_t mmap_len = 0;
-  std::vector<uint8_t> host_buf;
-  IonBuf ion_buf;
-  const uint8_t* data_ptr = nullptr;
-
-  bool load(const std::string& path, bm_handle_t bm, uint32_t exp_vocab, uint32_t exp_hidden) {
-    close();
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0 || st.st_size < static_cast<off_t>(kEmbedW8HeaderBytes)) {
-      set_err("Missing or truncated embed_w8.bin: " + path);
-      return false;
-    }
-    const uint64_t fbytes = static_cast<uint64_t>(st.st_size);
-    int f = ::open(path.c_str(), O_RDONLY);
-    if (f < 0) {
-      set_err("Cannot open embed_w8.bin: " + path);
-      return false;
-    }
-    EmbedW8Header h{};
-    if (::pread(f, &h, sizeof(h), 0) != static_cast<ssize_t>(sizeof(h)) ||
-        !validate_embed_header(h, fbytes, exp_vocab, exp_hidden)) {
-      ::close(f);
-      set_err("Invalid embed_w8.bin header: " + path);
-      return false;
-    }
-    hdr = h;
-
-    Mode chosen = Mode::kMmap;
-    const char* env = std::getenv("CV_Q38F_EMBED_MEM");
-    if (env && std::strcmp(env, "host") == 0) chosen = Mode::kHost;
-    if (env && std::strcmp(env, "ion") == 0) chosen = Mode::kIon;
-    if (chosen == Mode::kMmap) {
-      void* p = ::mmap(nullptr, static_cast<size_t>(fbytes), PROT_READ, MAP_SHARED, f, 0);
-      if (p == MAP_FAILED) {
-        ::close(f);
-        set_err("mmap failed for embed_w8.bin");
-        return false;
-      }
-      (void)::madvise(p, static_cast<size_t>(fbytes), MADV_RANDOM);
-      fd = f;
-      mmap_base = p;
-      mmap_len = static_cast<size_t>(fbytes);
-      data_ptr = static_cast<const uint8_t*>(p) + hdr.data_offset;
-      mode = Mode::kMmap;
-      return true;
-    }
-
-    const size_t payload = static_cast<size_t>(fbytes - hdr.data_offset);
-    if (chosen == Mode::kHost) {
-      host_buf.resize(payload);
-      size_t done = 0;
-      while (done < payload) {
-        ssize_t n = ::pread(f, host_buf.data() + done, payload - done,
-                            static_cast<off_t>(hdr.data_offset + done));
-        if (n <= 0) {
-          ::close(f);
-          host_buf.clear();
-          set_err("Failed reading embed_w8.bin into host RAM");
-          return false;
-        }
-        done += static_cast<size_t>(n);
-      }
-      ::close(f);
-      data_ptr = host_buf.data();
-      mode = Mode::kHost;
-      return true;
-    }
-
-    // Mode::kIon: place embed_w8 payload in cached-mapped ION memory (0 Host RAM, 0 page faults)
-    if (!ion_buf.alloc(bm, payload, /*do_mmap=*/true, /*map_cached=*/true)) {
-      ::close(f);
-      return false;
-    }
-    auto* dst = static_cast<uint8_t*>(ion_buf.mapped);
-    size_t done = 0;
-    while (done < payload) {
-      ssize_t n = ::pread(f, dst + done, payload - done,
-                          static_cast<off_t>(hdr.data_offset + done));
-      if (n <= 0) {
-        ::close(f);
-        ion_buf.free();
-        set_err("Failed reading embed_w8.bin into ION");
-        return false;
-      }
-      done += static_cast<size_t>(n);
-    }
-    ::close(f);
-    data_ptr = dst;
-    mode = Mode::kIon;
-    return true;
-  }
-
-  inline void lookup_bf16(int32_t token_id, uint16_t* dst_bf16) const {
-    const uint32_t tid = (token_id >= 0 && static_cast<uint32_t>(token_id) < hdr.vocab_size)
-                             ? static_cast<uint32_t>(token_id)
-                             : 0u;
-    const uint8_t* row = data_ptr + static_cast<size_t>(tid) * hdr.row_stride;
-    embed_unpack_row_bf16(row, static_cast<int>(hdr.hidden_size), dst_bf16);
-  }
-
-  void close() {
-    if (mmap_base) {
-      ::munmap(mmap_base, mmap_len);
-      mmap_base = nullptr;
-      mmap_len = 0;
-    }
-    if (fd >= 0) {
-      ::close(fd);
-      fd = -1;
-    }
-    host_buf.clear();
-    host_buf.shrink_to_fit();
-    ion_buf.free();
-    data_ptr = nullptr;
-    mode = Mode::kNone;
-  }
-
-  ~EmbedTable() { close(); }
-};
-
 struct NetRef {
   std::string name;
   const bm_net_info_t* info = nullptr;
@@ -391,9 +267,11 @@ class Qwen38FastEngine {
     }
 
     gain_path_ = dirname_of(bmodel_path) + "/mtp_norm.bin";
-    const std::string embed_path = dirname_of(bmodel_path) + "/embed_w8.bin";
-    if (!embed_.load(embed_path, bm_, static_cast<uint32_t>(vocab_size_),
-                     static_cast<uint32_t>(hidden_size_))) {
+    const auto path = table_path(dirname_of(bmodel_path));
+    const char* mode = std::getenv("CV_Q38F_EMBED_MEM");
+    if (!mode || !*mode) mode = "mmap";
+    if (!embed_.load(path, bm_, vocab_size_, hidden_size_, mode)) {
+      set_err("Cannot load embedding table: " + path);
       close();
       return false;
     }
@@ -551,12 +429,111 @@ class Qwen38FastEngine {
       set_err("Invalid vit num_patches=" + std::to_string(num_patches));
       return false;
     }
+    if (!pixels || !pos_ids || !pos_idx || !pos_weight || !out_bf16) {
+      set_err("Invalid vit pointer argument");
+      return false;
+    }
     const auto pre_mbox = cv84x6_vit::read_mbox_health();
     if (pre_mbox.available && (pre_mbox.degraded || pre_mbox.crashed_core_mask != 0)) {
       set_err(cv84x6_vit::format_mbox_fault("pre-launch", pre_mbox, pre_mbox));
       fault_ = true;
       return false;
     }
+    const int merged = num_patches / 4;
+    if (vit_spec_.is_static) {
+      int bucket_n = 0;
+      const int stage_idx = vit_spec_.select_stage(num_patches, &bucket_n);
+      if (stage_idx < 0 || bucket_n <= 0) {
+        set_err("No static vit bucket fits num_patches=" + std::to_string(num_patches));
+        return false;
+      }
+      cv84x6_vit::StaticVitPackedHost packed{};
+      if (!cv84x6_vit::pack_static_vit_inputs(vit_spec_, bucket_n, num_patches,
+                                              pixels, pos_ids, pos_idx, pos_weight, &packed)) {
+        set_err("Failed to pack static vit inputs");
+        return false;
+      }
+      const size_t pid_b = packed.pid.size() * sizeof(int32_t);
+      const size_t pidx_b = packed.pidx.size() * sizeof(int32_t);
+      const size_t bucket_out_elems = static_cast<size_t>(bucket_n / 4) * static_cast<size_t>(vit_spec_.out_hidden);
+      const size_t out_elem_b = cv84x6_vit::vit_dtype_bytes(vit_spec_.out_dtype);
+      const size_t bucket_out_b = bucket_out_elems * out_elem_b;
+      const size_t valid_out_elems = static_cast<size_t>(merged) * static_cast<size_t>(vit_spec_.out_hidden);
+      const size_t valid_out_b = valid_out_elems * out_elem_b;
+
+      const bool sentinel_ok = (vit_spec_.out_dtype != BM_BFLOAT16) ||
+                               cv84x6_vit::write_vit_out_sentinel(bm_, vit_out_.mem, valid_out_elems);
+      if (bm_memcpy_s2d_partial(bm_, vit_in_px_.mem, packed.px_bytes.data(),
+                                static_cast<unsigned int>(packed.px_bytes.size())) != BM_SUCCESS ||
+          bm_memcpy_s2d_partial(bm_, vit_in_pid_.mem, packed.pid.data(),
+                                static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
+          bm_memcpy_s2d_partial(bm_, vit_in_pidx_.mem, packed.pidx.data(),
+                                static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
+          bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, packed.pw_bytes.data(),
+                                static_cast<unsigned int>(packed.pw_bytes.size())) != BM_SUCCESS ||
+          bm_memcpy_s2d_partial(bm_, vit_in_mask_.mem, packed.mask_bytes.data(),
+                                static_cast<unsigned int>(packed.mask_bytes.size())) != BM_SUCCESS ||
+          !sentinel_ok) {
+        set_err("static vit s2d copy failed");
+        return false;
+      }
+
+      bm_tensor_t ins[5]{};
+      bm_tensor_t out0{};
+      cv84x6_vit::bind_static_vit_tensors(
+          vit_net_.info, stage_idx,
+          vit_in_px_.mem, packed.px_bytes.size(),
+          vit_in_pid_.mem, pid_b,
+          vit_in_pidx_.mem, pidx_b,
+          vit_in_pw_.mem, packed.pw_bytes.size(),
+          vit_in_mask_.mem, packed.mask_bytes.size(),
+          vit_out_.mem, bucket_out_b,
+          ins, &out0);
+
+      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+        set_err("bm_thread_sync failed before static vit");
+        fault_ = true;
+        return false;
+      }
+      if (!bmrt_launch_tensor_ex(bmrt_, vit_net_.name.c_str(), ins, 5, &out0, 1, true, false)) {
+        set_err("bmrt_launch_tensor_ex failed for static vit");
+        fault_ = true;
+        return false;
+      }
+      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+        set_err("bm_thread_sync failed after static vit");
+        fault_ = true;
+        return false;
+      }
+      const auto post_mbox = cv84x6_vit::read_mbox_health();
+      if (post_mbox.available &&
+          (post_mbox.degraded || post_mbox.crashed_core_mask != 0 || post_mbox.fails > pre_mbox.fails)) {
+        set_err(cv84x6_vit::format_mbox_fault("post-launch", pre_mbox, post_mbox));
+        fault_ = true;
+        return false;
+      }
+      std::vector<uint8_t> raw_out(valid_out_b);
+      if (bm_memcpy_d2s_partial(bm_, raw_out.data(), vit_out_.mem,
+                                static_cast<unsigned int>(valid_out_b)) != BM_SUCCESS) {
+        set_err("static vit d2s copy failed");
+        fault_ = true;
+        return false;
+      }
+      if (vit_spec_.out_dtype == BM_BFLOAT16 &&
+          cv84x6_vit::is_vit_out_sentinel_untouched(
+              reinterpret_cast<const uint16_t*>(raw_out.data()), valid_out_elems)) {
+        set_err("static vit output sentinel untouched");
+        fault_ = true;
+        return false;
+      }
+      if (!cv84x6_vit::crop_static_vit_output(vit_spec_, num_patches, raw_out.data(), out_bf16)) {
+        set_err("static vit output crop failed");
+        return false;
+      }
+      return true;
+    }
+
+    // Legacy 4-input dynamic ViT fallback (guarded by 4-layer cv84x6_vit_guard.h).
     uint64_t probe_addr = 0;
     if (!cv84x6_vit::probe_c906_mapped_ddr_headroom(bm_, &probe_addr)) {
       char buf[192];
@@ -566,7 +543,6 @@ class Qwen38FastEngine {
       set_err(buf);
       return false;
     }
-    const int merged = num_patches / 4;
     const size_t px_b = static_cast<size_t>(num_patches) * vit_patch_dim_ * sizeof(float);
     const size_t pid_b = static_cast<size_t>(num_patches) * 2u * sizeof(int32_t);
     const size_t pidx_b = static_cast<size_t>(num_patches) * 4u * sizeof(int32_t);
@@ -662,7 +638,7 @@ class Qwen38FastEngine {
       set_err("Invalid append arguments");
       return false;
     }
-    if (num_images < 0 || (num_images > 0 && (!img_offsets || !img_counts || !img_embeds_bf16))) {
+    if (num_images < 0 || num_images > count || (num_images > 0 && (!img_offsets || !img_counts || !img_embeds_bf16))) {
       set_err("Invalid image arguments");
       return false;
     }
@@ -1415,9 +1391,9 @@ class Qwen38FastEngine {
     auto it_vit = net_map_.find("vit");
     if (it_vit != net_map_.end() && it_vit->second) {
       vit_net_ = {"vit", it_vit->second};
-      const auto& st = vit_net_.info->stages[0];
-      vit_max_patches_ = st.input_shapes[0].dims[0];
-      vit_patch_dim_ = st.input_shapes[0].dims[1];
+      vit_spec_ = cv84x6_vit::inspect_qwen35_vit(vit_net_.info);
+      vit_max_patches_ = vit_spec_.max_patches;
+      vit_patch_dim_ = vit_spec_.patch_dim;
     }
 
     // Discover shift_stage_{0..S-2}
@@ -1448,6 +1424,10 @@ class Qwen38FastEngine {
     num_k_heads_ = (conv_dim_ - num_v_heads_ * head_v_dim_) / (2 * head_v_dim_);
 
     // Extract vocab_size and ArgMax output dtypes from qwen35_lm_head
+    if (!valid_lm_head(lm_head_.info, 1, hidden_size_)) {
+      set_err("Invalid lm_head tensor layout");
+      return false;
+    }
     const auto& lst = lm_head_.info->stages[0];
     logits_chunk_ = lst.output_shapes[0].dims[1];
     vocab_size_ = logits_chunk_ * 4;
@@ -1529,7 +1509,10 @@ class Qwen38FastEngine {
         const auto suffix = "_b" + std::to_string(b);
         for (int s = 0; s <= num_stages_; ++s)
           if (!find_req("qwen38_cb_" + std::to_string(s) + suffix, nets[s])) return false;
-        if (!find_req("qwen38_cb_lm" + suffix, nets.back())) return false;
+        if (!find_req("qwen38_cb_lm" + suffix, nets.back()) ||
+            !valid_lm_head(nets.back().info, b, hidden_size_, logits_chunk_) ||
+            nets.back().info->output_dtypes[4] != lm_am_val_dtype_ ||
+            nets.back().info->output_dtypes[5] != lm_am_idx_dtype_) return false;
       }
     }
 
@@ -1622,21 +1605,33 @@ class Qwen38FastEngine {
       }
     }
 
-    // Optional ViT scratch (zeroed on alloc so recycled 0x7FC0 ION pages never leak into dynamic Gather indices!)
-    if (vit_net_.info) {
+    // Optional ViT scratch (zeroed on alloc so recycled 0x7FC0 ION pages never leak into Gather indices!)
+    if (vit_net_.info && vit_max_patches_ > 0) {
       const size_t mp = static_cast<size_t>(vit_max_patches_);
-      if (!vit_in_px_.alloc(bm_, mp * vit_patch_dim_ * sizeof(float), false, false) ||
+      const size_t px_elem_b = vit_spec_.is_static
+                                   ? cv84x6_vit::vit_dtype_bytes(vit_spec_.px_dtype)
+                                   : sizeof(float);
+      const size_t pw_elem_b = vit_spec_.is_static
+                                   ? cv84x6_vit::vit_dtype_bytes(vit_spec_.pw_dtype)
+                                   : sizeof(float);
+      const size_t out_elem_b = vit_spec_.is_static
+                                    ? cv84x6_vit::vit_dtype_bytes(vit_spec_.out_dtype)
+                                    : sizeof(uint16_t);
+      if (!vit_in_px_.alloc(bm_, mp * vit_patch_dim_ * px_elem_b, false, false) ||
           !vit_in_pid_.alloc(bm_, mp * 2u * sizeof(int32_t), false, false) ||
           !vit_in_pidx_.alloc(bm_, mp * 4u * sizeof(int32_t), false, false) ||
-          !vit_in_pw_.alloc(bm_, mp * 4u * sizeof(float), false, false) ||
-          !vit_out_.alloc(bm_, (mp / 4u) * hidden_size_ * sizeof(uint16_t), false, false)) {
+          !vit_in_pw_.alloc(bm_, mp * 4u * pw_elem_b, false, false) ||
+          (vit_spec_.is_static &&
+           !vit_in_mask_.alloc(bm_, mp * cv84x6_vit::vit_dtype_bytes(vit_spec_.mask_dtype), false, false)) ||
+          !vit_out_.alloc(bm_, (mp / 4u) * hidden_size_ * out_elem_b, false, false)) {
         return false;
       }
-      if (!cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_px_.mem.u.device.device_addr, vit_in_px_.mem.size) ||
-          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pid_.mem.u.device.device_addr, vit_in_pid_.mem.size) ||
-          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pidx_.mem.u.device.device_addr, vit_in_pidx_.mem.size) ||
-          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pw_.mem.u.device.device_addr, vit_in_pw_.mem.size) ||
-          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_out_.mem.u.device.device_addr, vit_out_.mem.size)) {
+      if (!vit_spec_.is_static &&
+          (!cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_px_.mem.u.device.device_addr, vit_in_px_.mem.size) ||
+           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pid_.mem.u.device.device_addr, vit_in_pid_.mem.size) ||
+           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pidx_.mem.u.device.device_addr, vit_in_pidx_.mem.size) ||
+           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pw_.mem.u.device.device_addr, vit_in_pw_.mem.size) ||
+           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_out_.mem.u.device.device_addr, vit_out_.mem.size))) {
         set_err("ViT ION allocation crossed C906 map_to_kaddr() 0x1800000000 ceiling");
         return false;
       }
@@ -1644,6 +1639,7 @@ class Qwen38FastEngine {
           !device_zero(bm_, vit_in_pid_.mem) ||
           !device_zero(bm_, vit_in_pidx_.mem) ||
           !device_zero(bm_, vit_in_pw_.mem) ||
+          (vit_spec_.is_static && !device_zero(bm_, vit_in_mask_.mem)) ||
           !device_zero(bm_, vit_out_.mem) ||
           bm_thread_sync(bm_) != BM_SUCCESS) {
         set_err("Failed zeroing ViT scratch ION buffers");
@@ -1687,6 +1683,7 @@ class Qwen38FastEngine {
     vit_in_pid_.free();
     vit_in_pidx_.free();
     vit_in_pw_.free();
+    vit_in_mask_.free();
     vit_out_.free();
   }
 
@@ -2409,6 +2406,7 @@ class Qwen38FastEngine {
   NetRef pf_fa_causal_;
   NetRef pf_fa_;
   NetRef vit_net_;
+  cv84x6_vit::StaticVitSpec vit_spec_{};
   std::vector<NetRef> pf_pre_;
   std::vector<NetRef> pf_post_;
 
@@ -2489,6 +2487,7 @@ class Qwen38FastEngine {
   IonBuf vit_in_pid_;
   IonBuf vit_in_pidx_;
   IonBuf vit_in_pw_;
+  IonBuf vit_in_mask_;
   IonBuf vit_out_;
 
   // Adaptive MTP-1 gating parameters (defaults calibrated for CV84X6 Qwen3.8-27B).

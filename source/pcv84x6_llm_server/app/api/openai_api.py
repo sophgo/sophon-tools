@@ -49,7 +49,7 @@ from .tool_calls import (
     CompletionStream,
     ParsedCompletion,
     RawStream,
-    IMAGE_PLACEHOLDER,
+    IMAGE_PLACEHOLDER as IMAGE_PLACEHOLDER,
     flatten_content,
     parse_completion,
     render_messages,
@@ -400,8 +400,6 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
                 job.result()
                 break
             if await request.is_disconnected():
-                await client.cancel(req_id)
-                job.cancel()
                 raise HTTPException(status_code=499, detail="client disconnected")
     except WorkerError as exc:
         # A worker refusal is a finished inference attempt: it gets one record
@@ -421,14 +419,21 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
         # 503: the model backend is unavailable, which is retryable once the
         # operator reloads it -- not a 500 implying a bug in this service.
         raise HTTPException(status_code=503, detail=str(exc))
-    except HTTPException as exc:
-        # 499: this handler hung up on the worker (see the poll above).
-        if ctx is not None and exc.status_code == 499:
+    except (HTTPException, asyncio.CancelledError) as exc:
+        if isinstance(exc, HTTPException) and exc.status_code != 499:
+            raise
+        # The collector is a separate task. ASGI cancellation does not
+        # propagate through asyncio.wait, so explicitly reap it on either exit.
+        job.cancel()
+        if ctx is not None:
             etype, emsg = cancellation_error("non-streaming generation")
             ctx.finish(status=STATUS_CANCELLED, error_type=etype, error_message=emsg,
                        output_text="".join(text_parts),
                        prompt_tokens=meta.get("prompt_tokens"),
                        cached_tokens=meta.get("cached_tokens"))
+        with move_on_after(1, shield=True):
+            await asyncio.gather(job, return_exceptions=True)
+            await client.cancel(req_id)
         raise
     except (ConnectionError, OSError) as exc:
         # The worker died mid-generation; the text collected so far is exactly
@@ -864,7 +869,6 @@ async def embeddings(req: EmbeddingRequest, request: Request,
 
     req_id = uuid.uuid4().hex
     store = request.app.state.store
-    key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
     ctx = build_context(
         request.app.state.inference_log,
         req_id=req_id,
@@ -1001,7 +1005,6 @@ async def rerank(req: RerankRequest, request: Request,
 
     req_id = uuid.uuid4().hex
     store = request.app.state.store
-    key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
     ctx = build_context(
         request.app.state.inference_log,
         req_id=req_id,
@@ -1493,7 +1496,6 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
 
     req_id = uuid.uuid4().hex
     store = request.app.state.store
-    key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
     # The record's `messages` describes the image without storing it: the bytes
     # are the one thing a debugger can reconstruct, and a page image is exactly
     # what an operator would not want in a log. The size is what makes the row
@@ -1722,7 +1724,6 @@ async def decisions(request: Request, key_id: str = Depends(require_api_key)):
 
     req_id = uuid.uuid4().hex
     store = request.app.state.store
-    key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
     # The record keeps the request's questions and the *names* of its media,
     # never the bytes: a picture is what an operator would least want in a log,
     # and the size is what makes the row identifiable.

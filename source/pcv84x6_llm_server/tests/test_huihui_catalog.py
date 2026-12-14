@@ -23,7 +23,7 @@ def test_huihui_download_card_requests_complete_pinned_bundle(tmp_path):
         assert item["size_bytes"] > 0 and len(item["md5"]) == 32
         assert not item["dflag"]
         required.add(relative)
-    assert {"model-manifest.json", "embed_w8.bin", "config/chat_template.jinja",
+    assert {"model-manifest.json", "embed_bf16.bin", "config/chat_template.jinja",
             "config/tokenizer.json", "config/processor_config.json"} <= required
     assert set(missing_required(model, tmp_path)) == required
     assert entry["size_bytes"] == sum(item["size_bytes"] for item in files)
@@ -38,16 +38,16 @@ def test_huihui_download_retry_and_chat(client, tmp_path, monkeypatch):
     for item in original["files"]:
         name = item["install_as"].split("/")[-1]
         body = b"{}" if name.endswith(".json") else name.encode()
-        if name == "embed_w8.bin":
-            body = b"EMW8" + bytes(12)
+        if name == "embed_bf16.bin":
+            body = b"EMBF" + bytes(12)
         elif name == "config.json":
             body = json.dumps({"model_type": "qwen3_5_moe"}).encode()
         elif name == "model-manifest.json":
             body = json.dumps({
                 "indexer": "qwen36-moe-fused4", "model": original["files"][0]["install_as"],
                 "capacity": 131072, "network_count": 101, "hidden_size": 2048,
-                "num_layers": 40, "has_vit": True, "embed_file": "embed_w8.bin",
-                "embed_layout": "cpu_w8",
+                "num_layers": 40, "has_vit": True, "embed_file": "embed_bf16.bin",
+                "embed_layout": "cpu_bf16",
             }).encode()
         payloads[name] = body
         files.append({**item, "md5": hashlib.md5(body).hexdigest(), "size_bytes": len(body)})
@@ -74,15 +74,15 @@ def test_huihui_download_retry_and_chat(client, tmp_path, monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()["choices"][0]["message"]["role"] == "assistant"
     assert client.post(f"/api/models/{model}/unload").status_code == 200
-    embed = directory / "embed_w8.bin"
+    embed = directory / "embed_bf16.bin"
     embed.write_bytes(b"!" * embed.stat().st_size)  # same size as the verified embedding
     refusal = client.post(f"/api/models/{model}/load")
-    assert refusal.status_code == 409 and "embed_w8.bin" in refusal.text
+    assert refusal.status_code == 409 and "embed_bf16.bin" in refusal.text
     embed.unlink()
     rows = client.get("/api/catalog").json()["models"]
     assert not next(row for row in rows if row["id"] == model)["installed"]
     refusal = client.post(f"/api/models/{model}/load")
-    assert refusal.status_code == 409 and "embed_w8.bin" in refusal.text
+    assert refusal.status_code == 409 and "embed_bf16.bin" in refusal.text
 
 
 def test_huihui_embedding_header_is_model_specific(tmp_path):

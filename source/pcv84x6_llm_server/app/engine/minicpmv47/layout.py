@@ -4,20 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-
-def _safe_rel_filename(name) -> str:
-    if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
-        raise ValueError(f"Invalid MiniCPM-V-4.7 external weight filename: {name!r}")
-    return name
-
-
-def external_weight_files(manifest: dict, model_dir: Path) -> list[Path]:
-    """Return paths of external CPU weight files declared by a MiniCPM-V-4.7 manifest."""
-    out: list[Path] = []
-    fn = manifest.get("embed_file")
-    if fn:
-        out.append(Path(model_dir) / _safe_rel_filename(fn))
-    return out
+from ..external_tables import embed_plan, external_weight_files as external_weight_files, safe_filename
 
 
 def volume_manifest(model: str | Path) -> dict | None:
@@ -47,26 +34,12 @@ def volume_manifest(model: str | Path) -> dict | None:
         if type(manifest.get(key)) is not int or manifest[key] <= 0:
             raise ValueError(f"Invalid MiniCPM-V-4.7 manifest field {key!r}")
     if manifest.get("embed_file") is not None:
-        _safe_rel_filename(manifest["embed_file"])
+        safe_filename(manifest["embed_file"])
     return manifest
 
 
-def minicpmv47_external_memory_plan(model_path: str | Path) -> dict | None:
-    """Summarize Host RAM vs extra ION footprint for MiniCPM-V-4.7 external weights (embed_w8.bin)."""
-    model = Path(model_path)
-    try:
-        manifest = volume_manifest(model)
-    except (OSError, ValueError):
-        return None
-    if not manifest:
-        return None
-    files = external_weight_files(manifest, model.parent)
-    ext_bytes = sum(p.stat().st_size for p in files if p.is_file())
-    return {
-        "files": [p.name for p in files],
-        "host_bytes": ext_bytes,
-        "ion_extra_bytes": 0,
-    }
+def minicpmv47_external_memory_plan(model_path: str | Path, avail_host_bytes: int | None = None) -> dict | None:
+    return embed_plan(model_path, volume_manifest, "CV_MC47_EMBED_MEM", avail_host_bytes)
 
 
 def expected_networks(config: dict, manifest: dict | None = None) -> set[str]:

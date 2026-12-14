@@ -17,7 +17,6 @@ import hashlib
 import json
 import math
 import struct
-import time
 from typing import Sequence
 
 from .base import EngineBackend, Session, Token
