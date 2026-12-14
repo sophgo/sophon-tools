@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.74 全系 14 款模型原生无损 BF16 恢复、全系 6 档静态 4 核 BF16 ViT 与全仓代码审查加固（e7901171，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`e7901171f137f33af9a7ce9396c9cbd00c45fe5b` 的完整 `native/` 目录，
+子树为 `8cde6ee826b78c879f23442eeda502f385d2d724`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建（与 10160 构建逐字节一致）。
+库的 SHA256 为 `81bb356a3425a5e8ed07f88f5131b3ff22d6867313fe3d2102e4da6fe9de11b2`（2577472 字节）。
+
+同步 MYS-3515（`cv84x6-llm-server` PR #205）、MYS-3516（PR #206）、MYS-3519（PR #207）、MYS-3521（PR #208）、MYS-3522（PR #209）与 README 全量更新（PR #210）：新增共享静态多档 ViT 辅助头 `native/src/cv84x6_static_vit.h`、共享无损 `EMBF v1` (`embed_bf16.bin`) 与 Qwen4 `PLEB v1` 加载头 `native/src/cv84x6_embed_table.h` 及 `native/src/cv84x6_lm_head.h`，全部 5 款 Qwen3.x 视觉对话模型切换为 0 动态子网 6 档静态 4 核 BF16 ViT（余弦 `1.0000`、提速 `5.88×–7.26×`、`140/140` 轮含 NaN 投毒重载零超时），全部 14 款需重编模型恢复原生 BF16 精度并原子上架 DFSS（32/32 公网回拉 MD5 验签通过）；回溯 101 次提交完成全仓 Code Review 修复 12 类真实缺陷（`-Wall -Wextra -Werror` 零告警、`ruff` 零问题）。宿主机原生 C++ + ASan/UBSan/LSan 7 套件 `2,833/2,833` 断言、全量 `pytest` `3,509/3,509` 及 EVB 3 模型公网 DFSS 一键下载加载推理 E2E 冒烟全绿。
+
 ## v0.6.73 动态 ViT 四层 C906 故障隔离与 64 GB 地址护栏、NDJSON 导出单线程 RSS 收敛及 OCR VL 表格去重（57dde393，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
