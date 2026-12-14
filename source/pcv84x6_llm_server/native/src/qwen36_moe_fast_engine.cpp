@@ -11,6 +11,7 @@
 // - O10 multi-slot zero-copy ION sessions + Host-RAM prefix-cache snapshot/restore.
 
 #include "qwen36_moe_fast_engine.h"
+#include "cv84x6_vit_guard.h"
 
 #include <bmruntime_interface.h>
 #include <bmlib_runtime.h>
@@ -2824,7 +2825,11 @@ struct Qwen36MoeEngine {
               int num_images, const int32_t* img_offsets,
               const int32_t* img_counts, const uint16_t* img_embeds_bf16,
               int* out_next, float* out_logits) {
-    if (failed || !token_ids || count <= 0 || length + count > capacity) {
+    if (hw_fault || failed) {
+      set_err("Engine latched in hardware fault state; reload required");
+      return false;
+    }
+    if (!token_ids || count <= 0 || length + count > capacity) {
       set_err("Invalid append arguments or context capacity exceeded");
       return false;
     }
@@ -2927,12 +2932,30 @@ struct Qwen36MoeEngine {
   // --- Dynamic 4-Core BF16 Qwen3.5 ViT Forward ---
   bool run_vit(int num_patches, const float* pixels, const int32_t* pos_ids,
                const int32_t* pos_idx, const float* pos_weight, uint16_t* out_bf16) {
-    if (failed || !vit_net || !pixels || !pos_ids || !pos_idx || !pos_weight || !out_bf16) {
-      set_err("Invalid vit arguments or vit network unavailable");
+    if (hw_fault || failed || !vit_net || !pixels || !pos_ids || !pos_idx || !pos_weight || !out_bf16) {
+      set_err((hw_fault || failed) ? "Engine latched in hardware fault state; reload required"
+                                   : "Invalid vit arguments or vit network unavailable");
       return false;
     }
     if (num_patches <= 0 || num_patches > vit_max_patches || (num_patches % 4) != 0) {
       set_err("Invalid vit num_patches: " + std::to_string(num_patches));
+      return false;
+    }
+    const auto pre_mbox = cv84x6_vit::read_mbox_health();
+    if (pre_mbox.available && (pre_mbox.degraded || pre_mbox.crashed_core_mask != 0)) {
+      set_err(cv84x6_vit::format_mbox_fault("pre-launch", pre_mbox, pre_mbox));
+      hw_fault = true;
+      failed = true;
+      return false;
+    }
+    // Guard Bmruntime::launch_ir()'s transient output_shape_mem alloc against C906 map_to_kaddr() >= 0x1800000000.
+    uint64_t probe_addr = 0;
+    if (!cv84x6_vit::probe_c906_mapped_ddr_headroom(dev, &probe_addr)) {
+      char buf[192];
+      std::snprintf(buf, sizeof(buf),
+                    "vit refused: ION headroom probe 0x%llx crosses C906 map_to_kaddr() ceiling 0x1800000000",
+                    static_cast<unsigned long long>(probe_addr));
+      set_err(buf);
       return false;
     }
     const int merged = num_patches / 4;
@@ -2955,7 +2978,8 @@ struct Qwen36MoeEngine {
     if (bm_memcpy_s2d_partial(dev, vit_in_px, st_px.data(), static_cast<unsigned int>(px_b)) != BM_SUCCESS ||
         bm_memcpy_s2d_partial(dev, vit_in_pid, st_pid.data(), static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
         bm_memcpy_s2d_partial(dev, vit_in_pidx, st_pidx.data(), static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
-        bm_memcpy_s2d_partial(dev, vit_in_pw, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS) {
+        bm_memcpy_s2d_partial(dev, vit_in_pw, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS ||
+        !cv84x6_vit::write_vit_out_sentinel(dev, vit_out, size_t(merged) * size_t(kHidden))) {
       set_err("vit s2d copy failed");
       return false;
     }
@@ -2988,9 +3012,31 @@ struct Qwen36MoeEngine {
       return false;
     }
     if (!sync_dev()) return false;
+    const auto post_mbox = cv84x6_vit::read_mbox_health();
+    if (post_mbox.available &&
+        (post_mbox.degraded || post_mbox.crashed_core_mask != 0 || post_mbox.fails > pre_mbox.fails)) {
+      set_err(cv84x6_vit::format_mbox_fault("post-launch", pre_mbox, post_mbox));
+      hw_fault = true;
+      failed = true;
+      return false;
+    }
+    if (!cv84x6_vit::is_vit_out_shape_valid(out0.shape, vit_max_patches / 4, kHidden)) {
+      set_err("vit returned invalid output shape (possible silent dynamic launch timeout)");
+      hw_fault = true;
+      failed = true;
+      return false;
+    }
     std::vector<uint16_t> st_out(size_t(merged) * size_t(kHidden));
     if (bm_memcpy_d2s_partial(dev, st_out.data(), vit_out, static_cast<unsigned int>(out_b)) != BM_SUCCESS) {
       set_err("vit d2s copy failed");
+      hw_fault = true;
+      failed = true;
+      return false;
+    }
+    if (cv84x6_vit::is_vit_out_sentinel_untouched(st_out.data(), st_out.size())) {
+      set_err("vit output sentinel untouched; sg_api_dynamic_fullnet silently timed out or crashed");
+      hw_fault = true;
+      failed = true;
       return false;
     }
     std::memcpy(out_bf16, st_out.data(), out_b);
@@ -3546,6 +3592,15 @@ void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     ok &= e->alloc(&e->vit_in_pidx, pidx_bytes);
     ok &= e->alloc(&e->vit_in_pw, pw_bytes);
     ok &= e->alloc(&e->vit_out, out_bytes);
+    if (ok &&
+        (!cv84x6_vit::addr_in_c906_mapped_ddr(e->vit_in_px.u.device.device_addr, e->vit_in_px.size) ||
+         !cv84x6_vit::addr_in_c906_mapped_ddr(e->vit_in_pid.u.device.device_addr, e->vit_in_pid.size) ||
+         !cv84x6_vit::addr_in_c906_mapped_ddr(e->vit_in_pidx.u.device.device_addr, e->vit_in_pidx.size) ||
+         !cv84x6_vit::addr_in_c906_mapped_ddr(e->vit_in_pw.u.device.device_addr, e->vit_in_pw.size) ||
+         !cv84x6_vit::addr_in_c906_mapped_ddr(e->vit_out.u.device.device_addr, e->vit_out.size))) {
+      set_err("ViT ION allocation crossed C906 map_to_kaddr() 0x1800000000 ceiling");
+      ok = false;
+    }
     if (ok) {
       uint8_t zero = 0;
       ok &= (bm_memset_device_ext(e->dev, &zero, 1, e->vit_in_px) == BM_SUCCESS);

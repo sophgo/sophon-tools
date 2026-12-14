@@ -2,6 +2,7 @@
 // graph ABI. The slot layout, verification scratch and C API are isolated so
 // loading the 27B model never changes an existing Qwen3.5 session.
 #include "qwen38_fast_engine.h"
+#include "cv84x6_vit_guard.h"
 
 #include <bmruntime_interface.h>
 #include <bmlib_runtime.h>
@@ -538,12 +539,31 @@ class Qwen38FastEngine {
   bool run_vit(int num_patches, const float* pixels, const int32_t* pos_ids,
                const int32_t* pos_idx, const float* pos_weight, uint16_t* out_bf16) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (fault_) {
+      set_err("Engine latched in hardware fault state; reload required");
+      return false;
+    }
     if (!vit_net_.info) {
       set_err("This BModel does not contain a vit network");
       return false;
     }
     if (num_patches <= 0 || num_patches > vit_max_patches_ || (num_patches % 4) != 0) {
       set_err("Invalid vit num_patches=" + std::to_string(num_patches));
+      return false;
+    }
+    const auto pre_mbox = cv84x6_vit::read_mbox_health();
+    if (pre_mbox.available && (pre_mbox.degraded || pre_mbox.crashed_core_mask != 0)) {
+      set_err(cv84x6_vit::format_mbox_fault("pre-launch", pre_mbox, pre_mbox));
+      fault_ = true;
+      return false;
+    }
+    uint64_t probe_addr = 0;
+    if (!cv84x6_vit::probe_c906_mapped_ddr_headroom(bm_, &probe_addr)) {
+      char buf[192];
+      std::snprintf(buf, sizeof(buf),
+                    "vit refused: ION headroom probe 0x%llx crosses C906 map_to_kaddr() ceiling 0x1800000000",
+                    static_cast<unsigned long long>(probe_addr));
+      set_err(buf);
       return false;
     }
     const int merged = num_patches / 4;
@@ -566,7 +586,8 @@ class Qwen38FastEngine {
     if (bm_memcpy_s2d_partial(bm_, vit_in_px_.mem, st_px.data(), static_cast<unsigned int>(px_b)) != BM_SUCCESS ||
         bm_memcpy_s2d_partial(bm_, vit_in_pid_.mem, st_pid.data(), static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
         bm_memcpy_s2d_partial(bm_, vit_in_pidx_.mem, st_pidx.data(), static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
-        bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS) {
+        bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS ||
+        !cv84x6_vit::write_vit_out_sentinel(bm_, vit_out_.mem, static_cast<size_t>(merged) * hidden_size_)) {
       set_err("vit s2d copy failed");
       return false;
     }
@@ -593,19 +614,40 @@ class Qwen38FastEngine {
 
     if (bm_thread_sync(bm_) != BM_SUCCESS) {
       set_err("bm_thread_sync failed before vit");
+      fault_ = true;
       return false;
     }
     if (!bmrt_launch_tensor_ex(bmrt_, vit_net_.name.c_str(), ins, 4, outs, 1, true, false)) {
       set_err("bmrt_launch_tensor_ex failed for vit");
+      fault_ = true;
       return false;
     }
     if (bm_thread_sync(bm_) != BM_SUCCESS) {
       set_err("bm_thread_sync failed after vit");
+      fault_ = true;
+      return false;
+    }
+    const auto post_mbox = cv84x6_vit::read_mbox_health();
+    if (post_mbox.available &&
+        (post_mbox.degraded || post_mbox.crashed_core_mask != 0 || post_mbox.fails > pre_mbox.fails)) {
+      set_err(cv84x6_vit::format_mbox_fault("post-launch", pre_mbox, post_mbox));
+      fault_ = true;
+      return false;
+    }
+    if (!cv84x6_vit::is_vit_out_shape_valid(outs[0].shape, vit_max_patches_ / 4, hidden_size_)) {
+      set_err("vit returned invalid output shape (possible silent dynamic launch timeout)");
+      fault_ = true;
       return false;
     }
     std::vector<uint16_t> st_out(static_cast<size_t>(merged) * hidden_size_);
     if (bm_memcpy_d2s_partial(bm_, st_out.data(), vit_out_.mem, static_cast<unsigned int>(out_b)) != BM_SUCCESS) {
       set_err("vit d2s copy failed");
+      fault_ = true;
+      return false;
+    }
+    if (cv84x6_vit::is_vit_out_sentinel_untouched(st_out.data(), st_out.size())) {
+      set_err("vit output sentinel untouched; sg_api_dynamic_fullnet silently timed out or crashed");
+      fault_ = true;
       return false;
     }
     std::memcpy(out_bf16, st_out.data(), out_b);
@@ -1588,6 +1630,14 @@ class Qwen38FastEngine {
           !vit_in_pidx_.alloc(bm_, mp * 4u * sizeof(int32_t), false, false) ||
           !vit_in_pw_.alloc(bm_, mp * 4u * sizeof(float), false, false) ||
           !vit_out_.alloc(bm_, (mp / 4u) * hidden_size_ * sizeof(uint16_t), false, false)) {
+        return false;
+      }
+      if (!cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_px_.mem.u.device.device_addr, vit_in_px_.mem.size) ||
+          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pid_.mem.u.device.device_addr, vit_in_pid_.mem.size) ||
+          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pidx_.mem.u.device.device_addr, vit_in_pidx_.mem.size) ||
+          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pw_.mem.u.device.device_addr, vit_in_pw_.mem.size) ||
+          !cv84x6_vit::addr_in_c906_mapped_ddr(vit_out_.mem.u.device.device_addr, vit_out_.mem.size)) {
+        set_err("ViT ION allocation crossed C906 map_to_kaddr() 0x1800000000 ceiling");
         return false;
       }
       if (!device_zero(bm_, vit_in_px_.mem) ||

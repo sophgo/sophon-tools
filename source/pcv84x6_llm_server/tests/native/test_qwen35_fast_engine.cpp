@@ -664,6 +664,56 @@ void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed
   unsetenv("CV_Q35F_EMBED_MEM");
 }
 
+void test_vit_silent_timeout_latches_fault() {
+  char tmpl[] = "/tmp/q35_vitfault_XXXXXX";
+  char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr, "mkdtemp q35 vitfault");
+  if (!dir) return;
+  ModelDims d;
+  d.hidden = 2560;
+  d.kv_heads = 2;
+  d.vocab = 128;
+  const std::string bmodel_path = write_temp_embed_w8(dir, d.vocab, d.hidden);
+  setenv("CV_Q35F_EMBED_MEM", "mmap", 1);
+  fake_bm::reset();
+  FakeNetHolder holder;
+  populate_qwen35_fused4_nets(holder, d, {256, 512}, /*with_vit=*/true);
+  int launches = 0;
+  fake_bm::on_launch = [&](const std::string& net, const bm_tensor_t*, int, bm_tensor_t* outs, int out_num) {
+    ++launches;
+    if (net == "vit" && out_num > 0) {
+      // Undo fake_bm's default 4-byte output stamp so outs[0] models an untouched sentinel
+      // from Bmruntime::launch_ir() silently swallowing -ETIMEDOUT.
+      if (void* p = fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr)) {
+        std::fill_n(static_cast<uint16_t*>(p), 32, uint16_t(0x7FC1u));
+      }
+    }
+  };
+  void* h = cv_q35f_open(bmodel_path.c_str(), 0, 127, 512);
+  CHECK(h != nullptr, "q35 vitfault open");
+  if (h) {
+    const int np = 16;
+    std::vector<float> px(size_t(np) * 1536, 0.1f);
+    std::vector<int32_t> pid(size_t(np) * 2, 0);
+    std::vector<int32_t> pidx(size_t(np) * 4, 0);
+    std::vector<float> pw(size_t(np) * 4, 0.25f);
+    std::vector<uint16_t> vout(size_t(np / 4) * size_t(d.hidden), 0);
+    CHECK(!cv_q35f_vit(h, np, px.data(), pid.data(), pidx.data(), pw.data(), vout.data()),
+          "q35 vit fails on untouched sentinel");
+    const int after_vit = launches;
+    int32_t tok = 5;
+    int next_tok = -1;
+    CHECK(!cv_q35f_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr),
+          "q35 follow-on append blocked after vit fault");
+    CHECK(launches == after_vit, "q35 0 follow-on TPU launches after vit fault");
+    cv_q35f_close(h);
+  }
+  unsetenv("CV_Q35F_EMBED_MEM");
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  rmdir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -683,6 +733,7 @@ int main() {
   d9b.kv_heads = 4;
   d9b.vocab = 128;
   test_engine_lifecycle_and_features(d9b, "mmap", "9B");
+  test_vit_silent_timeout_latches_fault();
 
   std::printf("test_qwen35_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;

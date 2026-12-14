@@ -1419,8 +1419,19 @@ async def export_inference_records(request: Request, _=Depends(require_admin)):
     log = _log(request)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     filename = f"inference-records-{stamp}.ndjson"
+    executor = request.app.state.export_executor
+
+    async def lines() -> AsyncIterator[str]:
+        # Starlette dispatches each next() of a sync stream to any idle worker.
+        # Keep large SQLite pages and JSON buffers in one reusable thread arena.
+        # Submit only one line at a time so a slow reader never holds the worker.
+        loop = asyncio.get_running_loop()
+        records = log.export_lines()
+        while (line := await loop.run_in_executor(executor, next, records, None)) is not None:
+            yield line
+
     return StreamingResponse(
-        log.export_lines(),
+        lines(),
         media_type="application/x-ndjson",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',

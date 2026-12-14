@@ -754,6 +754,19 @@ def _vl_regions(bgr, regions):
     """Recover sparse scans without changing V4 order, tables or figure routing."""
     import numpy as np
 
+    # V4 ranks queries, not labels. A query can score above threshold for
+    # both table and text. Its labels share a crop and rank, highest score
+    # first (ocr_v4.regions). Send that crop to just one VL prompt.
+    seen = set()
+    routed = []
+    for region in regions:
+        if "order" in region and "quad" in region and region["label"] in ("table", "text"):
+            if region["order"] in seen:
+                continue
+            seen.add(region["order"])
+        routed.append(region)
+    regions = routed
+
     height, width = bgr.shape[:2]
     if not regions:
         # V4 can miss a standalone expression. Don't send a uniform blank

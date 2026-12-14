@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.73 动态 ViT 四层 C906 故障隔离与 64 GB 地址护栏、NDJSON 导出单线程 RSS 收敛及 OCR VL 表格去重（57dde393，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`57dde39392df1efe5ccf1c64d79a2ee8860c53fc` 的完整 `native/` 目录，
+子树为 `962617c22a4500c9f76f49243490b49d2e283815`。在 CV84X6 10160（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建（与 EVB 10.42.0.63 构建逐字节一致）。
+库的 SHA256 为 `d1d3e04799b959056d57df38a6a40e75d7b0843953e42b3a7c20e506eec204a5`（2549232 字节）。
+
+同步 MYS-3510（`cv84x6-llm-server` PR #203）、MYS-3508（PR #201）与 MYS-3511（PR #202）：零 BModel 重编，新增共享防护头 `native/src/cv84x6_vit_guard.h` 并统一接入全部动态 `vit` 引擎（`qwen36_moe_fast_engine` / `qwen38_fast_engine` / `qwen35_fast_engine`），实现 64 GB 顶部 256 MiB `map_to_kaddr()` 未映射盲区（`>=0x1800000000`）拦截、`vit_out` 64 B BF16 `0x7FC1` 哨兵反静默超时校验、发射前后 `/proc/bmtpu/mbox_info` 信号崩溃标志（如 `0xAA0B0036`）及 `fails` 增量核查，并在故障时锁存熔断阻断后续 TPU 下发防止邮箱降级；服务端将 `GET /api/inference-records-export` 固定至按需单线程 `export_executor` 逐行流式读取消除跨工作线程 glibc arena 高水位叠加（`10152` aarch64 glibc 2.35 100 轮 RSS 增量 `+30.75→+8.29 MiB`，200 轮第 100–200 轮稳态 `91.33–91.37 MiB`），同时在 `ocr_ppocr.py` 对 `PP-DocLayoutV4` 同 query `table`/`text` 竞争标签按高分去重消除 VL 订单表重复识别（订单号重复 `32→16`、48/48 格全对、VL 耗时 `4,774→2,502 ms`）。完整保留全部 230 个既有 `cv_*`/`llm_*` C API 导出符号（零增删）；宿主机 12/12 原生 C++ 单测 + ASan/UBSan/LSan + 全量 `pytest` 及 EVB 20/20 轮含 384 MiB NaN 投毒前置 `unload→reload→single/batch4/vision`、Qwen3.6/Huihui 32K/64K NIAH 与 B=4 零回归均全通过。
+
 ## v0.6.72 全板 15h 回归首轮 7 项缺陷合流修复（Qwen3.6 32K+ pf_fa 死锁根治 + Qwen3.8 长文自适应 MTP-1 + 5 项服务层修复）（fdee4e4a，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**

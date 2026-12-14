@@ -1,6 +1,7 @@
 // Host-side unit tests for 4-core static fused Qwen3.6-35B-A3B (128K MoE + Vision) fast engine.
 #include "fake_bm.h"
 #include "qwen36_moe_fast_engine.h"
+#include "../../native/src/cv84x6_vit_guard.h"
 
 #include <cmath>
 #include <cstdio>
@@ -987,6 +988,149 @@ void test_long_context_pf_fa_safety() {
   unsetenv("CV_Q36M_MOE_SYNC_LAUNCH");
 }
 
+void test_vit_guard_and_fault_isolation() {
+  // 1) Pure helper boundary tests: C906 map_to_kaddr() ceiling [0x1000000000, 0x1800000000)
+  CHECK(cv84x6_vit::addr_in_c906_mapped_ddr(0x10000000ULL, 4096ULL), "low synthetic test addr allowed");
+  CHECK(cv84x6_vit::addr_in_c906_mapped_ddr(0x1090000000ULL, 0x770000000ULL), "exact 29.75 GiB [0x1090000000..0x1800000000) allowed");
+  CHECK(cv84x6_vit::addr_in_c906_mapped_ddr(0x17FFFFF000ULL, 4096ULL), "last mapped page before 0x1800000000 allowed");
+  CHECK(!cv84x6_vit::addr_in_c906_mapped_ddr(0x17FFFFF000ULL, 8192ULL), "straddling 0x1800000000 rejected");
+  CHECK(!cv84x6_vit::addr_in_c906_mapped_ddr(0x1800000000ULL, 4096ULL), "top-256 MiB blind spot 0x1800000000 rejected");
+  CHECK(!cv84x6_vit::addr_in_c906_mapped_ddr(0x180F000000ULL, 4096ULL), "0x180F000000 rejected");
+
+  // 2) C906 crash flag & mbox_info parser tests (replaying exact 10160 crash snapshot)
+  CHECK(!cv84x6_vit::is_c906_crash_flag(0xAA550036u), "normal running_flag 0xAA550036 not a crash");
+  CHECK(!cv84x6_vit::is_c906_crash_flag(0xAA55040Au), "idle running_flag 0xAA55040A not a crash");
+  CHECK(cv84x6_vit::is_c906_crash_flag(0xAA0B0036u), "0xAA0B0036 SIGSEGV detected");
+  CHECK(cv84x6_vit::is_c906_crash_flag(0xAA070036u), "0xAA070036 SIGBUS detected");
+  {
+    const std::string clean_txt =
+        "mbox: started=1 degraded=0 deferred=0 fails=0 irqs=0 irq=123 submodule_irq=-1\n"
+        "  core0: seq=10 ack=10 core_id=0 buffer_size=2092928 recv=10 proc=10 running=0xaa55040a api=0x90000003 result=0\n"
+        "  core1: seq=10 ack=10 core_id=1 buffer_size=2092928 recv=10 proc=10 running=0xaa55040a api=0x90000003 result=0\n";
+    auto hc = cv84x6_vit::parse_mbox_info_text(clean_txt);
+    CHECK(hc.available && !hc.degraded && hc.fails == 0 && hc.crashed_core_mask == 0, "clean mbox_info parsed");
+    const std::string segv_txt =
+        "mbox: started=1 degraded=0 deferred=0 fails=1 irqs=0 irq=123 submodule_irq=-1\n"
+        "  core0: seq=11 ack=10 core_id=0 running=0xaa550036 api=0x90000003 result=0\n"
+        "  core1: seq=11 ack=10 core_id=1 running=0xaa0b0036 api=0x90000003 result=0\n"
+        "  core2: seq=11 ack=10 core_id=2 running=0xaa550036 api=0x90000003 result=0\n"
+        "  core3: seq=11 ack=10 core_id=3 running=0xaa0b0036 api=0x90000003 result=0\n";
+    auto hs = cv84x6_vit::parse_mbox_info_text(segv_txt);
+    CHECK(hs.available && !hs.degraded && hs.fails == 1 && hs.crashed_core_mask == ((1u << 1) | (1u << 3)),
+          "10160 Core 1 & Core 3 SIGSEGV mbox_info parsed");
+  }
+
+  // 3) End-to-end engine fault-isolation tests via fake_bm
+  constexpr int kVocab = 128;
+  constexpr int kHidden = 2048;
+  char tmpl[] = "/tmp/q36m_vitguard_XXXXXX";
+  char* dir = mkdtemp(tmpl);
+  CHECK(dir != nullptr, "mkdtemp vitguard");
+  if (!dir) return;
+  const std::string bmodel_path = write_temp_embed_w8(dir, kVocab, kHidden);
+  const std::string mbox_path = std::string(dir) + "/mbox_info";
+
+  auto run_vit_fault_case = [&](const char* label, int mode) {
+    // mode 0: silent timeout (vit returns true without writing output -> sentinel untouched)
+    // mode 1: post-launch mbox SIGSEGV (vit writes output, but mbox_info flips to Core 1/3 0xAA0B0036 & fails=1)
+    // mode 2: invalid output shape (vit corrupts out0.shape.num_dims = 0)
+    {
+      std::ofstream ofs(mbox_path, std::ios::binary | std::ios::trunc);
+      ofs << "mbox: started=1 degraded=0 deferred=0 fails=0 irqs=0 irq=123 submodule_irq=-1\n"
+          << "  core0: seq=10 ack=10 core_id=0 running=0xaa55040a api=0x90000003 result=0\n"
+          << "  core1: seq=10 ack=10 core_id=1 running=0xaa55040a api=0x90000003 result=0\n"
+          << "  core2: seq=10 ack=10 core_id=2 running=0xaa55040a api=0x90000003 result=0\n"
+          << "  core3: seq=10 ack=10 core_id=3 running=0xaa55040a api=0x90000003 result=0\n";
+    }
+    setenv("CV_BMTPU_MBOX_INFO_PATH", mbox_path.c_str(), 1);
+    setenv("CV_Q36M_EMBED_MEM", "mmap", 1);
+    setenv("CV_Q36M_PACKED_SCALES", "host", 1);
+
+    fake_bm::reset();
+    FakeNetHolder holder;
+    populate_qwen36_moe_fused4_nets(holder, {256, 512}, kVocab, /*with_vit=*/true);
+
+    int total_launches = 0;
+    fake_bm::on_launch = [&](const std::string& net, const bm_tensor_t*, int,
+                             bm_tensor_t* outs, int out_num) {
+      ++total_launches;
+      if (net == "vit" && out_num > 0) {
+        if (mode == 0) {
+          // Simulate Bmruntime::launch_ir() + bmdrv_thread_sync_api() silently swallowing -ETIMEDOUT:
+          // undo fake_bm's default 4-byte output stamp so the 0x7FC1 sentinel remains untouched.
+          if (void* p = fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr)) {
+            std::fill_n(static_cast<uint16_t*>(p), 32, uint16_t(0x7FC1u));
+          }
+          return;
+        }
+        if (mode == 1) {
+          if (void* p = fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr)) {
+            auto* u = static_cast<uint16_t*>(p);
+            for (int i = 0; i < 4 * kHidden; ++i) u[i] = f32_to_bf16(0.25f);
+          }
+          std::ofstream ofs(mbox_path, std::ios::binary | std::ios::trunc);
+          ofs << "mbox: started=1 degraded=0 deferred=0 fails=1 irqs=0 irq=123 submodule_irq=-1\n"
+              << "  core0: seq=11 ack=10 core_id=0 running=0xaa550036 api=0x90000003 result=0\n"
+              << "  core1: seq=11 ack=10 core_id=1 running=0xaa0b0036 api=0x90000003 result=0\n"
+              << "  core2: seq=11 ack=10 core_id=2 running=0xaa550036 api=0x90000003 result=0\n"
+              << "  core3: seq=11 ack=10 core_id=3 running=0xaa0b0036 api=0x90000003 result=0\n";
+          return;
+        }
+        if (mode == 2) {
+          if (void* p = fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr)) {
+            auto* u = static_cast<uint16_t*>(p);
+            for (int i = 0; i < 4 * kHidden; ++i) u[i] = f32_to_bf16(0.25f);
+          }
+          outs[0].shape.num_dims = 0;
+        }
+      }
+    };
+
+    void* h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 512);
+    CHECK(h != nullptr, (std::string(label) + ": open").c_str());
+    if (h) {
+      const int np = 16;
+      std::vector<float> px(size_t(np) * 1536, 0.1f);
+      std::vector<int32_t> pid(size_t(np) * 2, 0);
+      std::vector<int32_t> pidx(size_t(np) * 4, 0);
+      std::vector<float> pw(size_t(np) * 4, 0.25f);
+      std::vector<uint16_t> vout(size_t(np / 4) * kHidden, 0);
+
+      bool ok_vit = cv_q36m_vit(h, np, px.data(), pid.data(), pidx.data(), pw.data(), vout.data());
+      CHECK(!ok_vit, (std::string(label) + ": run_vit must fail").c_str());
+      const std::string err = cv_q36m_last_error();
+      if (mode == 1) {
+        CHECK(err.find("core1=0xaa0b0036") != std::string::npos &&
+                  err.find("core3=0xaa0b0036") != std::string::npos,
+              "mode1 error names crashed Core 1 & Core 3 flags");
+      }
+      const int launches_after_vit = total_launches;
+      int32_t tok = 5;
+      int next_tok = -1;
+      bool ok_app = cv_q36m_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next_tok, nullptr);
+      CHECK(!ok_app, (std::string(label) + ": follow-on append must fail while fault latched").c_str());
+      CHECK(total_launches == launches_after_vit,
+            (std::string(label) + ": 0 follow-on TPU launches after vit fault").c_str());
+      bool ok_vit2 = cv_q36m_vit(h, np, px.data(), pid.data(), pidx.data(), pw.data(), vout.data());
+      CHECK(!ok_vit2 && total_launches == launches_after_vit,
+            (std::string(label) + ": follow-on vit blocked with 0 TPU launches").c_str());
+      cv_q36m_close(h);
+    }
+    unsetenv("CV_BMTPU_MBOX_INFO_PATH");
+    unsetenv("CV_Q36M_EMBED_MEM");
+    unsetenv("CV_Q36M_PACKED_SCALES");
+  };
+
+  run_vit_fault_case("vit_silent_timeout_sentinel", 0);
+  run_vit_fault_case("vit_mbox_c906_sigsegv", 1);
+  run_vit_fault_case("vit_invalid_out_shape", 2);
+
+  std::remove(mbox_path.c_str());
+  std::remove((std::string(dir) + "/embed_w8.bin").c_str());
+  std::remove((std::string(dir) + "/model.bmodel").c_str());
+  rmdir(dir);
+}
+
 }  // namespace
 
 int main() {
@@ -994,6 +1138,7 @@ int main() {
   test_engine_full_lifecycle("mmap", "host", "mmap+host_scales");
   test_engine_full_lifecycle("host", "ion", "host+ion_scales");
   test_long_context_pf_fa_safety();
+  test_vit_guard_and_fault_isolation();
   std::printf("test_qwen36_moe_fast_engine: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }
