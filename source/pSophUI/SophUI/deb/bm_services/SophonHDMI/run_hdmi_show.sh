@@ -67,7 +67,13 @@ if [ "$CPU_MODEL" == "bm1688" ] || [ "$CPU_MODEL" == "cv186ah" ] || [ "$CPU_MODE
         }
         export -f SOPHON_QT_1
 
-        get_edid=$(sudo get-edid -b 11 2>/dev/null | parse-edid 2>/dev/null | awk '/DisplaySize/ {if ($2 == 0 || $3 == 0) {print ""} else{print "get-edid"}}')
+        # cv84x6 的 HDMI EDID 挂在 i2c bus 12，其余同族平台为 11
+        if [ "$CPU_MODEL" == "cv84x6" ]; then
+                edid_bus=12
+        else
+                edid_bus=11
+        fi
+        get_edid=$(sudo get-edid -b "$edid_bus" 2>/dev/null | parse-edid 2>/dev/null | awk '/DisplaySize/ {if ($2 == 0 || $3 == 0) {print ""} else{print "get-edid"}}')
         if [ "$get_edid" == ""  ]; then
                 export QT_QPA_EGLFS_PHYSICAL_WIDTH=487
                 export QT_QPA_EGLFS_PHYSICAL_HEIGHT=274
