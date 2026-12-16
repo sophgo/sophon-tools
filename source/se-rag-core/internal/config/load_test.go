@@ -47,7 +47,7 @@ func loadWithEnv(t *testing.T, path string, env map[string]string) (Config, erro
 
 // ---- 无配置 / 仅文件 / 仅环境 / 混合 ----
 
-// 无任何配置：全部取默认值（CF 优先、6s/18s、内置模型）。
+// 无任何配置：全部取默认值（仅 CF、6s/18s、内置模型）。
 func TestLoadNoConfigUsesDefaults(t *testing.T) {
 	cfg, err := loadWithEnv(t, "", nil)
 	if err != nil {
@@ -60,6 +60,11 @@ func TestLoadNoConfigUsesDefaults(t *testing.T) {
 	p := cfg.Products[0]
 	if p.Embedder.APIKey != "" || p.Reranker.APIKey != "" {
 		t.Error("no config should mean builtin key")
+	}
+	for _, provider := range []Provider{p.Embedder, p.Reranker} {
+		if urls := provider.EffectiveBaseURLs(cfg.Gateway); len(urls) != 1 || urls[0] != GatewayBaseURL {
+			t.Errorf("%s default URLs = %v, want CF only", provider.Model, urls)
+		}
 	}
 	if p.Embedder.Model != BuiltinEmbeddingModel || p.Embedder.Dim != BuiltinEmbeddingDim {
 		t.Errorf("embedder = %s/%d, want builtin model/dim", p.Embedder.Model, p.Embedder.Dim)
@@ -232,6 +237,17 @@ func TestLoadEmptyValueSemantics(t *testing.T) {
 	}
 	if got := cfg.Gateway.Chain(); len(got) != 1 || got[0] != GatewayBaseURL {
 		t.Errorf("empty fallback must disable second hop, chain = %v", got)
+	}
+}
+
+func TestEmptyFallbackEnvClearsFileBackup(t *testing.T) {
+	path := writeConfig(t, `{"gateway":{"primary_url":"http://127.0.0.1:8080/v1","fallback_url":"http://127.0.0.1:8081/v1"}}`)
+	cfg, err := loadWithEnv(t, path, map[string]string{"SE_RAG_FALLBACK_URL": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Gateway.Chain(); len(got) != 1 || got[0] != "http://127.0.0.1:8080/v1" {
+		t.Errorf("empty env should clear the file backup only, got %v", got)
 	}
 }
 
@@ -422,8 +438,8 @@ func TestLoadErrorsNeverLeakKeys(t *testing.T) {
 // gateway 段：合法取值全部生效，时长按 Go duration 解析。
 func TestLoadGatewaySection(t *testing.T) {
 	cfg, err := loadWithEnv(t, writeConfig(t, `{"gateway":{
-	  "primary_url":"https://cf.example/v1",
-	  "fallback_url":"https://fc.example/v1",
+	  "primary_url":"http://127.0.0.1:8080/v1",
+	  "fallback_url":"http://127.0.0.1:8081/v1",
 	  "attempt_timeout":"2500ms",
 	  "failover_budget":"9s",
 	  "allow_http_fallback":false
@@ -432,7 +448,7 @@ func TestLoadGatewaySection(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	g := cfg.Gateway
-	if g.PrimaryURL != "https://cf.example/v1" || g.FallbackURL != "https://fc.example/v1" {
+	if g.PrimaryURL != "http://127.0.0.1:8080/v1" || g.FallbackURL != "http://127.0.0.1:8081/v1" {
 		t.Errorf("urls = %q / %q", g.PrimaryURL, g.FallbackURL)
 	}
 	if g.AttemptTimeout != 2500*time.Millisecond {
@@ -519,8 +535,8 @@ func TestShippedExampleConfigLoads(t *testing.T) {
 	if !cfg.Gateway.AllowHTTPFallback {
 		t.Error("example should keep the plain-HTTP fallback enabled")
 	}
-	// 默认链仍是 CF → FC
-	if chain := cfg.Gateway.Chain(); len(chain) != 2 || chain[0] != GatewayBaseURL {
+	// 示例配置没有备用网关
+	if chain := cfg.Gateway.Chain(); len(chain) != 1 || chain[0] != GatewayBaseURL {
 		t.Errorf("example gateway chain = %v", chain)
 	}
 }

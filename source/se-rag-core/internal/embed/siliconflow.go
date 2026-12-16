@@ -7,7 +7,7 @@ import (
 )
 
 // siliconflowEmbedder：OpenAI 兼容 /embeddings 接口，内置 key 时对 Embed 整体限流。
-// baseURLs 为有序网关地址列表（默认 CF → FC），请求按网关链故障转移，首个可用网关命中。
+// baseURLs 为有序网关地址列表（默认仅 CF），请求按网关链故障转移，首个可用网关命中。
 type siliconflowEmbedder struct {
 	baseURLs []string
 	apiKey   string
@@ -16,7 +16,7 @@ type siliconflowEmbedder struct {
 	limiter  *EmbeddingLimiter
 	gw       config.Gateway
 	// builtin 是否使用内置 key：决定是否适用内置链专属能力（单次上限、端口/明文降级）。
-	// 不能用 len(baseURLs) 代替——关闭备用网关的内置链是单地址，仍应按 Gateway 策略执行。
+	// 不能用 len(baseURLs) 代替——默认内置链是单地址，仍应按 Gateway 策略执行。
 	builtin bool
 	rec     gwRecorder
 }

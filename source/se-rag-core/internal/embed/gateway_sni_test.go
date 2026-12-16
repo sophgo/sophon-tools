@@ -364,11 +364,11 @@ func TestPreferencePersistsAcrossProcess(t *testing.T) {
 
 	st, _ := loadBreakerState()
 	b2 := &gatewayBreaker{until: st.until, prefer: st.prefer, stamp: st.stamp}
-	if got := b2.preferredFor([]string{"https://fc/v1", "https://cf/v1"}, time.Now()); got != "https://cf:80/v1" {
+	if got := b2.preferredFor([]string{"https://localhost/v1", "https://cf/v1"}, time.Now()); got != "https://cf:80/v1" {
 		t.Errorf("preferred = %q, want cf:80 (lost across process)", got)
 	}
 	// 排序后应排首位
-	urls := orderByPreference([]string{"https://fc/v1", "https://cf/v1"}, b2.preferredFor([]string{"https://fc/v1", "https://cf/v1"}, time.Now()))
+	urls := orderByPreference([]string{"https://localhost/v1", "https://cf/v1"}, b2.preferredFor([]string{"https://localhost/v1", "https://cf/v1"}, time.Now()))
 	if urls[0] != "https://cf:80/v1" {
 		t.Errorf("preference not applied: %v", urls)
 	}

@@ -27,7 +27,7 @@ func NewEmbedder(cfg config.Provider) (Embedder, error) {
 
 // NewEmbedderWithGateway 按最终配置与网关策略构造 embedder。
 //
-// 网关策略（单次上限、总预算、明文兜底开关、两跳地址）只对内置 key 生效：
+// 网关策略（单次上限、总预算、明文兜底开关、网关地址）只对内置 key 生效：
 // 自备 key 是单地址直连，不套用单次上限、不做端口/明文降级，也不走故障转移。
 func NewEmbedderWithGateway(cfg config.Provider, gw config.Gateway) (Embedder, error) {
 	switch cfg.Type {

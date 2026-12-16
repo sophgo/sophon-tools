@@ -12,9 +12,9 @@ import (
 	"se-rag-core/internal/config"
 )
 
-// 本文件覆盖「CF 优先 + 有界快速回退 FC」的行为：
-//   - 顺序：无故障时 CF 必须先到；FC 成功粘滞不得颠倒顺序；
-//   - 时限：CF 单次请求（含响应体）受 AttemptTimeout 约束，到点转 FC；
+// 本文件覆盖显式配置本地主备网关时的行为：
+//   - 顺序：无故障时 CF 必须先到；备用网关成功粘滞不得颠倒顺序；
+//   - 时限：CF 单次请求（含响应体）受 AttemptTimeout 约束，到点转备用网关；
 //   - 边界：全链总预算、父 ctx 取消、短预算可用、单地址自备请求不套用 6s；
 //   - 兼容：403/429/5xx 转移、熔断到期回 CF、明文兜底开关。
 //
@@ -90,8 +90,8 @@ func bodyStallServer(t *testing.T, hits *atomic.Int64) *httptest.Server {
 	return srv
 }
 
-// cfThenFC 用真实 siliconflow embedder 跑一次 embedding，返回耗时与服务过的地址。
-func cfThenFC(t *testing.T, p config.Provider, gw config.Gateway) (time.Duration, string, error) {
+// embedOnce 用真实 siliconflow embedder 跑一次 embedding，返回耗时与服务过的地址。
+func embedOnce(t *testing.T, p config.Provider, gw config.Gateway) (time.Duration, string, error) {
 	t.Helper()
 	emb, err := NewEmbedderWithGateway(p, gw)
 	if err != nil {
@@ -120,17 +120,17 @@ func servedBase(raw string) string {
 
 // ---- 顺序 ----
 
-// CF 健康时只请求 CF，一次都不碰 FC。
+// CF 健康时只请求 CF，一次都不碰备用网关。
 func TestCFFirstHealthyOnlyCF(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := countingServer(t, 0, &cfHits, "")
-	fc := countingServer(t, 0, &fcHits, "")
+	backup := countingServer(t, 0, &backupHits, "")
 
-	_, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
-		gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL }))
+	_, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
+		gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL }))
 	if err != nil {
 		t.Fatalf("embed: %v", err)
 	}
@@ -140,37 +140,37 @@ func TestCFFirstHealthyOnlyCF(t *testing.T) {
 	if cfHits.Load() != 1 {
 		t.Errorf("CF hits = %d, want 1", cfHits.Load())
 	}
-	if fcHits.Load() != 0 {
-		t.Errorf("FC must not be contacted when CF is healthy, got %d hits", fcHits.Load())
+	if backupHits.Load() != 0 {
+		t.Errorf("backup must not be contacted when CF is healthy, got %d hits", backupHits.Load())
 	}
 }
 
-// CF 响应头卡住：单次上限到点后必须转 FC 并成功，总耗时接近单次上限而非全链预算。
-func TestCFTimeoutFailsOverToFC(t *testing.T) {
+// CF 响应头卡住：单次上限到点后必须转备用网关并成功，总耗时接近单次上限而非全链预算。
+func TestCFTimeoutFailsOverToBackup(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := stallServer(t, &cfHits)
-	fc := countingServer(t, 0, &fcHits, "")
+	backup := countingServer(t, 0, &backupHits, "")
 
-	elapsed, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
+	elapsed, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 		gwPolicy(func(g *config.Gateway) {
-			g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+			g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 			g.AttemptTimeout = 300 * time.Millisecond
 			g.FailoverBudget = 5 * time.Second
 		}))
 	if err != nil {
-		t.Fatalf("expected FC success after CF timeout, got %v", err)
+		t.Fatalf("expected backup success after CF timeout, got %v", err)
 	}
-	if served != fc.URL {
-		t.Errorf("served = %q, want FC %q", served, fc.URL)
+	if served != backup.URL {
+		t.Errorf("served = %q, want backup %q", served, backup.URL)
 	}
 	if cfHits.Load() == 0 {
 		t.Error("CF was never attempted")
 	}
-	if fcHits.Load() == 0 {
-		t.Error("FC was never attempted")
+	if backupHits.Load() == 0 {
+		t.Error("backup was never attempted")
 	}
 	// 到点即转：不该把 5s 预算全部耗在 CF 上。留足 CI 抖动余量。
 	if elapsed > 3*time.Second {
@@ -179,25 +179,25 @@ func TestCFTimeoutFailsOverToFC(t *testing.T) {
 }
 
 // CF 返回 200 但响应体卡住：同样受单次上限约束（含读完响应体）。
-func TestCFBodyStallFailsOverToFC(t *testing.T) {
+func TestCFBodyStallFailsOverToBackup(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := bodyStallServer(t, &cfHits)
-	fc := countingServer(t, 0, &fcHits, "")
+	backup := countingServer(t, 0, &backupHits, "")
 
-	elapsed, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
+	elapsed, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 		gwPolicy(func(g *config.Gateway) {
-			g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+			g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 			g.AttemptTimeout = 300 * time.Millisecond
 			g.FailoverBudget = 5 * time.Second
 		}))
 	if err != nil {
-		t.Fatalf("expected FC success when CF body stalls, got %v", err)
+		t.Fatalf("expected backup success when CF body stalls, got %v", err)
 	}
-	if served != fc.URL {
-		t.Errorf("served = %q, want FC", served)
+	if served != backup.URL {
+		t.Errorf("served = %q, want backup", served)
 	}
 	if elapsed > 3*time.Second {
 		t.Errorf("body stall failover took %v, expected ~300ms", elapsed)
@@ -209,15 +209,15 @@ func TestBothStallBoundedByBudget(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := stallServer(t, &cfHits)
-	fc := stallServer(t, &fcHits)
+	backup := stallServer(t, &backupHits)
 
 	budget := 900 * time.Millisecond
 	start := time.Now()
 	emb, err := NewEmbedderWithGateway(config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 		gwPolicy(func(g *config.Gateway) {
-			g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+			g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 			g.AttemptTimeout = 200 * time.Millisecond
 			g.FailoverBudget = budget
 		}))
@@ -229,8 +229,8 @@ func TestBothStallBoundedByBudget(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected failure when both gateways stall")
 	}
-	if cfHits.Load() == 0 || fcHits.Load() == 0 {
-		t.Errorf("both hops must be attempted: cf=%d fc=%d", cfHits.Load(), fcHits.Load())
+	if cfHits.Load() == 0 || backupHits.Load() == 0 {
+		t.Errorf("both hops must be attempted: cf=%d backup=%d", cfHits.Load(), backupHits.Load())
 	}
 	// 容差 1.5s 覆盖退避与调度抖动；关键是远小于 maxAttempts × 单次上限的乘积。
 	if limit := budget + 1500*time.Millisecond; elapsed > limit {
@@ -243,13 +243,13 @@ func TestParentContextCancelEndsFast(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := stallServer(t, &cfHits)
-	fc := stallServer(t, &fcHits)
+	backup := stallServer(t, &backupHits)
 
 	emb, err := NewEmbedderWithGateway(config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 		gwPolicy(func(g *config.Gateway) {
-			g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+			g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 			g.AttemptTimeout = 10 * time.Second
 			g.FailoverBudget = 20 * time.Second
 		}))
@@ -278,13 +278,13 @@ func TestShortBudgetStillSendsRequests(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := countingServer(t, 0, &cfHits, "")
-	fc := countingServer(t, 0, &fcHits, "")
+	backup := countingServer(t, 0, &backupHits, "")
 
-	elapsed, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
+	elapsed, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 		gwPolicy(func(g *config.Gateway) {
-			g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+			g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 			g.FailoverBudget = 2 * time.Second
 			// 故意保留默认 6s 单次上限：必须被收紧到预算内，而不是让链一开始就过期。
 			g.AttemptTimeout = config.DefaultAttemptTimeout
@@ -323,7 +323,7 @@ func TestUserKeySingleEndpointNotCappedByAttemptTimeout(t *testing.T) {
 		g.AttemptTimeout = 200 * time.Millisecond
 		g.FailoverBudget = 10 * time.Second
 	})
-	if _, _, err := cfThenFC(t, p, gw); err != nil {
+	if _, _, err := embedOnce(t, p, gw); err != nil {
 		t.Fatalf("single endpoint must not be capped by attempt timeout, got %v", err)
 	}
 	if hits.Load() != 1 {
@@ -333,73 +333,73 @@ func TestUserKeySingleEndpointNotCappedByAttemptTimeout(t *testing.T) {
 
 // ---- 粘滞与熔断 ----
 
-// 旧 FC 粘滞不得颠倒顺序：FC 上次成功过，只要 CF 健康，下一次仍必须先到 CF。
-func TestStickyFCDoesNotInvertOrder(t *testing.T) {
+// 即便上次由备用网关服务，健康的主网关仍应排在首位。
+func TestStickyBackupDoesNotInvertOrder(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := countingServer(t, 0, &cfHits, "")
-	fc := countingServer(t, 0, &fcHits, "")
+	backup := countingServer(t, 0, &backupHits, "")
 
-	gw := gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL })
+	gw := gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL })
 	p := config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2}
 
-	// 先让 FC 拿到一次成功：CF 直接 500，链会转到 FC。
+	// 先让备用网关拿到一次成功：CF 直接 500，链会转到备用网关。
 	broken := countingServer(t, 500, new(atomic.Int64), "")
 	defer broken.Close()
 	brokenGw := gw
 	brokenGw.PrimaryURL = broken.URL
-	if _, served, err := cfThenFC(t, p, brokenGw); err != nil {
+	if _, served, err := embedOnce(t, p, brokenGw); err != nil {
 		t.Fatalf("first call: %v", err)
-	} else if served != fc.URL {
-		t.Fatalf("first call served = %q, want FC", served)
+	} else if served != backup.URL {
+		t.Fatalf("first call served = %q, want backup", served)
 	}
 	// 现在 CF 恢复健康，并清掉冷却（模拟 60s 后冷却到期）。
 	breaker.reset()
 	cfHits.Store(0)
-	fcHits.Store(0)
+	backupHits.Store(0)
 
-	_, served, err := cfThenFC(t, p, gw)
+	_, served, err := embedOnce(t, p, gw)
 	if err != nil {
 		t.Fatalf("second call: %v", err)
 	}
 	if served != cf.URL {
-		t.Errorf("served = %q, want CF again after cooldown (sticky FC must not win)", served)
+		t.Errorf("served = %q, want CF again after cooldown (sticky backup must not win)", served)
 	}
-	if fcHits.Load() != 0 {
-		t.Errorf("FC contacted %d times although CF was healthy", fcHits.Load())
+	if backupHits.Load() != 0 {
+		t.Errorf("backup contacted %d times although CF was healthy", backupHits.Load())
 	}
 }
 
-// 熔断到期后必须回到 CF（不能被 FC 粘滞永久钉住）。
+// 熔断到期后必须回到 CF（不能被备用网关粘滞永久钉住）。
 func TestCooldownExpiryReturnsToCF(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
 	var cfHits atomic.Int64
 	cf := countingServer(t, 0, &cfHits, "")
-	var fcHits atomic.Int64
-	fc := countingServer(t, 0, &fcHits, "")
-	gw := gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL })
+	var backupHits atomic.Int64
+	backup := countingServer(t, 0, &backupHits, "")
+	gw := gwPolicy(func(g *config.Gateway) { g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL })
 
-	// CF 处于冷却期 → 直接走 FC。熔断键是完整接口地址（含 /embeddings），
+	// CF 处于冷却期 → 直接走备用网关。熔断键是完整接口地址（含 /embeddings），
 	// 与 postJSON 内部 markFail 用的键保持一致。
 	breaker.markFail(cf.URL+"/embeddings", time.Now())
-	if _, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2}, gw); err != nil {
+	if _, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2}, gw); err != nil {
 		t.Fatalf("call during cooldown: %v", err)
-	} else if served != fc.URL {
-		t.Fatalf("served = %q, want FC while CF is cooling", served)
+	} else if served != backup.URL {
+		t.Fatalf("served = %q, want backup while CF is cooling", served)
 	}
 
-	// 冷却到期（清空冷却表，保留 FC 的粘滞记录）→ 必须回到 CF。
+	// 冷却到期（清空冷却表，保留备用网关的粘滞记录）→ 必须回到 CF。
 	breaker.mu.Lock()
 	breaker.until = map[string]time.Time{}
 	breaker.mu.Unlock()
 
 	cfHits.Store(0)
-	fcHits.Store(0)
-	if _, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2}, gw); err != nil {
+	backupHits.Store(0)
+	if _, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2}, gw); err != nil {
 		t.Fatalf("call after cooldown: %v", err)
 	} else if served != cf.URL {
 		t.Errorf("served = %q, want CF after cooldown expiry", served)
@@ -407,45 +407,45 @@ func TestCooldownExpiryReturnsToCF(t *testing.T) {
 	if cfHits.Load() == 0 {
 		t.Error("CF never retried after cooldown expiry")
 	}
-	if fcHits.Load() != 0 {
-		t.Errorf("FC still contacted %d times after CF recovered", fcHits.Load())
+	if backupHits.Load() != 0 {
+		t.Errorf("backup still contacted %d times after CF recovered", backupHits.Load())
 	}
 }
 
-// 只有 CF 在冷却时，粘滞的 FC 可以排到前面（省掉一次注定被跳过的检查）。
+// 只有 CF 在冷却时，粘滞的备用网关可以排到前面（省掉一次注定被跳过的检查）。
 //
 // 用不同的 host+path 表示两跳：网关身份（host+path）必须唯一，否则 applyPreference
 // 无从判断粘滞属于哪一跳，会保守地不做重排（见 TestAmbiguousGatewayKeyNotReordered）。
-func TestStickyFCPromotedWhileCFCooling(t *testing.T) {
+func TestStickyBackupPromotedWhileCBackupooling(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
 	// 与生产一致：postJSON 拿到的 urls 已含接口路径（embedder 用 joinPaths 展开）。
-	cf := "https://cf.example/v1"
-	fc := "https://fc.example/v1"
+	cf := "https://127.0.0.1/v1"
+	backup := "https://localhost/v1"
 	cfEp := cf + "/embeddings"
-	fcEp := fc + "/embeddings"
-	breaker.markOK(fcEp)
+	backupEp := backup + "/embeddings"
+	breaker.markOK(backupEp)
 	breaker.markFail(cfEp, time.Now())
 
-	urls := []string{cfEp, fcEp}
+	urls := []string{cfEp, backupEp}
 	pref := breaker.preferredFor(urls, time.Now())
 	got := applyPreference(urls, pref, time.Now())
-	if got[0] != fcEp {
-		t.Errorf("order = %v, want FC first while CF is cooling", got)
+	if got[0] != backupEp {
+		t.Errorf("order = %v, want backup first while CF is cooling", got)
 	}
 }
 
-// CF 健康时，即使 FC 有粘滞记录也不得排到前面——这是 CF 优先的硬约束。
-func TestStickyFCNotPromotedWhileCFHealthy(t *testing.T) {
+// CF 健康时，即使备用网关有粘滞记录也不得排到前面——这是 CF 优先的硬约束。
+func TestStickyBackupNotPromotedWhileCFHealthy(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 
-	cf := "https://cf.example/v1"
-	fc := "https://fc.example/v1"
-	breaker.markOK(fc + "/embeddings")
+	cf := "https://127.0.0.1/v1"
+	backup := "https://localhost/v1"
+	breaker.markOK(backup + "/embeddings")
 
-	urls := []string{cf + "/embeddings", fc + "/embeddings"}
+	urls := []string{cf + "/embeddings", backup + "/embeddings"}
 	pref := breaker.preferredFor(urls, time.Now())
 	if pref == "" {
 		t.Fatal("preference record missing")
@@ -475,27 +475,27 @@ func TestAmbiguousGatewayKeyNotReordered(t *testing.T) {
 
 // ---- 保留能力：状态码转移 / 明文兜底开关 ----
 
-// 403 / 429 / 5xx 仍然转移：CF 返回这些状态时 FC 必须被尝试。
-func TestCFErrorStatusStillFailsOverToFC(t *testing.T) {
+// 403 / 429 / 5xx 仍然转移：CF 返回这些状态时备用网关必须被尝试。
+func TestCFErrorStatusStillFailsOverToBackup(t *testing.T) {
 	for _, status := range []int{403, 429, 500, 503} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			breaker.reset()
 			defer breaker.reset()
 
-			var cfHits, fcHits atomic.Int64
+			var cfHits, backupHits atomic.Int64
 			cf := countingServer(t, status, &cfHits, "")
-			fc := countingServer(t, 0, &fcHits, "")
+			backup := countingServer(t, 0, &backupHits, "")
 
-			_, served, err := cfThenFC(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
+			_, served, err := embedOnce(t, config.Provider{Type: "siliconflow", Model: "BAAI/bge-m3", Dim: 2},
 				gwPolicy(func(g *config.Gateway) {
-					g.PrimaryURL, g.FallbackURL = cf.URL, fc.URL
+					g.PrimaryURL, g.FallbackURL = cf.URL, backup.URL
 					g.FailoverBudget = 5 * time.Second
 				}))
 			if err != nil {
-				t.Fatalf("status %d should fail over to FC: %v", status, err)
+				t.Fatalf("status %d should fail over to backup: %v", status, err)
 			}
-			if served != fc.URL {
-				t.Errorf("status %d served = %q, want FC", status, served)
+			if served != backup.URL {
+				t.Errorf("status %d served = %q, want backup", status, served)
 			}
 		})
 	}
@@ -556,7 +556,7 @@ func TestZeroPolicyFallsBackToDefaults(t *testing.T) {
 
 // 明文兜底预留不超过剩余预算的一半：短预算下链仍然可用。
 func TestFallbackReserveLeavesRoomOnShortBudget(t *testing.T) {
-	f := newFailover([]string{"https://cf.workers.dev/v1", "https://fc/v1"}, gwPolicy(func(g *config.Gateway) {
+	f := newFailover([]string{"https://cf.workers.dev/v1", "https://localhost/v1"}, gwPolicy(func(g *config.Gateway) {
 		g.AttemptTimeout = 1 * time.Second
 		g.FailoverBudget = 2 * time.Second
 	}))
