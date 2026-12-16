@@ -11,7 +11,7 @@ import (
 	"se-rag-core/internal/config"
 )
 
-// 以下测试覆盖网关故障转移链（CF Worker → 阿里云 FC 网关）：
+// 以下测试覆盖网关故障转移链（显式配置两个本地网关）：
 // postJSON / siliconflow embedder 在首网关 5xx/连接失败时轮转到第二网关，两者都失败时有界退出。
 
 func always500(url string, hits *atomic.Int64, fail int64) *httptest.Server {
@@ -26,29 +26,29 @@ func always500(url string, hits *atomic.Int64, fail int64) *httptest.Server {
 	}))
 }
 
-// 主网关 5xx 不可达 → 下一尝试轮转到 FC 网关并成功；两地址都被请求过。
+// 主网关 5xx 不可达 → 下一尝试轮转到备用网关并成功；两地址都被请求过。
 func TestPostJSONFailoverToSecondURL(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := always500("cf", &cfHits, -1)
 	defer cf.Close()
-	fc := always500("fc", &fcHits, 0) // 首次即成功
-	defer fc.Close()
+	backup := always500("backup", &backupHits, 0) // 首次即成功
+	defer backup.Close()
 
 	var out map[string]any
-	if err := postJSON(context.Background(), []string{cf.URL, fc.URL}, "k", map[string]any{}, &out); err != nil {
+	if err := postJSON(context.Background(), []string{cf.URL, backup.URL}, "k", map[string]any{}, &out); err != nil {
 		t.Fatalf("expected failover success, got %v", err)
 	}
 	if cfHits.Load() == 0 {
 		t.Error("primary gateway was never attempted")
 	}
-	if fcHits.Load() == 0 {
+	if backupHits.Load() == 0 {
 		t.Error("fallback gateway was never attempted")
 	}
 }
 
-// 连接层失败（非 HTTP 响应）同样触发轮转：首地址连接拒绝 → FC 成功。
+// 连接层失败（非 HTTP 响应）同样触发轮转：首地址连接拒绝 → 备用网关成功。
 func TestPostJSONFailoverOnConnRefused(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
@@ -89,20 +89,20 @@ func TestPostJSONAllGatewaysFailBounded(t *testing.T) {
 	}
 }
 
-// siliconflow embedder 全链故障转移：CF 5xx → FC 正常返回 embedding。
+// siliconflow embedder 全链故障转移：CF 5xx → 备用网关正常返回 embedding。
 func TestSiliconflowEmbedderFailover(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 	var cfHits atomic.Int64
 	cf := always500("cf", &cfHits, -1)
 	defer cf.Close()
-	fc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0]}]}`))
 	}))
-	defer fc.Close()
+	defer backup.Close()
 
-	e, err := newSiliconflowEmbedder([]string{cf.URL, fc.URL}, "k", "BAAI/bge-m3", 2, false, config.DefaultConfig().Gateway)
+	e, err := newSiliconflowEmbedder([]string{cf.URL, backup.URL}, "k", "BAAI/bge-m3", 2, false, config.DefaultConfig().Gateway)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,20 +118,20 @@ func TestSiliconflowEmbedderFailover(t *testing.T) {
 	}
 }
 
-// reranker 同样带故障转移：CF 5xx → FC 返回精排结果。
+// reranker 同样带故障转移：CF 5xx → 备用网关返回精排结果。
 func TestSiliconflowRerankerFailover(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
 	var cfHits atomic.Int64
 	cf := always500("cf", &cfHits, -1)
 	defer cf.Close()
-	fc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"results":[{"index":0,"relevance_score":0.9}]}`))
 	}))
-	defer fc.Close()
+	defer backup.Close()
 
-	r, err := newSiliconflowReranker([]string{cf.URL, fc.URL}, "k", "BAAI/bge-reranker-v2-m3", config.DefaultConfig().Gateway, false)
+	r, err := newSiliconflowReranker([]string{cf.URL, backup.URL}, "k", "BAAI/bge-reranker-v2-m3", config.DefaultConfig().Gateway, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,28 +147,28 @@ func TestSiliconflowRerankerFailover(t *testing.T) {
 	}
 }
 
-// 4xx 快速失败不轮转：首网关 401 时不请求 FC（键/路径错误在任何网关都会复现）。
+// 4xx 快速失败不轮转：首网关 401 时不请求备用网关（键/路径错误在任何网关都会复现）。
 func TestPostJSONNoFailoverOn4xx(t *testing.T) {
 	breaker.reset()
 	defer breaker.reset()
-	var cfHits, fcHits atomic.Int64
+	var cfHits, backupHits atomic.Int64
 	cf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfHits.Add(1)
 		w.WriteHeader(401)
 	}))
 	defer cf.Close()
-	fc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fcHits.Add(1)
+	backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backupHits.Add(1)
 		w.WriteHeader(200)
 	}))
-	defer fc.Close()
+	defer backup.Close()
 
 	var out map[string]any
-	err := postJSON(context.Background(), []string{cf.URL, fc.URL}, "k", map[string]any{}, &out)
+	err := postJSON(context.Background(), []string{cf.URL, backup.URL}, "k", map[string]any{}, &out)
 	if err == nil {
 		t.Fatal("expected auth error")
 	}
-	if fcHits.Load() != 0 {
-		t.Errorf("fallback attempted %d times on 4xx, want 0", fcHits.Load())
+	if backupHits.Load() != 0 {
+		t.Errorf("fallback attempted %d times on 4xx, want 0", backupHits.Load())
 	}
 }

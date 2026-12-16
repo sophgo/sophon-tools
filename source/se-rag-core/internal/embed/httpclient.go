@@ -33,13 +33,13 @@ const maxAttempts = 6
 // 443 上的 SNI 阻断未必覆盖这些端口：实测同一 Worker 在 2053/2083/2087/2096/8443
 // 均可正常返回向量。但在按 SNI 匹配的深度阻断下（被测主机实测）所有 HTTPS 端口一律
 // RST，此时唯一还能走的通道是明文 HTTP（80）——见 gatewayHTTPFallbackPort。
-// 仅对 Cloudflare 域名有意义——fcapp.run 等其它网关没有这套端口，不能套用。
+// 仅对 *.workers.dev 生效。
 var gatewayAltPorts = []string{"2053", "2083", "2087", "2096", "8443"}
 
 // gatewayHTTPFallbackPort 显式 HTTP 的最后兜底端口。
 // 阻断规则按 TLS SNI 匹配时，明文 HTTP 根本没有 SNI 可供匹配，因此能穿过去：
 // 被测主机实测 443 与全部 5 个备用 HTTPS 端口均 RST，而 80 端口返回 200 + 合法
-// 1024 维向量。这是「TLS 全端口被封」时仍然保住第二跳的唯一通道。
+// 1024 维向量。这是「TLS 全端口被封」时访问同一 Worker 的最后通道。
 const gatewayHTTPFallbackPort = "80"
 
 // httpFallbackReserve 为明文 HTTP 兜底预留的预算上限。
@@ -98,7 +98,7 @@ func newGatewayAwareClient(base DialContext) *http.Client {
 type gatewayBreaker struct {
 	mu    sync.Mutex
 	until map[string]time.Time
-	// prefer 按「网关身份」(stickyKey = host+去掉接口后缀的 path) 记录上次成功服务的完整地址。
+	// prefer 按「网关身份」(stickyKey = host+接口 path) 记录上次成功服务的完整地址。
 	// 必须按 key 分开记：embeddings 与 rerank 是不同的 path，共用一个槽位会互相覆盖，
 	// 导致其中一个永远用不上粘滞（实测正是如此）。
 	prefer map[string]preferEntry
@@ -293,7 +293,7 @@ func (b *gatewayBreaker) markOK(url string) {
 		changed = true
 	}
 	// 记住这条能用的路径：下次进程直接从它开始，不必重付失效链路的代价。
-	// 键剥掉接口后缀，这样 base 地址列表也能查到它（见 stickyKey）。
+	// 按主机和完整接口路径分别记录（见 stickyKey）。
 	k := stickyKey(url)
 	if k != "" {
 		if cur, ok := b.prefer[k]; !ok || cur.URL != url {
@@ -364,9 +364,7 @@ func promotePreferred(urls []string, prefer string) []string {
 //   - 通道替换（同一网关换成上次可用的端口/scheme）生效，但只改通道不改接口路径；
 //   - 位置提升只在「prefer 就是配置里的第一跳」或「配置里的第一跳正在熔断冷却」时生效。
 //
-// 后半条是 CF 优先改造的硬约束：内置链默认 CF → FC，若允许粘滞把 FC 提到首位，
-// 一次 FC 成功就会让后续调用长期绕开健康的 CF，把 CF 优先变成名义上的。
-// 而 CF 处于冷却时提升 FC 只是省掉一次注定被 pickURL 跳过的检查，不改变语义。
+// 显式指定备用网关时，备用网关的成功记录不能让请求绕过健康的主网关。
 //
 // 前置条件：prefer 的网关身份（host+path）必须在链里唯一。链里两跳共享同一身份时
 // （如同一主机不同端口部署了两个网关）无法判断 prefer 属于哪一跳，此时一律不动。
@@ -550,7 +548,7 @@ type failover struct {
 	// multiHop 网关列表是否多于一个。
 	multiHop bool
 	// builtin 本次请求是否使用内置 key（内置链的策略才适用单次上限/端口降级/明文兜底）。
-	// 不能拿 len(urls) 代替：关闭 fallback 的内置链是单地址，但它仍应按 Gateway
+	// 不能拿 len(urls) 代替：默认内置链是单地址，但它仍应按 Gateway
 	// 策略执行；反过来自备 key 即使被配置成多地址也不该套用这些限制。
 	builtin bool
 	// deadline 全链总时限（= 开始时刻 + FailoverBudget）。
@@ -610,8 +608,7 @@ func (f *failover) wantsFallbackReserve(u string, plainHTTPTried map[string]bool
 // attemptDeadline 单次尝试的截止时刻。
 //
 // 内置链：min(全链 deadline − 明文兜底预留, now + AttemptTimeout)。
-// 这是 CF 优先策略的核心——第一跳卡住（TLS 黑洞 / 响应体不返回）时最多花
-// AttemptTimeout 就让位给第二跳，而不是一次尝试吃光 18s 预算、让 FC 根本没机会。
+// 单次尝试超时后，剩余预算可用于同一 Worker 的其他通道或显式配置的备用网关。
 //
 // 关键：预留必须从**全链** deadline 扣，再与单次上限取 min；不能先裁到
 // now+AttemptTimeout 再扣预留——默认 6s 上限 + 9s 预留会得到 now−3s，
@@ -687,13 +684,13 @@ func postJSONWithPolicy(ctx context.Context, urls []string, key string, payload,
 //
 // builtin=true 才适用内置链专属能力（单次尝试上限、CF 备用端口降级、明文兜底、
 // 粘滞通道迁移）；builtin=false（用户自备 key）严格使用最终配置给出的地址，
-// 不被任何缓存重定向或降级——不能只看 len(urls)：关闭 fallback 的内置链是单地址，
+// 不被任何缓存重定向或降级——不能只看 len(urls)：默认内置链是单地址，
 // 但它仍应按 Gateway 策略执行。
 //
-// 顺序语义（内置 key 默认链 CF → FC）：
-//   - 无故障、无有效熔断时 first 必须是 CF：粘滞偏好只能把「已验证可用的通道」
-//     提到首位，且仅在它属于当前链时；旧版按 FC 排位留下的粘滞记录不会颠倒顺序。
-//   - CF 单次请求（含读完响应体）最多 AttemptTimeout，到点立即转 FC。
+// 内置 key 的请求策略：
+//   - 默认仅使用 CF，只有显式配置备用网关后才跨网关转移。
+//   - 粘滞记录只对当前列表内的网关生效，主网关健康时优先使用。
+//   - 单次请求（含读完响应体）最多 AttemptTimeout。
 //   - 全链 FailoverBudget（含退避）是硬时限，并尊重更短的父 ctx。
 //   - 保留既有能力：403/408/429/5xx 与连接错误触发转移、失败熔断 60s、
 //     CF 备用 HTTPS 端口降级、可关闭的明文 HTTP 兜底。
@@ -796,7 +793,7 @@ func postJSONWithPolicyFor(ctx context.Context, urls []string, key string, paylo
 					}
 				}
 				// 明文 HTTP 兜底：按 SNI 匹配的阻断对没有 SNI 的明文请求无效，
-				// 这是 TLS 全端口被封时保住第二跳的最后通道。
+				// 这是 TLS 全端口被封时访问同一 Worker 的最后通道。
 				if f.gw.AllowHTTPFallback && supportsAltPorts(u) && !plainHTTPTried[base] {
 					if plain, ok := toPlainHTTP(u, gatewayHTTPFallbackPort); ok {
 						plainHTTPTried[base] = true

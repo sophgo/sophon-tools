@@ -9,7 +9,7 @@ import (
 )
 
 // 本次改造要求「配置契约、超时默认值、网关顺序」在代码与文档之间一致。
-// 这类一致性靠人肉维护必然漂移（历史上已经出现过 FC-first 与 12s/18s 的矛盾），
+// 这类一致性靠人肉维护必然漂移（历史上已经出现过 12s/18s 的矛盾），
 // 因此在测试里把它们钉住。
 
 // sourceRoot 仓库内 se-rag-core 的根目录（测试从 cmd/se-rag 运行）。
@@ -32,7 +32,7 @@ func readRepoFile(t *testing.T, rel string) string {
 }
 
 // 版本只有一个权威来源：release.sh 的默认 VERSION。
-// 这里校验它是 2.0.0，并确保 README 的构建示例与之一致。
+// 这里校验它是 2.0.1，并确保 README 的构建示例与之一致。
 func TestVersionSingleSource(t *testing.T) {
 	sh := readRepoFile(t, "release.sh")
 	m := regexp.MustCompile(`VERSION="\$\{2:-([0-9]+\.[0-9]+\.[0-9]+)\}"`).FindStringSubmatch(sh)
@@ -40,8 +40,8 @@ func TestVersionSingleSource(t *testing.T) {
 		t.Fatal("release.sh: VERSION 默认值无法解析（版本权威来源缺失）")
 	}
 	want := m[1]
-	if want != "2.0.0" {
-		t.Errorf("release.sh 默认版本 = %s, want 2.0.0", want)
+	if want != "2.0.1" {
+		t.Errorf("release.sh 默认版本 = %s, want 2.0.1", want)
 	}
 	// 其它地方不应再各自定义版本号：README 的示例必须用同一个值。
 	readme := readRepoFile(t, "README.md")
@@ -49,21 +49,17 @@ func TestVersionSingleSource(t *testing.T) {
 		t.Errorf("README 的构建示例未使用 release.sh 的实际默认版本 %s", want)
 	}
 	// 不能残留旧版本作为「默认版本」的说明
-	if strings.Contains(readme, "release.sh all 1.9.0") {
-		t.Error("README 仍在宣传旧默认版本 1.9.0")
+	if strings.Contains(readme, "release.sh all 2.0.0") {
+		t.Error("README 仍在宣传旧默认版本 2.0.0")
 	}
 }
 
-// 网关默认顺序必须是 CF → FC。代码里有配置测试，这里再从文档侧钉一遍，
-// 避免文档继续写「FC 为主」而与实现矛盾。
-func TestDocsDescribeCFFirst(t *testing.T) {
+func TestDocsDescribeCFOnly(t *testing.T) {
 	readme := readRepoFile(t, "README.md")
-	if !strings.Contains(readme, "CF 优先") {
-		t.Error("README 未说明默认 CF 优先")
-	}
-	// 旧的「FC3.0（主）」表格措辞必须消失
-	if strings.Contains(readme, "FC3.0（主）") {
-		t.Error("README 仍把 FC 描述为主网关（与 CF 优先实现矛盾）")
+	for name, body := range map[string]string{"README": readme, "help": captureStdout(t, printUsage)} {
+		if !strings.Contains(body, "默认仅使用 Cloudflare Worker") || !strings.Contains(body, "SE_RAG_FALLBACK_URL") {
+			t.Errorf("%s 未说明默认网关和显式备用配置", name)
+		}
 	}
 	// 旧文档里 12s 与 18s 混用的矛盾说明必须消除
 	if strings.Contains(readme, "转移总预算 12s") {

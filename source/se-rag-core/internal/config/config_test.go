@@ -40,24 +40,14 @@ func TestEffectiveKeyUsesBuiltinWhenEmpty(t *testing.T) {
 	}
 }
 
-// 默认链 CF → FC：CF 是第一跳，FC 是 CF 超时后的快速回退。
-func TestDefaultGatewayIsCFFirst(t *testing.T) {
+func TestDefaultGatewayIsCFOnly(t *testing.T) {
 	g := DefaultConfig().Gateway
-	if g.PrimaryURL != GatewayBaseURL {
-		t.Errorf("default primary = %q, want CF %q", g.PrimaryURL, GatewayBaseURL)
+	const worker = "https://se-rag-gateway.zetao-zhang.workers.dev/v1"
+	if g.PrimaryURL != worker || g.FallbackURL != "" {
+		t.Errorf("default gateway = %q / %q, want only %q", g.PrimaryURL, g.FallbackURL, worker)
 	}
-	if g.FallbackURL != GatewayFCBaseURL {
-		t.Errorf("default fallback = %q, want FC %q", g.FallbackURL, GatewayFCBaseURL)
-	}
-	if !containsGatewayHost(GatewayBaseURL, "workers.dev") {
-		t.Errorf("primary %q should be the Cloudflare worker", GatewayBaseURL)
-	}
-	if !containsGatewayHost(GatewayFCBaseURL, "fcapp.run") {
-		t.Errorf("fallback %q should be the Alibaba FC gateway", GatewayFCBaseURL)
-	}
-	chain := g.Chain()
-	if len(chain) != 2 || chain[0] != GatewayBaseURL || chain[1] != GatewayFCBaseURL {
-		t.Errorf("chain = %v, want [CF FC]", chain)
+	if chain := g.Chain(); len(chain) != 1 || chain[0] != worker {
+		t.Errorf("chain = %v, want only %q", chain, worker)
 	}
 	if g.AttemptTimeout != DefaultAttemptTimeout {
 		t.Errorf("attempt timeout = %v, want %v", g.AttemptTimeout, DefaultAttemptTimeout)
@@ -68,15 +58,6 @@ func TestDefaultGatewayIsCFFirst(t *testing.T) {
 	if !g.AllowHTTPFallback {
 		t.Error("plain HTTP fallback should default to enabled")
 	}
-}
-
-func containsGatewayHost(raw, suffix string) bool {
-	for i := 0; i+len(suffix) <= len(raw); i++ {
-		if raw[i:i+len(suffix)] == suffix {
-			return true
-		}
-	}
-	return false
 }
 
 // 内建模型与维度：内置 key 的白名单只有这两个模型。
@@ -123,11 +104,11 @@ func TestUserKeyOverrides(t *testing.T) {
 	}
 }
 
-// 故障转移链：内置 key → [CF 网关（主）, FC 网关（备）]；自备 key → 单地址直达（无故障转移项）。
+// 故障转移链：内置 key 默认仅走 CF；自备 key → 单地址直达（无故障转移项）。
 func TestEffectiveBaseURLs(t *testing.T) {
 	g := DefaultConfig().Gateway
 	p := DefaultConfig().Products[0].Embedder
-	want := []string{GatewayBaseURL, GatewayFCBaseURL}
+	want := []string{GatewayBaseURL}
 	if got := p.EffectiveBaseURLs(g); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("builtin effective base urls = %v, want %v", got, want)
 	}
@@ -168,9 +149,9 @@ func TestGatewayChainDedup(t *testing.T) {
 
 	// 主地址为空 → 回落默认 CF
 	g.PrimaryURL = ""
-	g.FallbackURL = GatewayFCBaseURL
-	if got := g.Chain(); len(got) != 2 || got[0] != GatewayBaseURL {
-		t.Errorf("empty primary chain = %v, want [CF FC]", got)
+	g.FallbackURL = "http://127.0.0.1:8081/v1"
+	if got := g.Chain(); len(got) != 2 || got[0] != GatewayBaseURL || got[1] != g.FallbackURL {
+		t.Errorf("empty primary chain = %v, want CF and explicit fallback", got)
 	}
 }
 

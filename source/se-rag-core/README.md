@@ -20,7 +20,7 @@ SE 系列知识库的 **Go RAG 检索核心**，替代现行 Python 栈（numpy 
 - **供应商可切换**：siliconflow / sophnet 两族 embedding 与 reranker，可配置不写死
 - **内置默认 key（混淆内嵌）**：预置 siliconflow 免费 key，源码中以 XOR 混淆字节内嵌（不落明文）；模型固定 `BAAI/bge-m3`（embedding）与 `BAAI/bge-reranker-v2-m3`（rerank）；使用内置 key 时强制限流（并发≤1、单次≤2段落）；用户自备 key 放开
 - **分层配置**：`/etc/se-rag-core/config.json`（`SE_RAG_CONFIG` 可指定替代路径）+ `OPENAI_*` / `SE_RAG_*` 环境变量，逐字段合并、环境层整体优于文件层；未知字段与非法值明确报错且不泄露密钥（见下文「供应商配置」）
-- **内置网关 CF 优先 + 有界快速回退**：内置 key 请求先走 Cloudflare Worker（`*.workers.dev`，对 DNS 污染走 IP 优先 + DoH 兜底拨号），单次请求（含读完响应体）最多 6s，到点立即转阿里云函数计算 FC3.0（`*.fcapp.run`，国内直连免备案）；全链 18s 预算含退避，两者均不可达时降级纯 BM25（见下文「内置网关故障转移链」）
+- **内置网关**：embedding 和 rerank 默认仅使用 Cloudflare Worker。单次请求上限 6s，含退避的总预算 18s。可显式配置备用网关（见下文「内置网关与重试」）。
 - **供应商切换校验**：索引记录 embedding 指纹（`<provider>.<model>@<dim>`），切换供应商/模型后 `se-rag doctor` 检测并提示重建
 - **检索输出含来源信息**：每条结果标记源文件的相对路径与片段行号区间
 - **中文分词（BM25 兜底召回）**：汉字序列按 2-gram 滑窗切分（无词典、纯 Go 静态实现），
@@ -69,8 +69,8 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/se-rag-arm64 ./cmd/se-rag
 ### 统一 release.sh（对齐 sophon-tools M1 规范）
 
 ```bash
-bash release.sh all 2.0.0       # 同时产出 arm64 + amd64
-bash release.sh arm64 2.0.0     # 仅 arm64
+bash release.sh all 2.0.1       # 同时产出 arm64 + amd64
+bash release.sh arm64 2.0.1     # 仅 arm64
 # 产物目录（可用 OUTPUT_DIR 覆盖，默认 <repo>/output/se-rag-core/）
 ```
 
@@ -185,7 +185,7 @@ cd example
   "reranker":  { "base_url": "...", "api_key": "...", "model": "..." },
   "gateway": {
     "primary_url": "https://se-rag-gateway.zetao-zhang.workers.dev/v1",
-    "fallback_url": "https://se-rag-gateway-chrzlcfiqt.cn-hangzhou.fcapp.run/v1",
+    "fallback_url": "",
     "attempt_timeout": "6s",
     "failover_budget": "18s",
     "allow_http_fallback": true
@@ -208,6 +208,7 @@ cd example
 
 | 变量 | 作用 |
 |------|------|
+| `SE_RAG_GATEWAY_URL` / `SE_RAG_FALLBACK_URL` | 内置 key 的主网关和可选备用网关 |
 | `SE_RAG_CONFIG` | 配置文件路径（默认 `/etc/se-rag-core/config.json`） |
 | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | 自备 openai 兼容服务地址与 key（embed / rerank 共用） |
 | `OPENAI_EMBEDDING_MODEL` / `OPENAI_RERANKING_MODEL` | 两个模型名 |
@@ -215,7 +216,7 @@ cd example
 | `SE_RAG_EMBED_BASE_URL` / `SE_RAG_RERANK_BASE_URL` | 分 provider 的地址 |
 | `SE_RAG_EMBED_MODEL` / `SE_RAG_RERANK_MODEL` / `SE_RAG_EMBED_DIM` | 分 provider 的模型与维度 |
 
-普通空字符串视为「未提供」（`export X=` 不会覆盖任何东西）。
+除 `SE_RAG_FALLBACK_URL` 置空会禁用备用网关外，空字符串视为「未提供」。
 
 ### key 归属与 `-builtin-key`
 
@@ -266,38 +267,28 @@ SE_RAG_EMBED_KEY=sk-a SE_RAG_RERANK_KEY=sk-b \
 > `SE_RAG_EMBED_KEY` / `SE_RAG_RERANK_KEY` 环境变量注入自备 key（也即放开限流），
 > 切勿在公共镜像或日志中泄露内置 key。
 
-## 内置网关故障转移链
+## 内置网关与重试
 
-内置 key 的上游链路为「网关 → SiliconFlow 源站」，网关承担鉴权与模型白名单（仅两模型）。为消除单点，
-内置网关部署了两份同协议镜像，**默认 CF 优先**，失败或超时后自动切到 FC：
+使用内置 key 时，embedding 和 rerank 默认仅使用 Cloudflare Worker
+`https://se-rag-gateway.zetao-zhang.workers.dev/v1`，分别请求 `/embeddings` 和 `/rerank`。
+超时、请求失败或熔断时，默认不会切换到其他网关。查询时 embedding 失败会降级为纯 BM25，
+精排失败则保留融合排序。
 
-| 顺序 | 网关 | 地址 | 说明 |
-|------|------|------|------|
-| 1 | Cloudflare Worker（主） | `se-rag-gateway.zetao-zhang.workers.dev` | 边缘覆盖最好；对 `*.workers.dev` DNS 污染走 IP 优先 + DoH 兜底拨号，作用范围仅限该域名。单次请求（含读完响应体）最多 6s |
-| 2 | 阿里云函数计算 FC3.0（备） | `se-rag-gateway-chrzlcfiqt.cn-hangzhou.fcapp.run` | CF 超时/失败后的快速回退；国内直连免备案，实测延迟 0.07s 级；`fcapp.run` 走系统 DNS |
-| 3 | 纯 BM25（兜底） | — | 两网关均不可达时自动降级，离线可用（`mode=bm25`） |
-
-> 顺序是 CF → FC，不是 FC → CF。代码默认值、文档与 `Provider.EffectiveBaseURLs` 三处一致；
-> 无故障、无有效熔断时**第一跳一定是 CF**（已有成功粘滞不能让健康的 CF 长期排在 FC 之后）。
-
-行为约定：
-
-- 同一 key / 同路径（`/v1/embeddings`、`/v1/rerank`）/ 同模型白名单，内置 key 零改动
-- **单次尝试上限 6s**（`gateway.attempt_timeout` / `SE_RAG_GATEWAY_TIMEOUT`，含**读完响应体**）：
-  CF 卡住时到点立即让位给 FC，不让一次尝试吃光全部预算。
-  该上限适用于**所有使用内置 key 的请求**，包括关闭备用网关后的单跳链；
-  只有用户自备 key 才豁免（它没有第二跳可让，保持原有的合理等待时间）。
-  明文兜底的预留从**全链预算**里扣、再与单次上限取 min，不会把第一跳的 deadline 直接削成负数
+- `gateway.primary_url` 可替换默认网关。只有显式设置不同的 `gateway.fallback_url` 才会启用跨网关转移。
+  环境变量 `SE_RAG_GATEWAY_URL` 和 `SE_RAG_FALLBACK_URL` 分别覆盖这两项。
+  升级后已有配置仍生效。如需取消文件中的备用地址，可设置 `SE_RAG_FALLBACK_URL=""`。
+- **单次尝试上限 6s**（`gateway.attempt_timeout` / `SE_RAG_GATEWAY_TIMEOUT`，含读完响应体）。
+  该上限适用于所有内置 key 请求，自备 key 不受此限。
 - **全链总预算 18s**（`gateway.failover_budget` / `SE_RAG_FAILOVER_BUDGET`），含退避，
   并尊重更短的父 context。二者都受配置分层控制；把总预算配得比单次上限还短时，
   单次上限会自动收紧到预算内（不会出现「链一开始就已过期」）
-- 5xx / 408 / 429 / 403 / 连接错误（超时、DNS 失败）→ 有界重试（最多 6 次）并在两跳之间轮转；
+- 5xx / 408 / 429 / 403 / 连接错误（超时、DNS 失败）→ 有界重试（最多 6 次），配置了备用网关时按顺序轮转；
   401 / 400 / 404 快速失败不转移（这类错误换任何网关都一样复现）
 - 403 参与转移的原因：网关侧欠费/配额耗尽、以及网关特有的上游拒绝都表现为 403，
   不像 401/400 那样能断定「换网关也一样」
 - **熔断**：某网关失败后进入 60s 冷却，冷却期内后续请求直接跳过它（全部冷却时做一次半开探测）。
   内置 key 限流把 build 压成串行（约 950 次调用），没有熔断时主网关持续故障会把 1 次超时代价放大到 950 次
-- 备用 CF 网关的拨号顺序为「硬编码 Anycast IP → DoH 实时解析」。两个硬编码 IP 只是起点：
+- 默认 CF 网关的拨号顺序为「硬编码 Anycast IP → DoH 实时解析」。两个硬编码 IP 只是起点：
   若出现 TLS 层失败（TCP 可连但握手失败，正是 CF 调整 anycast 段后的形态），
   静态 IP 会被标记可疑 10 分钟并改为 **DoH 优先**，避免反复命中坏 IP
 - DoH 服务器按各自 JSON API 路径查询（Cloudflare `/dns-query`、Google `/resolve`），
@@ -312,13 +303,8 @@ SE_RAG_EMBED_KEY=sk-a SE_RAG_RERANK_KEY=sk-b \
   不会因为一次 10s 级握手超时或 2s 退避把总耗时撑到预算的倍数
 - **端口降级**：`443` 上按 SNI 定向阻断时，Cloudflare 对同一 Worker 还开放
   `2053/2083/2087/2096/8443`（实测均可正常返回向量）。`*.workers.dev` 网关首次 TLS 硬失败后，
-  自动换到首个备用端口重试一次——**无需自有域名即可恢复第二跳**。其它网关（如 `fcapp.run`）
-  没有这套端口，不参与降级
-- 故障转移链可配置：`gateway.primary_url`（主，默认 CF）+ `gateway.fallback_url`（备，默认 FC）；
-  备用地址置空或与主相同即显式禁用故障转移（单跳）；`se-rag` CLI 默认即启用
-- 环境变量覆盖（改链路不必重新编译）：`SE_RAG_GATEWAY_URL` 改主网关，
-  `SE_RAG_FALLBACK_URL` 改备网关——指向自有域名（绑定 Custom Domain 后）或置空=单跳止血
-- **明文 HTTP 兜底（保第二跳）**：阻断若按 TLS SNI 匹配，则明文请求根本没有 SNI 可匹配，
+  自动换到同一 Worker 的首个备用端口重试一次。其他域名不参与端口降级。
+- **明文 HTTP 兜底**：阻断若按 TLS SNI 匹配，则明文请求根本没有 SNI 可匹配，
   因而穿得过去。`*.workers.dev` 网关的 TLS 通道（443 与全部备用 HTTPS 端口）判定不可用后，
   自动改走 `http://<host>:80` 再试一次。实测该通道返回合法 1024 维向量。
   `SE_RAG_ALLOW_HTTP_FALLBACK=0` 可关闭。
@@ -339,7 +325,7 @@ SE_RAG_EMBED_KEY=sk-a SE_RAG_RERANK_KEY=sk-b \
     复用时只替换通道（scheme/host/port）而**保留当前请求的 path 与 query**——
     否则 rerank 会被 embedding 的成功记录改写到 `/embeddings`，返回空结果且不报错。
   - **只换通道、不颠倒顺序**：只有在首选网关正处熔断冷却、或粘滞记录本就属于首选网关时
-    才会把它提到首位，否则一次 FC 成功会让后续调用长期绕开健康的 CF。
+    才会把它提到首位，旧状态中的其他网关不会被加入当前列表。
   - **服从本次策略**：`allow_http_fallback=false` 时缓存里的明文通道一律不用；
     用户自备 key 严格使用最终配置给出的地址，不接受任何缓存重定向或降级。
   **标记 24 小时自动刷新**：状态文件带 `stamp_ns` 生成时间，超过 24 小时整份作废并
@@ -348,7 +334,7 @@ SE_RAG_EMBED_KEY=sk-a SE_RAG_RERANK_KEY=sk-b \
   无 `stamp_ns` 的旧版文件、以及时钟回拨到未来的标记，同样按过期处理。
   注意进程启动只读不写：只有真正产生路由判断（成功/失败）时才落盘，
   因此 `--help`、离线查询、以及仅启动进程都不会凭空创建状态文件。
-- 用户自备 key 不经网关，直达官方 SiliconFlow，无故障转移项
+- 用户自备 key 直达配置的 BaseURL，未指定时使用官方 SiliconFlow 地址。
 
 ## 注册表与多索引检索
 

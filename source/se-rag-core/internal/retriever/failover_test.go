@@ -9,7 +9,7 @@ import (
 	"se-rag-core/internal/embed"
 )
 
-// 端到端故障转移链（CF Worker → FC 网关 → 纯 BM25）：
+// 端到端故障转移链（显式主网关 → 自定义备用网关 → 纯 BM25）：
 // 用真实 siliconflow embedder 指向两个连接即拒的网关地址，模拟双网关均不可达，
 // 验证检索不 panic、有界失败后降级纯 BM25 并返回结果。
 func TestSearchBM25FallbackBothGatewaysDown(t *testing.T) {
@@ -19,7 +19,7 @@ func TestSearchBM25FallbackBothGatewaysDown(t *testing.T) {
 		Model: "BAAI/bge-m3",
 		Dim:   1024,
 	}
-	// 127.0.0.1:1 / :2 本机无服务监听，连接立即被拒（模拟 CF 与 FC 网关都不可达）
+	// 127.0.0.1:1 / :2 本机无服务监听，连接立即被拒（模拟 主备网关都不可达）
 	gw := config.DefaultConfig().Gateway
 	gw.PrimaryURL = "http://127.0.0.1:1/v1"
 	gw.FallbackURL = "http://127.0.0.1:2/v1"

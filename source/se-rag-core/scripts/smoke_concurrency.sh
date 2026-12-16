@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# se-rag-core 并发烟测：验证 CF 优先链在高频并发下不串状态、不卡死、不 race。
+# se-rag-core 并发烟测：验证显式配置的主备网关在高频并发下不串状态、不卡死、不 race。
 #
 # 用途（对应 MYS-2925 验收项「多 agent 等价高频并发烟测」）：
 #   - PROCS 个独立的 se-rag 进程并行，各自 CALLS 次 query，共享同一个临时 state 目录；
-#   - 本地 mock 网关：CF 侧黑洞（超时后回退 FC），FC 侧始终成功；
+#   - 显式指定两个本地 mock 网关：CF 侧黑洞（超时后切到备用网关），备用网关始终成功；
 #   - 混合「请求取消」：部分调用用 timeout 主动放弃；
 #   - **断言实际结果**，不只是退出码。
 #
@@ -12,7 +12,7 @@
 #   1. 断言输出含 mode=hybrid 且**不含** fallback（降级即失败）；
 #   2. 断言 mock 真实收到 /v1/rerank 且 documents 数 > 0（串接口/未调用即失败）；
 #   3. 断言 mock 只收到预期的接口路径，其它路径一律 404（mock 不会再对错误接口返回 200）；
-#   4. 断言 CF 与 FC 都被真实命中；
+#   4. 断言 CF 与备用网关都被真实命中；
 #   5. 准确区分 timeout(124) 与真实错误（其它非 0 退出码）；
 #   6. 逐请求记录耗时，报告 max / p95，而不是「总耗时 ÷ 成功数」这种伪指标；
 #   7. 隔离环境：清空所有 OPENAI_*/SE_RAG_* 业务变量，禁止继承宿主 key 而误打公网。
@@ -49,17 +49,20 @@ unset OPENAI_BASE_URL OPENAI_API_KEY OPENAI_EMBEDDING_MODEL OPENAI_RERANKING_MOD
 unset SE_RAG_CONFIG SE_RAG_EMBED_KEY SE_RAG_RERANK_KEY SE_RAG_EMBED_BASE_URL SE_RAG_RERANK_BASE_URL
 unset SE_RAG_EMBED_MODEL SE_RAG_RERANK_MODEL SE_RAG_EMBED_DIM SE_RAG_FAKE_EMBED
 unset SE_RAG_GATEWAY_URL SE_RAG_FALLBACK_URL SE_RAG_GATEWAY_TIMEOUT SE_RAG_ALLOW_HTTP_FALLBACK
-unset SE_RAG_DATA_DIR SE_RAG_STATE_TTL
+unset SE_RAG_DATA_DIR SE_RAG_STATE_TTL SE_RAG_FAILOVER_BUDGET
+# 仅 unset 会回读系统配置，可能绕过本地 mock。
+export SE_RAG_CONFIG="$WORK/config.json"
+echo '{}' > "$SE_RAG_CONFIG"
 
 echo "==> 构建被测二进制"
 (cd "$SRC_DIR" && go build -buildvcs=false -o "$BIN" ./cmd/se-rag)
 
 # ---- 本地 mock 网关 ----
-# 两个实例共用一个脚本，用 **端口 + 主机名** 区分 CF / FC（真实部署是不同主机、同接口路径）。
+# 两个实例共用一个脚本，用 **端口 + 主机名** 区分 CF / 备用网关（不同主机、相同接口路径）。
 # 只接受 /v1/embeddings 与 /v1/rerank；其它路径一律 404、空 body——这样「接口串了」
 # 会立刻变成可见失败，而不是假 200。
 # SIDE=cf 的实例延迟 CF_STALL_MS 后才返回（模拟慢 CF，配合单次上限表现为超时回退）；
-# SIDE=fc 的实例立即成功。
+# SIDE=backup 的实例立即成功。
 cat > "$WORK/mock.py" <<'PY'
 import json, os, socket, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -76,7 +79,7 @@ def stall_ms():
         except Exception:
             pass
     return int(os.environ.get("CF_STALL_MS", "5000"))
-SIDE = os.environ.get("SIDE", "fc")
+SIDE = os.environ.get("SIDE", "backup")
 LOCK = threading.Lock()
 # 按「侧 + 接口」分别计数：能证明 rerank 真的被调用，而不是只打了 embeddings。
 HITS = {}
@@ -99,7 +102,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        side = SIDE                        # cf | fc（由端口决定，不是路径）
+        side = SIDE                        # cf | backup（由端口决定，不是路径）
         kind = path.rsplit("/", 1)[1]      # embeddings | rerank
         key = side + "/" + kind
         n = int(self.headers.get("Content-Length") or 0)
@@ -109,7 +112,7 @@ class H(BaseHTTPRequestHandler):
 
         delay = stall_ms()
         if side == "cf" and delay > 0:
-            # 慢响应：模拟 CF 卡住。客户端单次上限到点会放弃并转 FC。
+            # 慢响应：模拟 CF 卡住。客户端单次上限到点会放弃并转备用网关。
             time.sleep(delay / 1000.0)
 
         try:
@@ -171,8 +174,8 @@ port = int(sys.argv[1])
 certfile = os.environ.get("TLS_CERT", "")
 keyfile = os.environ.get("TLS_KEY", "")
 # 同时监听 IPv4/IPv6：两跳用不同主机名（127.0.0.1 vs localhost），
-# 而 localhost 在部分系统上优先解析到 ::1。只绑 IPv4 会让 FC 侧直接连不上，
-# 于是"串接口"缺陷被 failover 掩盖（CF 打错路径超时 → FC 连不上 → 全错，
+# 而 localhost 在部分系统上优先解析到 ::1。只绑 IPv4 会让备用网关直接连不上，
+# 于是"串接口"缺陷被 failover 掩盖（CF 打错路径超时 → 备用网关连不上 → 全错，
 # 反而看不出路径问题）。
 class DualStack(ThreadingHTTPServer):
     address_family = socket.AF_INET6
@@ -206,13 +209,13 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout "$CF_KEY" -out "$CF_CERT" -day
   -subj "/CN=se-rag-smoke" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" 2>/dev/null
 
 CF_PORT="${MOCK_CF_PORT:-18871}"
-FC_PORT="${MOCK_FC_PORT:-18872}"
+BACKUP_PORT="${MOCK_BACKUP_PORT:-18872}"
 MOCK_PIDS=()
 export STALL_FILE="$WORK/cf_stall_ms"
 echo "${CF_STALL_MS:-5000}" > "$STALL_FILE"
 SIDE=cf TLS_CERT="$CF_CERT" TLS_KEY="$CF_KEY" python3 "$WORK/mock.py" "$CF_PORT" 2>"$WORK/mock-cf.err" &
 MOCK_PIDS+=($!)
-SIDE=fc TLS_CERT="$CF_CERT" TLS_KEY="$CF_KEY" python3 "$WORK/mock.py" "$FC_PORT" 2>"$WORK/mock-fc.err" &
+SIDE=backup TLS_CERT="$CF_CERT" TLS_KEY="$CF_KEY" python3 "$WORK/mock.py" "$BACKUP_PORT" 2>"$WORK/mock-backup.err" &
 MOCK_PIDS+=($!)
 MOCK_PID="${MOCK_PIDS[0]}"
 sleep 0.7
@@ -220,12 +223,11 @@ sleep 0.7
 export SE_RAG_STATE_DIR="$WORK/state"
 mkdir -p "$SE_RAG_STATE_DIR"
 
-# 内置链两跳都指向 mock；CF 侧慢 5s，单次上限设 800ms，因此每次都会先超时再回退 FC。
-# 两跳用**不同主机名**（127.0.0.1 vs localhost）：真实部署是
-# *.workers.dev 与 *.fcapp.run，host 不同。若两跳共用一个 host，粘滞身份会
+# 显式配置本地主备网关；CF 侧慢 5s，单次上限设 800ms，因此每次都会先超时再切到备用网关。
+# 两跳用**不同主机名**（127.0.0.1 vs localhost）。若共用一个 host，粘滞身份会
 # 撞在一起、触发歧义保护而不做重排，从而掩盖串接口缺陷。
 export SE_RAG_GATEWAY_URL="https://127.0.0.1:$CF_PORT/v1"
-export SE_RAG_FALLBACK_URL="https://localhost:$FC_PORT/v1"
+export SE_RAG_FALLBACK_URL="https://localhost:$BACKUP_PORT/v1"
 # 让被测二进制信任测试自签证书（只影响本脚本启动的子进程）。
 export SSL_CERT_FILE="$CF_CERT"
 export SE_RAG_GATEWAY_TIMEOUT="${SE_RAG_GATEWAY_TIMEOUT:-800ms}"
@@ -253,7 +255,7 @@ OTA 升级用于更新系统镜像与驱动，升级前请备份配置。
 调试串口波特率为 115200，使用 8N1，连接 BMC 的 UART0。
 MD
 
-echo "==> 用 mock 网关建立 hybrid 索引（CF 慢，验证超时回退 FC）"
+echo "==> 用 mock 网关建立 hybrid 索引（CF 慢，验证超时切到备用网关）"
 "$BIN" build --docs-dir "$WORK/docs" -index-dir "$WORK/idx" > "$WORK/build.log" 2>&1 || {
   echo "FAIL: build 失败"; cat "$WORK/build.log"; exit 1
 }
@@ -279,11 +281,11 @@ for raw in sys.argv[1:]:
 print(json.dumps({"hits": hits, "bad_paths": bad}))
 PY2
 }
-BASE_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$FC_PORT/")")"
+BASE_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$BACKUP_PORT/")")"
 if ! python3 -c '
 import json,sys
 d=json.load(sys.stdin)
-assert d["hits"].get("fc/rerank",0) > 0, "基线未命中 fc/rerank: %r" % d
+assert d["hits"].get("backup/rerank",0) > 0, "基线未命中 backup/rerank: %r" % d
 ' <<<"$BASE_STATS"; then
   echo "FAIL: 基线 query 没有真正调用 /rerank"; echo "$BASE_STATS"; exit 1
 fi
@@ -297,8 +299,8 @@ fi
 
 # ---- 相位 A：CF 健康时的接口正确性 ----
 # 这一相位必须单独跑：并发相位里 CF 始终卡住，第一次超时后 CF 就进了熔断冷却，
-# rerank 阶段直接走 FC，**结构上绕开了"同网关 embeddings/rerank 粘滞串接口"**。
-# 只有让 CF 健康、两跳都由 CF 服务，才能观察到 rerank 是否真打到 /rerank。
+# rerank 阶段直接走备用网关，**结构上绕开了"同网关 embeddings/rerank 粘滞串接口"**。
+# 只有让 CF 健康、两个接口都由 CF 服务，才能观察到 rerank 是否真打到 /rerank。
 echo "==> 相位 A：CF 健康时校验接口不串"
 echo 0 > "$STALL_FILE"
 sleep 0.2
@@ -309,7 +311,7 @@ for f in "$WORK/healthy1.out" "$WORK/healthy2.out"; do
   grep -q 'fallback:' "$f" && { echo "FAIL: CF 健康时发生降级"; cat "$f"; exit 1; }
   grep -qE '^\*[1-9][0-9]* results' "$f" || { echo "FAIL: CF 健康时结果为空"; cat "$f"; exit 1; }
 done
-HEALTHY_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$FC_PORT/")")"
+HEALTHY_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$BACKUP_PORT/")")"
 python3 - "$HEALTHY_STATS" <<'PY2' || { echo "FAIL: CF 健康时接口串了（见上）"; exit 1; }
 import json, sys
 d = json.loads(sys.argv[1]); hits, bad = d.get("hits", {}), d.get("bad_paths", {})
@@ -325,7 +327,7 @@ sys.exit(1 if problems else 0)
 PY2
 echo "    CF 健康相位通过：cf/embeddings 与 cf/rerank 均真实命中"
 
-# ---- 相位 B：CF 卡住 → 回退 FC，并在并发下验证不串状态 ----
+# ---- 相位 B：CF 卡住 → 切到备用网关，并在并发下验证不串状态 ----
 echo "${CF_STALL_MS:-5000}" > "$STALL_FILE"
 echo "==> 并发烟测：$PROCS 进程 × $CALLS 次 query（共享 state 目录）"
 START=$(date +%s%N)
@@ -397,7 +399,7 @@ LAT_STATS="$(cat "$WORK"/lat-*.txt 2>/dev/null | sort -n | awk '
     printf "n=%d max=%d p95=%d\n", NR, v[NR], v[p95i]
   }')"
 
-FINAL_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$FC_PORT/")")"
+FINAL_STATS="$(merge_stats "$(curl -sk "https://127.0.0.1:$CF_PORT/")" "$(curl -sk "https://localhost:$BACKUP_PORT/")")"
 
 # 状态文件可解析（原子写 + rename 应保证不会读到半写内容）
 STATE_OK="n/a"
@@ -418,7 +420,7 @@ echo "逐请求耗时          : $LAT_STATS   （含进程冷启动）"
 echo "mock 命中           : $FINAL_STATS"
 echo "state 文件可解析    : $STATE_OK"
 echo
-echo "断言：hybrid 且无 fallback、/rerank 真命中、无非法接口路径、CF 与 FC 均被请求。"
+echo "断言：hybrid 且无 fallback、/rerank 真命中、无非法接口路径、CF 与备用网关均被请求。"
 
 FAILED=0
 [ "$total_fail" -eq 0 ] || { echo "FAIL: 非取消失败 $total_fail 次："; cat "$WORK"/fail-*.log 2>/dev/null | sort | uniq -c; FAILED=1; }
@@ -431,9 +433,9 @@ hits, bad = d.get("hits", {}), d.get("bad_paths", {})
 problems = []
 if bad:
     problems.append("非预期接口路径（说明接口串了）: %r" % bad)
-if hits.get("fc/rerank", 0) == 0:
+if hits.get("backup/rerank", 0) == 0:
     problems.append("嘈杂并发下 /rerank 从未命中：%r" % hits)
-if hits.get("fc/embeddings", 0) == 0:
+if hits.get("backup/embeddings", 0) == 0:
     problems.append("/embeddings 从未命中：%r" % hits)
 if hits.get("cf/embeddings", 0) == 0:
     problems.append("CF 从未被请求（CF 优先未生效）: %r" % hits)
@@ -451,4 +453,4 @@ fi
 echo "PASS"
 echo
 echo "说明：本组件无注册 API，平台注册并发测试不适用；覆盖内置限流（并发≤1/单次≤2 段落）、"
-echo "      CF 超时回退 FC、跨进程熔断状态共享三条真实并发路径。"
+echo "      CF 超时切到备用网关、跨进程熔断状态共享三条真实并发路径。"

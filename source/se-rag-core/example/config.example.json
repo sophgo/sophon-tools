@@ -19,7 +19,7 @@
   },
   "gateway": {
     "primary_url": "https://se-rag-gateway.zetao-zhang.workers.dev/v1",
-    "fallback_url": "https://se-rag-gateway-chrzlcfiqt.cn-hangzhou.fcapp.run/v1",
+    "fallback_url": "",
     "attempt_timeout": "6s",
     "failover_budget": "18s",
     "allow_http_fallback": true

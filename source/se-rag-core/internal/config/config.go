@@ -21,16 +21,9 @@ func BuiltinKey() string {
 	return string(b)
 }
 
-// GatewayBaseURL 是内置网关第一跳：Cloudflare Worker（se-rag-gateway）。
-// 默认顺序 CF → FC：CF 边缘覆盖最好，单次请求受 Gateway.AttemptTimeout（默认 6s）约束，
-// 到点立即让位给 FC，不把预算耗在多个 CF 端口上。
+// GatewayBaseURL 是唯一的默认网关，embedding 和 rerank 共用同一个 Cloudflare Worker。
 // 白名单仅 BAAI/bge-m3、BAAI/bge-reranker-v2-m3；对 *.workers.dev DNS 污染走 IP 优先 + DoH 兜底拨号。
 const GatewayBaseURL = "https://se-rag-gateway.zetao-zhang.workers.dev/v1"
-
-// GatewayFCBaseURL 是内置网关第二跳：阿里云函数计算（FC3.0）上部署的同协议网关镜像，
-// 国内直连免备案、无 DNS 污染问题，实测延迟 0.07s 级，作为 CF 超时后的快速回退。
-// 与 CF 网关完全同协议：同 key / 同路径 / 同模型白名单，内置 key 零改动即可切换。
-const GatewayFCBaseURL = "https://se-rag-gateway-chrzlcfiqt.cn-hangzhou.fcapp.run/v1"
 
 // officialSiliconflowBaseURL 官方 SiliconFlow 地址：用户自备 key 且未提供 base_url 时使用。
 const officialSiliconflowBaseURL = "https://api.siliconflow.cn/v1"
@@ -44,8 +37,7 @@ const (
 
 // 网关超时默认值。
 //
-// AttemptTimeout 是「单次请求（含读完响应体）」的上限：CF 卡住时到点即转 FC，
-// 而不是让一次尝试吃光全部预算（CF TLS 握手中位数 1.9s、最大 4.6s，6s 留出抖动余量）。
+// AttemptTimeout 限制单次请求（含读完响应体），为重试保留时间。
 // FailoverBudget 是整条链（全部网关 + 全部重试 + 退避）的总时限，到点即认输降级 BM25，
 // 降级答案快过沉默。两者都可由文件 gateway 段或环境变量覆盖。
 const (
@@ -59,9 +51,9 @@ const (
 type Gateway struct {
 	// PrimaryURL 第一跳，默认 CF Worker。
 	PrimaryURL string
-	// FallbackURL 第二跳，默认阿里云 FC；空表示显式单跳（禁用备用网关）。
+	// FallbackURL 显式指定的备用网关，默认留空。
 	FallbackURL string
-	// AttemptTimeout 单次请求（含响应体）上限；多跳链生效，单地址自备请求不受此限。
+	// AttemptTimeout 单次请求（含响应体）上限；内置 key 生效，单地址自备请求不受此限。
 	AttemptTimeout time.Duration
 	// FailoverBudget 全链总预算（含退避）。
 	FailoverBudget time.Duration
@@ -119,7 +111,6 @@ func DefaultConfig() Config {
 	return Config{
 		Gateway: Gateway{
 			PrimaryURL:        GatewayBaseURL,        // CF
-			FallbackURL:       GatewayFCBaseURL,      // FC：CF 超时后的快速回退
 			AttemptTimeout:    DefaultAttemptTimeout, // 6s
 			FailoverBudget:    DefaultFailoverBudget, // 18s
 			AllowHTTPFallback: true,
@@ -157,7 +148,7 @@ func (p Provider) EffectiveBaseURL(gw Gateway) string {
 //
 // 自备 key → 单个地址：显式 BaseURL 优先，未提供时沿用官方 SiliconFlow 默认地址；
 // 不经内置网关、不做故障转移，也不参与 CF 备用端口/明文降级。
-// 内置 key → 网关链（默认 CF → FC），相同地址去重。
+// 内置 key → 网关链（默认仅 CF），相同地址去重。
 func (p Provider) EffectiveBaseURLs(gw Gateway) []string {
 	if p.APIKey != "" {
 		if p.BaseURL != "" {

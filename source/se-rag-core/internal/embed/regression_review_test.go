@@ -95,7 +95,7 @@ func isolatedState(t *testing.T) {
 // 且实际发出的第一个请求必须是 CF。
 //
 // 缺陷形态：先把 deadline 裁到 now+6s，再减"总预算的一半"9s → now−3s，
-// 于是第一次尝试一开始就已过期，健康 CF 从未被请求，直接落到 FC。
+// 于是第一次尝试一开始就已过期，健康 CF 从未被请求。
 func TestRegressionDefaultCFFirstIsActuallyAttempted(t *testing.T) {
 	isolatedState(t)
 	gw := config.DefaultConfig().Gateway
@@ -482,7 +482,7 @@ func TestRegressionBackoffWithinTotalBudget(t *testing.T) {
 	start := time.Now()
 	var out map[string]any
 	_, err := postJSONWithPolicy(context.Background(),
-		[]string{srv.URL + "/cf", srv.URL + "/fc"}, "review-fake", map[string]any{}, &out, gw)
+		[]string{srv.URL + "/primary", srv.URL + "/backup"}, "review-fake", map[string]any{}, &out, gw)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("上游全 503 时应报错")
@@ -509,7 +509,7 @@ func TestRegressionLongBackoffCannotExceedBudget(t *testing.T) {
 	start := time.Now()
 	var out map[string]any
 	if _, err := postJSONWithPolicy(context.Background(),
-		[]string{srv.URL + "/cf", srv.URL + "/fc"}, "k", map[string]any{}, &out, gw); err == nil {
+		[]string{srv.URL + "/primary", srv.URL + "/backup"}, "k", map[string]any{}, &out, gw); err == nil {
 		t.Fatal("应报错")
 	}
 	if elapsed := time.Since(start); elapsed > 300*time.Millisecond+120*time.Millisecond {
@@ -532,7 +532,7 @@ func TestRegressionBudgetVsContextCancel(t *testing.T) {
 	gw.AttemptTimeout = 20 * time.Millisecond
 	gw.AllowHTTPFallback = false
 	var out map[string]any
-	_, err := postJSONWithPolicy(context.Background(), []string{srv.URL + "/cf"}, "k", map[string]any{}, &out, gw)
+	_, err := postJSONWithPolicy(context.Background(), []string{srv.URL + "/primary"}, "k", map[string]any{}, &out, gw)
 	if err == nil {
 		t.Fatal("应报错")
 	}
@@ -549,7 +549,7 @@ func TestRegressionBudgetVsContextCancel(t *testing.T) {
 	gw2.AttemptTimeout = 10 * time.Second
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = postJSONWithPolicy(ctx, []string{srv.URL + "/cf"}, "k", map[string]any{}, &out, gw2)
+	_, err = postJSONWithPolicy(ctx, []string{srv.URL + "/primary"}, "k", map[string]any{}, &out, gw2)
 	if err == nil {
 		t.Fatal("应报错")
 	}
