@@ -1,5 +1,15 @@
 # 原生引擎库的构建记录
 
+## v0.6.75 全系 18 款模型无损极限优化、双仓重构与 1/2/4-core 物理绑核及 Qwen4 控制台 P0 修复（c4abf772，发版）
+
+固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
+`c4abf7725cf3fca1db5d8fd642aadfadf153a480` 的完整 `native/` 目录，
+子树为 `827fa2514d474254923b4144af63c72f33cbadc4`。在 CV84X6 EVB 10.42.0.63（aarch64）使用
+GCC 11.4.0、CMake 3.22.1 与 `/opt/sophon/libsophon-current` 构建。
+库的 SHA256 为 `c7f0160098640a8c147bca179bfe1bcd5d34c1468f29cef4308b1fb17eea6fe0`（2818632 字节）。
+
+同步 MYS-3524 / MYS-3523 / MYS-3532 / MYS-3533 / MYS-3534 / MYS-3535 / MYS-3536 / MYS-3539 / MYS-3537 / MYS-3547（`cv84x6-llm-server` PR #211–#220）：完成全系 18 款模型零精度妥协全栈优化与上游权威权重对齐（`RedHatAI/Qwen3.8-27B-INT4`、`openbmb/MiniCPM-V-4.7-35B-A3B-AWQ` 14 类非路由 BF16）、连续合批扩展至 `B=1..8`、`Qwen4` 默认 `emmc_direct + 256 MiB` 32 GB 零环境变量直启、全系 `1/2/4-core` 参数化编译与 `core_list` 物理绑核（CV + VLM 同板零干扰共存）、双仓跨模型共享底座重构（代码重复率 `19.18%→7.53%`），以及现场 Qwen4 / Huihui-Qwen4 Web 控制台（`/api/chat/stream`、`/api/chat`）与知识库问答分段协议 P0 修复（双模型真机 54/54 100% `finish_reason="stop"` 零泄漏）。全部 12 款升级 4-core 终版卷（31 个文件）已原子上架 DFSS 并通过公网回拉 MD5 验签（31/31 VERIFIED）；宿主机原生 C++ + ASan/UBSan/LSan、全量 `pytest`（3,661+ 项）、四板盲区实机验证与 EVB 公网 DFSS E2E 冒烟全绿。
+
 ## v0.6.74 全系 14 款模型原生无损 BF16 恢复、全系 6 档静态 4 核 BF16 ViT 与全仓代码审查加固（e7901171，发版）
 
 固定输入 `build/inputs/lib/libcv84x6_llm.so` 来自本仓库**源码提交 A**
