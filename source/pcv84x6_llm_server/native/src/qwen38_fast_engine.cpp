@@ -2,7 +2,7 @@
 // graph ABI. The slot layout, verification scratch and C API are isolated so
 // loading the 27B model never changes an existing Qwen3.5 session.
 #include "cv84x6_embed_table.h"
-#include "cv84x6_lm_head.h"
+#include "cv84x6_dense.h"
 #include "qwen38_fast_engine.h"
 #include "cv84x6_static_vit.h"
 #include "cv84x6_vit_guard.h"
@@ -35,167 +35,11 @@ namespace cv84x6 {
 namespace q38 {
 namespace {
 
-thread_local std::string g_last_err;
-
-void set_err(const std::string& msg) { g_last_err = msg; }
-
-inline void cpu_wc_barrier() {
-#if defined(__aarch64__)
-  asm volatile("dsb sy" ::: "memory");
-#else
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-#endif
-}
-
-inline unsigned int align_4k(size_t n) {
-  if (n == 0) return 4096u;
-  return static_cast<unsigned int>((n + 4095u) & ~size_t(4095u));
-}
-
-inline bm_device_mem_t sub_mem(const bm_device_mem_t& base, size_t byte_off, size_t byte_len) {
-  return bm_mem_from_device(bm_mem_get_device_addr(base) + byte_off,
-                            static_cast<unsigned int>(byte_len));
-}
-
-inline size_t dtype_bytes(bm_data_type_t dt) {
-  switch (dt) {
-    case BM_FLOAT32:
-    case BM_INT32:
-    case BM_UINT32:
-      return 4;
-    case BM_FLOAT16:
-    case BM_BFLOAT16:
-    case BM_INT16:
-    case BM_UINT16:
-      return 2;
-    case BM_INT8:
-    case BM_UINT8:
-      return 1;
-    default:
-      return 2;
-  }
-}
-
-bool device_zero(bm_handle_t bm, const bm_device_mem_t& mem) {
-  if (mem.size == 0) return true;
-  uint32_t zero = 0;
-  return bm_memset_device_ext(bm, &zero, 1, mem) == BM_SUCCESS;
-}
-
-std::string dirname_of(const std::string& path) {
-  auto pos = path.find_last_of('/');
-  return (pos == std::string::npos) ? "." : path.substr(0, pos);
-}
-
-// Page-aligned ION buffer with optional WC (no-cache) or Cached mmap.
-struct IonBuf {
-  bm_handle_t bm = nullptr;
-  bm_device_mem_t mem{};
-  size_t logical_bytes = 0;
-  void* mapped = nullptr;
-  bool cached = false;
-  bool allocated = false;
-
-  bool alloc(bm_handle_t handle, size_t bytes, bool do_mmap = false, bool map_cached = false) {
-    free();
-    bm = handle;
-    logical_bytes = bytes;
-    const unsigned int alloc_sz = do_mmap ? align_4k(bytes) : static_cast<unsigned int>(std::max<size_t>(bytes, 64));
-    if (bm_malloc_device_byte(bm, &mem, alloc_sz) != BM_SUCCESS) {
-      set_err("bm_malloc_device_byte failed for " + std::to_string(alloc_sz) + " bytes");
-      return false;
-    }
-    allocated = true;
-    if (do_mmap) {
-      unsigned long long vaddr = 0;
-      bm_status_t st = map_cached ? bm_mem_mmap_device_mem(bm, &mem, &vaddr)
-                                  : bm_mem_mmap_device_mem_no_cache(bm, &mem, &vaddr);
-      if (st != BM_SUCCESS) {
-        bm_free_device(bm, mem);
-        allocated = false;
-        set_err("bm_mem_mmap_device_mem failed");
-        return false;
-      }
-      mapped = reinterpret_cast<void*>(vaddr);
-      cached = map_cached;
-    }
-    return true;
-  }
-
-  void free() {
-    if (allocated && bm) {
-      if (mapped) {
-        bm_mem_unmap_device_mem(bm, mapped, static_cast<int>(mem.size));
-        mapped = nullptr;
-      }
-      bm_free_device(bm, mem);
-    }
-    allocated = false;
-    logical_bytes = 0;
-    cached = false;
-    bm = nullptr;
-    mem = bm_device_mem_t{};
-  }
-
-  bm_device_mem_t view(size_t byte_off = 0, size_t byte_len = 0) const {
-    const size_t len = (byte_len == 0) ? (logical_bytes - byte_off) : byte_len;
-    return sub_mem(mem, byte_off, len);
-  }
-
-  ~IonBuf() { free(); }
-  IonBuf() = default;
-  IonBuf(const IonBuf&) = delete;
-  IonBuf& operator=(const IonBuf&) = delete;
-  IonBuf(IonBuf&& o) noexcept
-      : bm(o.bm),
-        mem(o.mem),
-        logical_bytes(o.logical_bytes),
-        mapped(o.mapped),
-        cached(o.cached),
-        allocated(o.allocated) {
-    o.bm = nullptr;
-    o.mem = bm_device_mem_t{};
-    o.logical_bytes = 0;
-    o.mapped = nullptr;
-    o.cached = false;
-    o.allocated = false;
-  }
-  IonBuf& operator=(IonBuf&& o) noexcept {
-    if (this != &o) {
-      free();
-      bm = o.bm;
-      mem = o.mem;
-      logical_bytes = o.logical_bytes;
-      mapped = o.mapped;
-      cached = o.cached;
-      allocated = o.allocated;
-      o.bm = nullptr;
-      o.mem = bm_device_mem_t{};
-      o.logical_bytes = 0;
-      o.mapped = nullptr;
-      o.cached = false;
-      o.allocated = false;
-    }
-    return *this;
-  }
-};
-
-struct NetRef {
-  std::string name;
-  const bm_net_info_t* info = nullptr;
-};
-
-struct SessionSlot {
-  int id = 0;
-  int token_len = 0;
-  int next_rope_pos = 0;
-  int kv_cap = 0;
-  int last_next_token = -1;
+using namespace cv84x6::dense;
+struct SessionSlot : dense::Slot<kSnapMagic> {
   IonBuf hidden, draft_k, draft_v;
   int draft_len = 0;
   bool hidden_valid = false;
-  bool conv_parity = false;  // flips each decode step between conv_a and conv_b
-
   static constexpr int kMtpHistMax = 32;
   uint8_t mtp_hist_acc[kMtpHistMax]{};
   uint8_t mtp_hist_k[kMtpHistMax]{};
@@ -209,57 +53,16 @@ struct SessionSlot {
     mtp_cooldown = 0;
   }
 
-  std::vector<IonBuf> rec;     // [num_lin_layers] each [1, vh, hd, hd] bf16
-  std::vector<IonBuf> conv_a;  // [num_stages] each [3, ck, cdim] bf16
-  std::vector<IonBuf> conv_b;  // [num_stages] ping-pong target for decode
-  std::vector<IonBuf> hk;      // [num_fa_layers] each [1, kv_cap, kvh, ahd] bf16
-  std::vector<IonBuf> hv;      // [num_fa_layers] each [1, kv_cap, kvh, ahd] bf16
 };
 
-struct SnapHeader {
-  uint32_t magic;
-  uint32_t version;
-  int32_t token_len;
-  int32_t next_token;
-  int32_t num_stages;
-  int32_t num_lin;
-  int32_t num_fa;
-  int32_t next_rope_pos;
-  uint64_t conv_stage_bytes;
-  uint64_t rec_layer_bytes;
-  uint64_t kv_row_bytes;
-};
-
-class Qwen38FastEngine {
+class Qwen38FastEngine final : public DenseRuntime<SessionSlot, kSnapMagic> {
  public:
-  bool open(const std::string& bmodel_path, int dev_id, int eos_id, int capacity) {
-    eos_id_ = eos_id;
-    dev_id_ = dev_id;
-    if (bm_dev_request(&bm_, dev_id) != BM_SUCCESS) {
-      set_err("bm_dev_request failed on dev " + std::to_string(dev_id));
-      return false;
-    }
-    bmrt_ = bmrt_create(bm_);
-    if (!bmrt_) {
-      set_err("bmrt_create failed");
+  bool open(const std::string& bmodel_path, int dev_id, int eos_id, int capacity,
+            const int* ids, int count, int declared) {
+    if (!load_runtime(bmodel_path, dev_id, eos_id, ids, count, declared)) {
       close();
       return false;
     }
-    bmrt_set_flags(bmrt_, BM_RUNTIME_SHARE_MEM);
-    if (!bmrt_load_bmodel(bmrt_, bmodel_path.c_str())) {
-      set_err("bmrt_load_bmodel failed: " + bmodel_path);
-      close();
-      return false;
-    }
-
-    const char** names = nullptr;
-    int n_nets = bmrt_get_network_number(bmrt_);
-    bmrt_get_network_names(bmrt_, &names);
-    for (int i = 0; i < n_nets; ++i) {
-      net_names_.emplace_back(names[i]);
-      net_map_[names[i]] = bmrt_get_network_info(bmrt_, names[i]);
-    }
-    std::free(names);
 
     if (!discover_architecture(capacity)) {
       close();
@@ -267,11 +70,7 @@ class Qwen38FastEngine {
     }
 
     gain_path_ = dirname_of(bmodel_path) + "/mtp_norm.bin";
-    const auto path = table_path(dirname_of(bmodel_path));
-    const char* mode = std::getenv("CV_Q38F_EMBED_MEM");
-    if (!mode || !*mode) mode = "mmap";
-    if (!embed_.load(path, bm_, vocab_size_, hidden_size_, mode)) {
-      set_err("Cannot load embedding table: " + path);
+    if (!load_embedding(bmodel_path, "CV_Q38F_EMBED_MEM", false)) {
       close();
       return false;
     }
@@ -315,7 +114,7 @@ class Qwen38FastEngine {
 
   void close() {
     std::lock_guard<std::mutex> lk(mu_);
-    if (bm_) (void)bm_thread_sync(bm_);
+    if (bm_) (void)plan_.sync(bm_);
     for (auto& lane : checkpoints_) lane.clear();
     verify_masks_.free();
     conv_tmp_.free();
@@ -332,34 +131,13 @@ class Qwen38FastEngine {
       }
       bmrt_ = nullptr;
     }
-    if (bm_) {
-      bm_dev_free(bm_);
-      bm_ = nullptr;
-    }
+    bm_ = nullptr;
   }
 
   ~Qwen38FastEngine() { close(); }
 
-  int net_count() const { return static_cast<int>(net_names_.size()); }
-  const char* net_name(int i) const {
-    return (i >= 0 && i < static_cast<int>(net_names_.size())) ? net_names_[i].c_str() : nullptr;
-  }
-  int hidden_size() const { return hidden_size_; }
-  int vocab_size() const { return vocab_size_; }
   int capacity() const { return capacity_; }
-  bool has_vision() const { return vit_net_.info != nullptr; }
-  int vit_max_patches() const { return vit_max_patches_; }
-
-  size_t kv_bytes_per_token() const {
-    return static_cast<size_t>(num_fa_) * 2u * kv_row_bytes_;
-  }
-  size_t linear_state_bytes() const {
-    return static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
-           static_cast<size_t>(num_stages_) * 2u * conv_stage_bytes_;
-  }
-  size_t session_state_bytes() const {
-    return linear_state_bytes() + static_cast<size_t>(windows_.front()) * kv_bytes_per_token();
-  }
+  int max_batch() const { return max_batch_; }
 
   int create_slot() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -376,7 +154,7 @@ class Qwen38FastEngine {
       dec_mask_slot_id_ = -1;
     }
     if (dec_mask_slot_id_ == slot_id) dec_mask_slot_id_ = -1;
-    if (bm_) (void)bm_thread_sync(bm_);
+    if (bm_) (void)plan_.sync(bm_);
     slots_.erase(it);
     return true;
   }
@@ -400,6 +178,7 @@ class Qwen38FastEngine {
     if (!active_slot_) return false;
     active_slot_->token_len = 0;
     active_slot_->next_rope_pos = 0;
+    active_slot_->packed_pages = 0;
     active_slot_->last_next_token = -1;
     active_slot_->hidden_valid = false;
     active_slot_->draft_len = 0;
@@ -407,227 +186,6 @@ class Qwen38FastEngine {
     active_slot_->reset_mtp_stats();
     dec_mask_slot_id_ = -1;
     return zero_slot_states(active_slot_, /*zero_kv_all=*/true);
-  }
-
-  int active_length() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    return active_slot_ ? active_slot_->token_len : 0;
-  }
-
-  bool run_vit(int num_patches, const float* pixels, const int32_t* pos_ids,
-               const int32_t* pos_idx, const float* pos_weight, uint16_t* out_bf16) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (fault_) {
-      set_err("Engine latched in hardware fault state; reload required");
-      return false;
-    }
-    if (!vit_net_.info) {
-      set_err("This BModel does not contain a vit network");
-      return false;
-    }
-    if (num_patches <= 0 || num_patches > vit_max_patches_ || (num_patches % 4) != 0) {
-      set_err("Invalid vit num_patches=" + std::to_string(num_patches));
-      return false;
-    }
-    if (!pixels || !pos_ids || !pos_idx || !pos_weight || !out_bf16) {
-      set_err("Invalid vit pointer argument");
-      return false;
-    }
-    const auto pre_mbox = cv84x6_vit::read_mbox_health();
-    if (pre_mbox.available && (pre_mbox.degraded || pre_mbox.crashed_core_mask != 0)) {
-      set_err(cv84x6_vit::format_mbox_fault("pre-launch", pre_mbox, pre_mbox));
-      fault_ = true;
-      return false;
-    }
-    const int merged = num_patches / 4;
-    if (vit_spec_.is_static) {
-      int bucket_n = 0;
-      const int stage_idx = vit_spec_.select_stage(num_patches, &bucket_n);
-      if (stage_idx < 0 || bucket_n <= 0) {
-        set_err("No static vit bucket fits num_patches=" + std::to_string(num_patches));
-        return false;
-      }
-      cv84x6_vit::StaticVitPackedHost packed{};
-      if (!cv84x6_vit::pack_static_vit_inputs(vit_spec_, bucket_n, num_patches,
-                                              pixels, pos_ids, pos_idx, pos_weight, &packed)) {
-        set_err("Failed to pack static vit inputs");
-        return false;
-      }
-      const size_t pid_b = packed.pid.size() * sizeof(int32_t);
-      const size_t pidx_b = packed.pidx.size() * sizeof(int32_t);
-      const size_t bucket_out_elems = static_cast<size_t>(bucket_n / 4) * static_cast<size_t>(vit_spec_.out_hidden);
-      const size_t out_elem_b = cv84x6_vit::vit_dtype_bytes(vit_spec_.out_dtype);
-      const size_t bucket_out_b = bucket_out_elems * out_elem_b;
-      const size_t valid_out_elems = static_cast<size_t>(merged) * static_cast<size_t>(vit_spec_.out_hidden);
-      const size_t valid_out_b = valid_out_elems * out_elem_b;
-
-      const bool sentinel_ok = (vit_spec_.out_dtype != BM_BFLOAT16) ||
-                               cv84x6_vit::write_vit_out_sentinel(bm_, vit_out_.mem, valid_out_elems);
-      if (bm_memcpy_s2d_partial(bm_, vit_in_px_.mem, packed.px_bytes.data(),
-                                static_cast<unsigned int>(packed.px_bytes.size())) != BM_SUCCESS ||
-          bm_memcpy_s2d_partial(bm_, vit_in_pid_.mem, packed.pid.data(),
-                                static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
-          bm_memcpy_s2d_partial(bm_, vit_in_pidx_.mem, packed.pidx.data(),
-                                static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
-          bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, packed.pw_bytes.data(),
-                                static_cast<unsigned int>(packed.pw_bytes.size())) != BM_SUCCESS ||
-          bm_memcpy_s2d_partial(bm_, vit_in_mask_.mem, packed.mask_bytes.data(),
-                                static_cast<unsigned int>(packed.mask_bytes.size())) != BM_SUCCESS ||
-          !sentinel_ok) {
-        set_err("static vit s2d copy failed");
-        return false;
-      }
-
-      bm_tensor_t ins[5]{};
-      bm_tensor_t out0{};
-      cv84x6_vit::bind_static_vit_tensors(
-          vit_net_.info, stage_idx,
-          vit_in_px_.mem, packed.px_bytes.size(),
-          vit_in_pid_.mem, pid_b,
-          vit_in_pidx_.mem, pidx_b,
-          vit_in_pw_.mem, packed.pw_bytes.size(),
-          vit_in_mask_.mem, packed.mask_bytes.size(),
-          vit_out_.mem, bucket_out_b,
-          ins, &out0);
-
-      if (bm_thread_sync(bm_) != BM_SUCCESS) {
-        set_err("bm_thread_sync failed before static vit");
-        fault_ = true;
-        return false;
-      }
-      if (!bmrt_launch_tensor_ex(bmrt_, vit_net_.name.c_str(), ins, 5, &out0, 1, true, false)) {
-        set_err("bmrt_launch_tensor_ex failed for static vit");
-        fault_ = true;
-        return false;
-      }
-      if (bm_thread_sync(bm_) != BM_SUCCESS) {
-        set_err("bm_thread_sync failed after static vit");
-        fault_ = true;
-        return false;
-      }
-      const auto post_mbox = cv84x6_vit::read_mbox_health();
-      if (post_mbox.available &&
-          (post_mbox.degraded || post_mbox.crashed_core_mask != 0 || post_mbox.fails > pre_mbox.fails)) {
-        set_err(cv84x6_vit::format_mbox_fault("post-launch", pre_mbox, post_mbox));
-        fault_ = true;
-        return false;
-      }
-      std::vector<uint8_t> raw_out(valid_out_b);
-      if (bm_memcpy_d2s_partial(bm_, raw_out.data(), vit_out_.mem,
-                                static_cast<unsigned int>(valid_out_b)) != BM_SUCCESS) {
-        set_err("static vit d2s copy failed");
-        fault_ = true;
-        return false;
-      }
-      if (vit_spec_.out_dtype == BM_BFLOAT16 &&
-          cv84x6_vit::is_vit_out_sentinel_untouched(
-              reinterpret_cast<const uint16_t*>(raw_out.data()), valid_out_elems)) {
-        set_err("static vit output sentinel untouched");
-        fault_ = true;
-        return false;
-      }
-      if (!cv84x6_vit::crop_static_vit_output(vit_spec_, num_patches, raw_out.data(), out_bf16)) {
-        set_err("static vit output crop failed");
-        return false;
-      }
-      return true;
-    }
-
-    // Legacy 4-input dynamic ViT fallback (guarded by 4-layer cv84x6_vit_guard.h).
-    uint64_t probe_addr = 0;
-    if (!cv84x6_vit::probe_c906_mapped_ddr_headroom(bm_, &probe_addr)) {
-      char buf[192];
-      std::snprintf(buf, sizeof(buf),
-                    "vit refused: ION headroom probe 0x%llx crosses C906 map_to_kaddr() ceiling 0x1800000000",
-                    static_cast<unsigned long long>(probe_addr));
-      set_err(buf);
-      return false;
-    }
-    const size_t px_b = static_cast<size_t>(num_patches) * vit_patch_dim_ * sizeof(float);
-    const size_t pid_b = static_cast<size_t>(num_patches) * 2u * sizeof(int32_t);
-    const size_t pidx_b = static_cast<size_t>(num_patches) * 4u * sizeof(int32_t);
-    const size_t pw_b = static_cast<size_t>(num_patches) * 4u * sizeof(float);
-    const size_t out_b = static_cast<size_t>(merged) * hidden_size_ * sizeof(uint16_t);
-
-    // Stage caller buffers in C++ heap memory (CV84X6 bmlib s2d/d2s rejects some Python/ctypes pages).
-    std::vector<float> st_px(static_cast<size_t>(num_patches) * vit_patch_dim_);
-    std::vector<int32_t> st_pid(static_cast<size_t>(num_patches) * 2u);
-    std::vector<int32_t> st_pidx(static_cast<size_t>(num_patches) * 4u);
-    std::vector<float> st_pw(static_cast<size_t>(num_patches) * 4u);
-    std::memcpy(st_px.data(), pixels, px_b);
-    std::memcpy(st_pid.data(), pos_ids, pid_b);
-    std::memcpy(st_pidx.data(), pos_idx, pidx_b);
-    std::memcpy(st_pw.data(), pos_weight, pw_b);
-
-    if (bm_memcpy_s2d_partial(bm_, vit_in_px_.mem, st_px.data(), static_cast<unsigned int>(px_b)) != BM_SUCCESS ||
-        bm_memcpy_s2d_partial(bm_, vit_in_pid_.mem, st_pid.data(), static_cast<unsigned int>(pid_b)) != BM_SUCCESS ||
-        bm_memcpy_s2d_partial(bm_, vit_in_pidx_.mem, st_pidx.data(), static_cast<unsigned int>(pidx_b)) != BM_SUCCESS ||
-        bm_memcpy_s2d_partial(bm_, vit_in_pw_.mem, st_pw.data(), static_cast<unsigned int>(pw_b)) != BM_SUCCESS ||
-        !cv84x6_vit::write_vit_out_sentinel(bm_, vit_out_.mem, static_cast<size_t>(merged) * hidden_size_)) {
-      set_err("vit s2d copy failed");
-      return false;
-    }
-
-    bm_tensor_t ins[4]{};
-    bm_tensor_t outs[1]{};
-    auto set_t = [](bm_tensor_t& t, bm_data_type_t dt, const bm_device_mem_t& m, std::initializer_list<int> dims) {
-      t.dtype = dt;
-      t.st_mode = BM_STORE_1N;
-      t.device_mem = m;
-      t.shape.num_dims = static_cast<int>(dims.size());
-      int i = 0;
-      for (int d : dims) t.shape.dims[i++] = d;
-    };
-    set_t(ins[0], vit_net_.info->input_dtypes[0], vit_in_px_.mem, {num_patches, vit_patch_dim_});
-    set_t(ins[1], vit_net_.info->input_dtypes[1], vit_in_pid_.mem, {num_patches, 2});
-    set_t(ins[2], vit_net_.info->input_dtypes[2], vit_in_pidx_.mem, {num_patches, 4});
-    set_t(ins[3], vit_net_.info->input_dtypes[3], vit_in_pw_.mem, {num_patches, 4, 1});
-    // Dynamic vit requires full max-shape output device_mem (same contract as llm_engine.cpp).
-    outs[0].dtype = vit_net_.info->output_dtypes[0];
-    outs[0].st_mode = BM_STORE_1N;
-    outs[0].device_mem = vit_out_.mem;
-    outs[0].shape = vit_net_.info->stages[0].output_shapes[0];
-
-    if (bm_thread_sync(bm_) != BM_SUCCESS) {
-      set_err("bm_thread_sync failed before vit");
-      fault_ = true;
-      return false;
-    }
-    if (!bmrt_launch_tensor_ex(bmrt_, vit_net_.name.c_str(), ins, 4, outs, 1, true, false)) {
-      set_err("bmrt_launch_tensor_ex failed for vit");
-      fault_ = true;
-      return false;
-    }
-    if (bm_thread_sync(bm_) != BM_SUCCESS) {
-      set_err("bm_thread_sync failed after vit");
-      fault_ = true;
-      return false;
-    }
-    const auto post_mbox = cv84x6_vit::read_mbox_health();
-    if (post_mbox.available &&
-        (post_mbox.degraded || post_mbox.crashed_core_mask != 0 || post_mbox.fails > pre_mbox.fails)) {
-      set_err(cv84x6_vit::format_mbox_fault("post-launch", pre_mbox, post_mbox));
-      fault_ = true;
-      return false;
-    }
-    if (!cv84x6_vit::is_vit_out_shape_valid(outs[0].shape, vit_max_patches_ / 4, hidden_size_)) {
-      set_err("vit returned invalid output shape (possible silent dynamic launch timeout)");
-      fault_ = true;
-      return false;
-    }
-    std::vector<uint16_t> st_out(static_cast<size_t>(merged) * hidden_size_);
-    if (bm_memcpy_d2s_partial(bm_, st_out.data(), vit_out_.mem, static_cast<unsigned int>(out_b)) != BM_SUCCESS) {
-      set_err("vit d2s copy failed");
-      fault_ = true;
-      return false;
-    }
-    if (cv84x6_vit::is_vit_out_sentinel_untouched(st_out.data(), st_out.size())) {
-      set_err("vit output sentinel untouched; sg_api_dynamic_fullnet silently timed out or crashed");
-      fault_ = true;
-      return false;
-    }
-    std::memcpy(out_bf16, st_out.data(), out_b);
-    return true;
   }
 
   bool append(const int32_t* token_ids, int count, const int32_t* pos3_opt,
@@ -766,12 +324,13 @@ class Qwen38FastEngine {
 
   bool step_batch(const int* ids, const int32_t* tokens, int n, int* next, float* logits) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (fault_ || !ids || !tokens || !next || n < 1 || n > 4) {
+    const int max_n = batch_fa_.info ? max_batch_ : 4;
+    if (fault_ || !ids || !tokens || !next || n < 1 || n > max_n) {
       set_err("Invalid decode batch");
       return false;
     }
-    SessionSlot* rows[4]{};
-    int windows[4]{};
+    SessionSlot* rows[8]{};
+    int windows[8]{};
     for (int i = 0; i < n; ++i) {
       const auto it = slots_.find(ids[i]);
       if (it == slots_.end() || std::find(ids, ids + i, ids[i]) != ids + i ||
@@ -783,8 +342,10 @@ class Qwen38FastEngine {
       windows[i] = pick_window(rows[i]->token_len + 1, windows_);
       if (windows[i] < 0) return false;
     }
-    for (int i = 0; i < n; ++i)
+    for (int i = 0; i < n; ++i) {
       if (!grow_slot_kv(rows[i], windows[i])) return false;
+      if (!ensure_kv_packed(rows[i], windows[i])) return false;
+    }
 
     if (n == 1 || !batch_fa_.info) {
       for (int i = 0; i < n; ++i) {
@@ -797,101 +358,243 @@ class Qwen38FastEngine {
       return true;
     }
 
-    const int b = n == 2 ? 2 : 4;
-    const auto& nets = batch_nets_[b / 2 - 1];
+    const int b = pick_cb_batch(n, batch_widths_);
+    if (b < n || b > 8 || batch_nets_[b].empty()) {
+      set_err("No compiled decode batch width for n=" + std::to_string(n));
+      return false;
+    }
+    const auto& nets = batch_nets_[b];
+    const bool pack_conv = cb_pack_conv_by_b_[b];
     const size_t qbytes = qdim_ * sizeof(uint16_t);
-    // Borrow prefill scratch under the engine lock. Each FA has its own window and mask.
     auto* x = static_cast<uint16_t*>(pf_x_a_.mapped);
     auto* cos = static_cast<uint16_t*>(pf_cos_.mapped);
     auto* sin = static_cast<uint16_t*>(pf_sin_.mapped);
+
+    // Group active slots by exact decode window so multi-slot cb_fa_b{m}
+    // consumes contiguous masks and guaranteed identical KV page prefixes.
+    struct WinGroup {
+      int win = 0;
+      int count = 0;
+      int idx[8]{};
+      size_t mask_off_bytes = 0;
+    };
+    WinGroup groups[8]{};
+    int ngroups = 0;
+    for (int i = 0; i < n; ++i) {
+      int g = 0;
+      for (; g < ngroups; ++g) {
+        if (groups[g].win == windows[i]) break;
+      }
+      if (g == ngroups) {
+        groups[ngroups].win = windows[i];
+        ++ngroups;
+      }
+      groups[g].idx[groups[g].count++] = i;
+    }
+    size_t mask_cursor = 0;
+    const uint16_t kNeg = f32_to_bf16(-10000.f);
+    for (int g = 0; g < ngroups; ++g) {
+      groups[g].mask_off_bytes = mask_cursor;
+      const int w = groups[g].win;
+      for (int k = 0; k < groups[g].count; ++k) {
+        const int i = groups[g].idx[k];
+        auto* mask = reinterpret_cast<uint16_t*>(
+            static_cast<uint8_t*>(batch_masks_.mapped) + mask_cursor + static_cast<size_t>(k) * w * sizeof(uint16_t));
+        std::fill_n(mask, rows[i]->token_len + 1, uint16_t{0});
+        std::fill(mask + rows[i]->token_len + 1, mask + w, kNeg);
+      }
+      mask_cursor += align_4k(static_cast<size_t>(groups[g].count) * static_cast<size_t>(w) * sizeof(uint16_t));
+    }
+
     for (int i = 0; i < n; ++i) {
       embed_.lookup_bf16(tokens[i], x + i * hidden_size_);
       int p = rows[i]->next_rope_pos;
       mrope_.compute_3d_bf16(p, p, p, cos + i * rot_dim_, sin + i * rot_dim_);
-      auto* mask = static_cast<uint16_t*>(batch_masks_.mapped) + i * windows_.back();
-      std::fill_n(mask, rows[i]->token_len + 1, 0);
-      std::fill(mask + rows[i]->token_len + 1, mask + windows[i], f32_to_bf16(-10000.f));
     }
-    if (n < b) {
-      std::fill_n(x + n * hidden_size_, hidden_size_, 0);
-      std::fill_n(cos + n * rot_dim_, rot_dim_, 0);
-      std::fill_n(sin + n * rot_dim_, rot_dim_, 0);
-      std::memset(static_cast<uint8_t*>(pf_fa_out_.mapped) + n * qbytes, 0, qbytes);
+    for (int i = n; i < b; ++i) {
+      std::fill_n(x + i * hidden_size_, hidden_size_, uint16_t{0});
+      std::fill_n(cos + i * rot_dim_, rot_dim_, uint16_t{0});
+      std::fill_n(sin + i * rot_dim_, rot_dim_, uint16_t{0});
+      std::memset(static_cast<uint8_t*>(pf_fa_out_.mapped) + i * qbytes, 0, qbytes);
     }
     cpu_wc_barrier();
+
     IonBuf *cur = &pf_x_a_, *dst = &pf_x_b_;
     IonBuf *gate = &pf_fa_gate_, *next_gate = &pf_fa_gate_next_;
     auto launch = [&](const NetRef& net, bm_tensor_t* in, int ni, bm_tensor_t* out, int no) {
-      if (bmrt_launch_tensor_ex(bmrt_, net.name.c_str(), in, ni, out, no, true, false)) return true;
-      bm_thread_sync(bm_);
+      if (plan_.launch(bmrt_, net.name.c_str(), in, ni, out, no, true, false)) return true;
+      plan_.sync(bm_);
       set_err("Batch launch failed: " + net.name);
       return false;
     };
+
     for (int s = 0; s <= num_stages_; ++s) {
-      bm_tensor_t in[21]{}, out[15]{};
+      bm_tensor_t in[24]{}, out[16]{};
       int ni = 0, no = 0;
-      set_bf16_tensor(in[ni++], cur->view(), {1, b, hidden_size_});
-      set_bf16_tensor(out[no++], dst->view(), {1, b, hidden_size_});
+      set_bf16_tensor(in[ni++], cur->view(0, static_cast<size_t>(b) * hidden_size_ * 2), {1, b, hidden_size_});
+      set_bf16_tensor(out[no++], dst->view(0, static_cast<size_t>(b) * hidden_size_ * 2), {1, b, hidden_size_});
       if (s) {
-        set_bf16_tensor(in[ni++], pf_fa_out_.view(), {1, b, qdim_});
-        set_bf16_tensor(in[ni++], gate->view(), {1, b, qdim_});
+        set_bf16_tensor(in[ni++], pf_fa_out_.view(0, static_cast<size_t>(b) * qbytes), {1, b, qdim_});
+        set_bf16_tensor(in[ni++], gate->view(0, static_cast<size_t>(b) * qbytes), {1, b, qdim_});
       }
       if (s == num_stages_) {
         if (!launch(nets[s], in, ni, out, no)) return false;
         std::swap(cur, dst);
         break;
       }
-      set_bf16_tensor(in[ni++], pf_cos_.view(), {1, b, 1, rot_dim_});
-      set_bf16_tensor(in[ni++], pf_sin_.view(), {1, b, 1, rot_dim_});
-      set_bf16_tensor(out[no++], pf_fa_q_.view(), {1, b, num_q_heads_, attn_head_dim_});
-      set_bf16_tensor(out[no++], next_gate->view(), {1, b, qdim_});
-      for (int i = 0; i < b; ++i) {
-        auto* r = rows[i];
-        // The fourth row of a three-way step binds only private throwaway buffers.
-        auto conv = [&](bool write) {
-          if (!r) return pad_.view(write ? conv_stage_bytes_ : 0, conv_stage_bytes_);
-          return (r->conv_parity != write ? r->conv_b : r->conv_a)[s].view();
-        };
-        set_bf16_tensor(in[ni++], conv(false), {3, conv_kernel_, conv_dim_});
-        set_bf16_tensor(out[no++], conv(true), {3, conv_kernel_, conv_dim_});
-        for (int j = 0; j < 3; ++j) {
-          auto mem = r ? r->rec[s*3+j].view()
-                       : pad_.view(2*conv_stage_bytes_ + j*rec_layer_bytes_, rec_layer_bytes_);
-          set_bf16_tensor(in[ni++], mem, {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(in[ni++], pf_cos_.view(0, static_cast<size_t>(b) * rot_dim_ * 2), {1, b, 1, rot_dim_});
+      set_bf16_tensor(in[ni++], pf_sin_.view(0, static_cast<size_t>(b) * rot_dim_ * 2), {1, b, 1, rot_dim_});
+      set_bf16_tensor(out[no++], pf_fa_q_.view(0, static_cast<size_t>(b) * qbytes), {1, b, num_q_heads_, attn_head_dim_});
+      set_bf16_tensor(out[no++], next_gate->view(0, static_cast<size_t>(b) * qbytes), {1, b, qdim_});
+
+      if (!cb_packed_rec_) {
+        // Legacy 190-net volume ABI (unpacked rec_0..2, direct per-slot k/v).
+        for (int i = 0; i < b; ++i) {
+          auto* r = rows[i];
+          auto conv = [&](bool write) {
+            if (!r) return pad_.view(write ? conv_stage_bytes_ : 0, conv_stage_bytes_);
+            return (r->conv_parity != write ? r->conv_b : r->conv_a)[s].view();
+          };
+          set_bf16_tensor(in[ni++], conv(false), {3, conv_kernel_, conv_dim_});
+          set_bf16_tensor(out[no++], conv(true), {3, conv_kernel_, conv_dim_});
+          for (int j = 0; j < 3; ++j) {
+            auto mem = r ? rec_view(r, s * 3 + j)
+                         : pad_.view(2 * conv_stage_bytes_ + j * rec_layer_bytes_, rec_layer_bytes_);
+            set_bf16_tensor(in[ni++], mem, {1, num_v_heads_, head_v_dim_, head_v_dim_});
+          }
+          for (int v = 0; v < 2; ++v) {
+            auto mem = r ? (v ? r->hv : r->hk)[s].view(r->token_len * kv_row_bytes_, kv_row_bytes_)
+                         : pad_.view(2 * conv_stage_bytes_ + 3 * rec_layer_bytes_ + v * kv_row_bytes_, kv_row_bytes_);
+            set_bf16_tensor(out[no++], mem, {1, 1, num_kv_heads_, attn_head_dim_});
+          }
         }
-        for (int v = 0; v < 2; ++v) {
-          auto mem = r ? (v ? r->hv : r->hk)[s].view(r->token_len * kv_row_bytes_, kv_row_bytes_)
-                       : pad_.view(2*conv_stage_bytes_ + 3*rec_layer_bytes_ + v*kv_row_bytes_, kv_row_bytes_);
-          set_bf16_tensor(out[no++], mem, {1, 1, num_kv_heads_, attn_head_dim_});
+        if (!launch(nets[s], in, ni, out, no)) return false;
+      } else {
+        // Upgraded volume ABI: packed rec [3, 48, 128, 128] (0 tag-2 overflow),
+        // packed k_all/v_all [1, b, 4, 256], and optional packed conv [b, 3, 4, 10240] for b>=6.
+        set_bf16_tensor(out[no++], batch_k_.view(0, static_cast<size_t>(b) * kv_row_bytes_), {1, b, num_kv_heads_, attn_head_dim_});
+        set_bf16_tensor(out[no++], batch_v_.view(0, static_cast<size_t>(b) * kv_row_bytes_), {1, b, num_kv_heads_, attn_head_dim_});
+        if (pack_conv) {
+          if (plan_.sync(bm_) != BM_SUCCESS) return false;
+          for (int i = 0; i < b; ++i) {
+            auto* r = rows[i];
+            auto src_c = r ? (r->conv_parity ? r->conv_b : r->conv_a)[s].view() : pad_.view(0, conv_stage_bytes_);
+            if (!copy(batch_conv_in_.view(static_cast<size_t>(i) * conv_stage_bytes_, conv_stage_bytes_), src_c, conv_stage_bytes_)) {
+              plan_.sync(bm_);
+              return false;
+            }
+          }
+          if (plan_.sync(bm_) != BM_SUCCESS) return false;
+          set_bf16_tensor(in[ni++], batch_conv_in_.view(0, static_cast<size_t>(b) * conv_stage_bytes_), {b, 3, conv_kernel_, conv_dim_});
+          set_bf16_tensor(out[no++], batch_conv_out_.view(0, static_cast<size_t>(b) * conv_stage_bytes_), {b, 3, conv_kernel_, conv_dim_});
+        } else {
+          for (int i = 0; i < b; ++i) {
+            auto* r = rows[i];
+            auto conv = [&](bool write) {
+              if (!r) return pad_.view(write ? conv_stage_bytes_ : 0, conv_stage_bytes_);
+              return (r->conv_parity != write ? r->conv_b : r->conv_a)[s].view();
+            };
+            set_bf16_tensor(in[ni++], conv(false), {3, conv_kernel_, conv_dim_});
+            set_bf16_tensor(out[no++], conv(true), {3, conv_kernel_, conv_dim_});
+          }
         }
+        for (int i = 0; i < b; ++i) {
+          auto* r = rows[i];
+          auto rec_m = r ? r->rec_stage[s].view() : pad_.view(2 * conv_stage_bytes_, 3 * rec_layer_bytes_);
+          set_bf16_tensor(in[ni++], rec_m, {3, num_v_heads_, head_v_dim_, head_v_dim_});
+        }
+        if (!launch(nets[s], in, ni, out, no)) return false;
+        if (plan_.sync(bm_) != BM_SUCCESS) return false;
+        if (pack_conv) {
+          for (int i = 0; i < n; ++i) {
+            auto dst_c = (rows[i]->conv_parity ? rows[i]->conv_a : rows[i]->conv_b)[s].view();
+            if (!copy(dst_c, batch_conv_out_.view(static_cast<size_t>(i) * conv_stage_bytes_, conv_stage_bytes_), conv_stage_bytes_)) {
+              plan_.sync(bm_);
+              return false;
+            }
+          }
+        }
+        for (int i = 0; i < n; ++i) {
+          const size_t dst_off = static_cast<size_t>(rows[i]->token_len) * kv_row_bytes_;
+          if (!copy(rows[i]->hk[s].view(dst_off, kv_row_bytes_), batch_k_.view(static_cast<size_t>(i) * kv_row_bytes_, kv_row_bytes_), kv_row_bytes_) ||
+              !copy(rows[i]->hv[s].view(dst_off, kv_row_bytes_), batch_v_.view(static_cast<size_t>(i) * kv_row_bytes_, kv_row_bytes_), kv_row_bytes_)) {
+            plan_.sync(bm_);
+            return false;
+          }
+        }
+        if (plan_.sync(bm_) != BM_SUCCESS) return false;
       }
-      if (!launch(nets[s], in, ni, out, no)) return false;
+
       std::swap(cur, dst);
       std::swap(gate, next_gate);
-      for (int i = 0; i < n; ++i) {
-        const int w = windows[i];
-        const size_t bytes = w * kv_row_bytes_;
-        bm_tensor_t args[4]{}, fa{};
-        set_bf16_tensor(args[0], pf_fa_q_.view(i*qbytes, qbytes), {1, 1, num_q_heads_, attn_head_dim_});
-        set_bf16_tensor(args[1], rows[i]->hk[s].view(0, bytes), {1, w, num_kv_heads_, attn_head_dim_});
-        set_bf16_tensor(args[2], rows[i]->hv[s].view(0, bytes), {1, w, num_kv_heads_, attn_head_dim_});
-        set_bf16_tensor(args[3], batch_masks_.view(i*windows_.back()*2, w*2), {1, 1, 1, w});
-        set_bf16_tensor(fa, pf_fa_out_.view(i*qbytes, qbytes), {1, 1, qdim_});
-        if (!launch(batch_fa_, args, 4, &fa, 1)) return false;
+
+      // Launch FA grouped by exact window (packed cb_fa_b{m} when m >= 2).
+      for (int g = 0; g < ngroups; ++g) {
+        const auto& grp = groups[g];
+        const int w = grp.win;
+        const int m = grp.count;
+        const size_t kv_bytes = static_cast<size_t>(w) * kv_row_bytes_;
+        if (m >= 2 && batch_fa_by_b_[m].info != nullptr) {
+          const bool direct = (ngroups == 1);
+          bm_device_mem_t q_mem = direct ? pf_fa_q_.view(0, static_cast<size_t>(m) * qbytes)
+                                         : batch_fa_q_tmp_.view(0, static_cast<size_t>(m) * qbytes);
+          bm_device_mem_t o_mem = direct ? pf_fa_out_.view(0, static_cast<size_t>(m) * qbytes)
+                                         : batch_fa_out_tmp_.view(0, static_cast<size_t>(m) * qbytes);
+          if (!direct) {
+            if (plan_.sync(bm_) != BM_SUCCESS) return false;
+            for (int k = 0; k < m; ++k) {
+              if (!copy(batch_fa_q_tmp_.view(static_cast<size_t>(k) * qbytes, qbytes),
+                        pf_fa_q_.view(static_cast<size_t>(grp.idx[k]) * qbytes, qbytes), qbytes)) {
+                plan_.sync(bm_);
+                return false;
+              }
+            }
+            if (plan_.sync(bm_) != BM_SUCCESS) return false;
+          }
+          bm_tensor_t args[18]{}, fa{};
+          int ai = 0;
+          set_bf16_tensor(args[ai++], q_mem, {1, m, num_q_heads_, attn_head_dim_});
+          set_bf16_tensor(args[ai++], batch_masks_.view(grp.mask_off_bytes, static_cast<size_t>(m) * w * 2), {1, m, 1, w});
+          for (int k = 0; k < m; ++k) {
+            set_bf16_tensor(args[ai++], rows[grp.idx[k]]->hk[s].view(0, kv_bytes), {1, w, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(args[ai++], rows[grp.idx[k]]->hv[s].view(0, kv_bytes), {1, w, num_kv_heads_, attn_head_dim_});
+          }
+          set_bf16_tensor(fa, o_mem, {1, m, qdim_});
+          if (!launch(batch_fa_by_b_[m], args, ai, &fa, 1)) return false;
+          if (!direct) {
+            if (plan_.sync(bm_) != BM_SUCCESS) return false;
+            for (int k = 0; k < m; ++k) {
+              if (!copy(pf_fa_out_.view(static_cast<size_t>(grp.idx[k]) * qbytes, qbytes),
+                        batch_fa_out_tmp_.view(static_cast<size_t>(k) * qbytes, qbytes), qbytes)) {
+                plan_.sync(bm_);
+                return false;
+              }
+            }
+            if (plan_.sync(bm_) != BM_SUCCESS) return false;
+          }
+        } else {
+          for (int k = 0; k < m; ++k) {
+            const int i = grp.idx[k];
+            bm_tensor_t args[4]{}, fa{};
+            set_bf16_tensor(args[0], pf_fa_q_.view(static_cast<size_t>(i) * qbytes, qbytes), {1, 1, num_q_heads_, attn_head_dim_});
+            set_bf16_tensor(args[1], rows[i]->hk[s].view(0, kv_bytes), {1, w, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(args[2], rows[i]->hv[s].view(0, kv_bytes), {1, w, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(args[3], batch_masks_.view(grp.mask_off_bytes + static_cast<size_t>(k) * w * 2, static_cast<size_t>(w) * 2), {1, 1, 1, w});
+            set_bf16_tensor(fa, pf_fa_out_.view(static_cast<size_t>(i) * qbytes, qbytes), {1, 1, qdim_});
+            if (!launch(batch_fa_, args, 4, &fa, 1)) return false;
+          }
+        }
       }
     }
-    if (!run_lm_head(cur->view(), next, logits, b, n)) return false;
+    if (!run_lm_head(cur->view(0, static_cast<size_t>(b) * hidden_size_ * 2), next, logits, b, n)) return false;
     for (int i = 0; i < n; ++i) {
-      // Resume speculation from this row's final target residual only.
-      // No draft KV was produced for the intervening batched steps.
       const size_t bytes = hidden_size_ * sizeof(uint16_t);
       if (!copy(rows[i]->hidden.view(), cur->view(i * bytes, bytes), bytes)) {
-        bm_thread_sync(bm_);
+        plan_.sync(bm_);
         return false;
       }
     }
-    // The next prefill or decode may immediately overwrite cur.
-    if (bm_thread_sync(bm_) != BM_SUCCESS) {
+    if (plan_.sync(bm_) != BM_SUCCESS) {
       set_err("Failed to commit batch hidden states");
       return false;
     }
@@ -906,169 +609,24 @@ class Qwen38FastEngine {
     return true;
   }
 
-  size_t snapshot_size() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!active_slot_) return 0;
-    const size_t tlen = static_cast<size_t>(active_slot_->token_len);
-    return sizeof(SnapHeader) +
-           static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
-           static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
-           static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
-  }
-
   bool snapshot_save(uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!active_slot_ || !dst || !out_bytes) return false;
-    const size_t tlen = static_cast<size_t>(active_slot_->token_len);
-    const size_t need = sizeof(SnapHeader) +
-                        static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
-                        static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
-                        static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
-    if (max_bytes < need) {
-      set_err("snapshot_save buffer too small");
-      return false;
-    }
-    if (bm_thread_sync(bm_) != BM_SUCCESS) {
-      set_err("bm_thread_sync failed before snapshot_save");
-      return false;
-    }
-    SnapHeader hdr{};
-    hdr.magic = kSnapMagic;
-    hdr.version = kSnapVersion;
-    hdr.token_len = active_slot_->token_len;
-    hdr.next_token = active_slot_->last_next_token;
-    hdr.num_stages = num_stages_;
-    hdr.num_lin = num_lin_;
-    hdr.num_fa = num_fa_;
-    hdr.next_rope_pos = active_slot_->next_rope_pos;
-    hdr.conv_stage_bytes = conv_stage_bytes_;
-    hdr.rec_layer_bytes = rec_layer_bytes_;
-    hdr.kv_row_bytes = kv_row_bytes_;
-
-    size_t off = 0;
-    std::memcpy(dst + off, &hdr, sizeof(hdr));
-    off += sizeof(hdr);
-
-    auto& conv_cur = active_slot_->conv_parity ? active_slot_->conv_b : active_slot_->conv_a;
-    for (int s = 0; s < num_stages_; ++s) {
-      if (bm_memcpy_d2s_partial(bm_, dst + off, conv_cur[s].mem,
-                                static_cast<unsigned int>(conv_stage_bytes_)) != BM_SUCCESS) {
-        set_err("snapshot_save conv d2s failed");
+    return save(dst, max_bytes, out_bytes, [this] {
+      if (!ensure_kv_unpacked(active_slot_)) return false;
+      if (plan_.sync(bm_) != BM_SUCCESS) {
+        set_err("bm_thread_sync failed before snapshot_save");
         return false;
       }
-      off += conv_stage_bytes_;
-    }
-    for (int i = 0; i < num_lin_; ++i) {
-      if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->rec[i].mem,
-                                static_cast<unsigned int>(rec_layer_bytes_)) != BM_SUCCESS) {
-        set_err("snapshot_save rec d2s failed");
-        return false;
-      }
-      off += rec_layer_bytes_;
-    }
-    if (tlen > 0) {
-      const unsigned int kv_bytes = static_cast<unsigned int>(tlen * kv_row_bytes_);
-      for (int f = 0; f < num_fa_; ++f) {
-        if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->hk[f].mem, kv_bytes) != BM_SUCCESS) {
-          set_err("snapshot_save hk d2s failed");
-          return false;
-        }
-        off += kv_bytes;
-        if (bm_memcpy_d2s_partial(bm_, dst + off, active_slot_->hv[f].mem, kv_bytes) != BM_SUCCESS) {
-          set_err("snapshot_save hv d2s failed");
-          return false;
-        }
-        off += kv_bytes;
-      }
-    }
-    *out_bytes = off;
-    return true;
+      return true;
+    });
   }
 
   bool snapshot_restore(const uint8_t* src, size_t bytes) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!active_slot_ || !src || bytes < sizeof(SnapHeader)) {
-      set_err("Invalid snapshot blob");
-      return false;
-    }
-    SnapHeader hdr{};
-    std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kSnapMagic || hdr.version != kSnapVersion ||
-        hdr.num_stages != num_stages_ || hdr.num_lin != num_lin_ || hdr.num_fa != num_fa_ ||
-        hdr.conv_stage_bytes != conv_stage_bytes_ || hdr.rec_layer_bytes != rec_layer_bytes_ ||
-        hdr.kv_row_bytes != kv_row_bytes_ || hdr.token_len < 0 || hdr.token_len > capacity_) {
-      set_err("Incompatible snapshot header");
-      return false;
-    }
-    const size_t tlen = static_cast<size_t>(hdr.token_len);
-    const size_t expect = sizeof(SnapHeader) +
-                          static_cast<size_t>(num_stages_) * conv_stage_bytes_ +
-                          static_cast<size_t>(num_lin_) * rec_layer_bytes_ +
-                          static_cast<size_t>(num_fa_) * 2u * tlen * kv_row_bytes_;
-    if (bytes < expect) {
-      set_err("Truncated snapshot payload");
-      return false;
-    }
-
-    int want_win = pick_window(std::max(1, hdr.token_len), windows_);
-    if (want_win < 0) {
-      set_err("Snapshot length exceeds compiled KV windows");
-      return false;
-    }
-    if (active_slot_->kv_cap < want_win) {
-      // Drop old KV len first so grow doesn't waste time copying stale rows.
-      active_slot_->token_len = 0;
-      if (!grow_slot_kv(active_slot_, want_win)) return false;
-    }
-
-    active_slot_->conv_parity = false;
-    size_t off = sizeof(hdr);
-    for (int s = 0; s < num_stages_; ++s) {
-      if (bm_memcpy_s2d_partial(bm_, active_slot_->conv_a[s].mem,
-                                const_cast<uint8_t*>(src + off),
-                                static_cast<unsigned int>(conv_stage_bytes_)) != BM_SUCCESS) {
-        set_err("snapshot_restore conv s2d failed");
-        return false;
-      }
-      off += conv_stage_bytes_;
-    }
-    for (int i = 0; i < num_lin_; ++i) {
-      if (bm_memcpy_s2d_partial(bm_, active_slot_->rec[i].mem,
-                                const_cast<uint8_t*>(src + off),
-                                static_cast<unsigned int>(rec_layer_bytes_)) != BM_SUCCESS) {
-        set_err("snapshot_restore rec s2d failed");
-        return false;
-      }
-      off += rec_layer_bytes_;
-    }
-    if (tlen > 0) {
-      const unsigned int kv_bytes = static_cast<unsigned int>(tlen * kv_row_bytes_);
-      for (int f = 0; f < num_fa_; ++f) {
-        if (bm_memcpy_s2d_partial(bm_, active_slot_->hk[f].mem,
-                                  const_cast<uint8_t*>(src + off), kv_bytes) != BM_SUCCESS) {
-          set_err("snapshot_restore hk s2d failed");
-          return false;
-        }
-        off += kv_bytes;
-        if (bm_memcpy_s2d_partial(bm_, active_slot_->hv[f].mem,
-                                  const_cast<uint8_t*>(src + off), kv_bytes) != BM_SUCCESS) {
-          set_err("snapshot_restore hv s2d failed");
-          return false;
-        }
-        off += kv_bytes;
-      }
-    }
-    // Zero KV tail [tlen .. kv_cap) so masked padding is strictly 0.0 (NaN-safe).
-    if (!zero_kv_tail(active_slot_, hdr.token_len, active_slot_->kv_cap)) return false;
-
-    active_slot_->token_len = hdr.token_len;
-    active_slot_->next_rope_pos = hdr.next_rope_pos;
-    active_slot_->last_next_token = hdr.next_token;
-    active_slot_->hidden_valid = false;
-    active_slot_->draft_len = 0;
-    active_slot_->reset_mtp_stats();
-    dec_mask_slot_id_ = -1;
-    return true;
+    auto grow = [this](SessionSlot* slot, int n) { return grow_slot_kv(slot, n); };
+    return restore(src, bytes, grow, [this] {
+      active_slot_->hidden_valid = false;
+      active_slot_->draft_len = 0;
+      active_slot_->reset_mtp_stats();
+    });
   }
 
   int speculate(int seed, int k, int* predictions) {
@@ -1094,6 +652,16 @@ class Qwen38FastEngine {
     };
     if (!s->hidden_valid || capacity_ - pos < 4) {
       return fallback_decode_one();
+    }
+    // Avoid mixed KV-page prefix boundaries only on the rare step that crosses
+    // a packed-page boundary (windows <= 8448 all have prefix == 0).
+    if (kv_pack_.info) {
+      const int w0 = pick_window(pos + 1, windows_);
+      const int w1 = pick_window(pos + k + 1, windows_);
+      if (kv_prefix_pages(w0, windows_, kv_page_rows_) !=
+          kv_prefix_pages(w1, windows_, kv_page_rows_)) {
+        return fallback_decode_one();
+      }
     }
     if (mtp_max_pos_ >= 0 && pos >= mtp_max_pos_) {
       return fallback_decode_one();
@@ -1183,8 +751,8 @@ class Qwen38FastEngine {
     draft_window_ = pick_window(256, windows_);
     if (draft_window_ < 0) draft_window_ = windows_.front();
     for (auto& lane : checkpoints_) {
-      lane.resize(num_lin_);
-      for (auto& state : lane) if (!state.alloc(bm_, rec_layer_bytes_)) return false;
+      lane.resize(num_stages_);
+      for (auto& state : lane) if (!state.alloc(bm_, 3u * rec_layer_bytes_)) return false;
     }
     // Even a W64 mask must use an aligned base for every FA invocation.
     mask_stride_ = align_4k(windows_.back() * sizeof(uint16_t));
@@ -1203,7 +771,7 @@ class Qwen38FastEngine {
     set_bf16_tensor(ins[2], v, {1, win, 4, 256});
     set_bf16_tensor(ins[3], mask, {1, 1, 1, win});
     set_bf16_tensor(outs[0], out, {1, 1, 6144});
-    return bmrt_launch_tensor_ex(bmrt_, pf_fa_.name.c_str(), ins, 4, outs, 1, true, false);
+    return plan_.launch(bmrt_, pf_fa_.name.c_str(), ins, 4, outs, 1, true, false);
   }
 
   bool draft_one(SessionSlot* s, int token, int j, int* next) {
@@ -1213,7 +781,7 @@ class Qwen38FastEngine {
       if (!s->draft_k.alloc(bm_, extent) || !s->draft_v.alloc(bm_, extent)) return false;
     }
     if (!t && (!device_zero(bm_, s->draft_k.view()) || !device_zero(bm_, s->draft_v.view()) ||
-               bm_thread_sync(bm_) != BM_SUCCESS)) return false;
+               plan_.sync(bm_) != BM_SUCCESS)) return false;
     if (!j) {
       // The LM head includes final RMSNorm. Recover the same normalized
       // target state from the saved residual for the first MTP call only.
@@ -1252,7 +820,7 @@ class Qwen38FastEngine {
     set_bf16_tensor(outs[2], s->draft_k.view(t * kv_row_bytes_, kv_row_bytes_), {1, 1, 4, 256});
     set_bf16_tensor(outs[3], s->draft_v.view(t * kv_row_bytes_, kv_row_bytes_), {1, 1, 4, 256});
     set_bf16_tensor(outs[4], pf_fa_gate_.view(0, 12288), {1, 1, 6144});
-    if (!bmrt_launch_tensor_ex(bmrt_, "qwen38_mtp_pre", ins, 4, outs, 5, true, false) ||
+    if (!plan_.launch(bmrt_, "qwen38_mtp_pre", ins, 4, outs, 5, true, false) ||
         !fa_row(outs[1].device_mem, s->draft_k.view(), s->draft_v.view(),
                 dec_mask_.view(0, draft_window_ * 2), pf_fa_out_.view(0, 12288), draft_window_)) {
       set_err("Draft input projection/attention failed");
@@ -1263,7 +831,7 @@ class Qwen38FastEngine {
     ins[2] = outs[4];
     set_bf16_tensor(outs[0], dec_x_a_.view(), {1, 1, 5120});
     set_bf16_tensor(outs[1], draft_next_.view(), {1, 1, 5120});
-    if (!bmrt_launch_tensor_ex(bmrt_, "qwen38_mtp_post", ins, 3, outs, 2, true, false)) {
+    if (!plan_.launch(bmrt_, "qwen38_mtp_post", ins, 3, outs, 2, true, false)) {
       set_err("Draft output projection failed");
       return false;
     }
@@ -1271,22 +839,39 @@ class Qwen38FastEngine {
   }
 
   bool verify_recurrent(SessionSlot* s, int lin, int live) {
+    if (live >= 2 && live <= 4 && verify_rec_by_b_[live].info != nullptr) {
+      bm_tensor_t ins[6]{}, outs[4]{};
+      const size_t qk_b = static_cast<size_t>(live) * num_k_heads_ * head_v_dim_ * 2;
+      const size_t v_b = static_cast<size_t>(live) * num_v_heads_ * head_v_dim_ * 2;
+      const size_t gb_b = static_cast<size_t>(live) * num_v_heads_ * 2;
+      set_bf16_tensor(ins[0], pf_gdn_q_.view(0, qk_b), {1, live, num_k_heads_, head_v_dim_});
+      set_bf16_tensor(ins[1], pf_gdn_k_.view(0, qk_b), {1, live, num_k_heads_, head_v_dim_});
+      set_bf16_tensor(ins[2], pf_gdn_v_.view(0, v_b), {1, live, num_v_heads_, head_v_dim_});
+      set_bf16_tensor(ins[3], pf_gdn_g_.view(0, gb_b), {1, live, num_v_heads_});
+      set_bf16_tensor(ins[4], pf_gdn_beta_.view(0, gb_b), {1, live, num_v_heads_});
+      set_bf16_tensor(ins[5], rec_view(s, lin), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(outs[0], pf_gdn_core_.view(0, v_b), {1, live, num_v_heads_, head_v_dim_});
+      for (int r = 1; r < live; ++r) {
+        set_bf16_tensor(outs[r], ckpt_view(r - 1, lin), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      }
+      if (!plan_.launch(bmrt_, verify_rec_by_b_[live].name.c_str(), ins, 6, outs, live, true, false)) {
+        set_err("Batched verifier recurrence failed: " + verify_rec_by_b_[live].name);
+        return false;
+      }
+      return true;
+    }
     for (int row = 0; row < live; ++row) {
-      IonBuf& state = row ? checkpoints_[row - 1][lin] : s->rec[lin];
+      bm_device_mem_t state = row ? ckpt_view(row - 1, lin) : rec_view(s, lin);
       if (row) {
-        IonBuf& prev = row == 1 ? s->rec[lin] : checkpoints_[row - 2][lin];
-        if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
-        // A packed gate row is only 96 bytes. Passing an offset of 96
-        // to the static recurrent kernel stalled the device on CV84X6.
-        // The previous launch has consumed row zero, so reuse its aligned
-        // storage. Both buffers are mapped uncached and the rows are disjoint.
+        bm_device_mem_t prev = row == 1 ? rec_view(s, lin) : ckpt_view(row - 2, lin);
+        if (plan_.sync(bm_) != BM_SUCCESS) return false;
         for (auto* buf : {&pf_gdn_g_, &pf_gdn_beta_}) {
           auto* data = static_cast<unsigned char*>(buf->mapped);
           std::memcpy(data, data + row * 96, 96);
         }
         cpu_wc_barrier();
-        if (!copy(state.view(), prev.view(), rec_layer_bytes_) ||
-            bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        if (!copy(state, prev, rec_layer_bytes_) ||
+            plan_.sync(bm_) != BM_SUCCESS) return false;
       }
       bm_tensor_t ins[6]{}, outs[1]{};
       set_bf16_tensor(ins[0], pf_gdn_q_.view(row * 4096, 4096), {1, 2048});
@@ -1294,9 +879,9 @@ class Qwen38FastEngine {
       set_bf16_tensor(ins[2], pf_gdn_v_.view(row * 12288, 12288), {1, 6144});
       set_bf16_tensor(ins[3], pf_gdn_g_.view(0, 96), {1, 1, 48});
       set_bf16_tensor(ins[4], pf_gdn_beta_.view(0, 96), {1, 1, 48});
-      set_bf16_tensor(ins[5], state.view(), {1, 48, 128, 128});
+      set_bf16_tensor(ins[5], state, {1, 48, 128, 128});
       set_bf16_tensor(outs[0], pf_gdn_core_.view(row * 12288, 12288), {1, 1, 48, 128});
-      if (!bmrt_launch_tensor_ex(bmrt_, "qwen38_verify_rec", ins, 6, outs, 1, true, false)) {
+      if (!plan_.launch(bmrt_, "qwen38_verify_rec", ins, 6, outs, 1, true, false)) {
         set_err("Verifier recurrence failed");
         return false;
       }
@@ -1305,10 +890,8 @@ class Qwen38FastEngine {
   }
 
   bool commit_verified(SessionSlot* s, int pos, int rp, int keep, int next) {
-    if (keep > 1) std::swap(s->rec, checkpoints_[keep - 2]);
+    if (keep > 1) std::swap(s->rec_stage, checkpoints_[keep - 2]);
     if (keep < 4) {
-      // The L=4 convolution output is exactly the four new projected rows.
-      // Splice the retained suffix of the old history with the accepted prefix.
       const size_t row = conv_dim_ * sizeof(uint16_t);
       auto& old = s->conv_parity ? s->conv_b : s->conv_a;
       auto& fresh = s->conv_parity ? s->conv_a : s->conv_b;
@@ -1318,9 +901,7 @@ class Qwen38FastEngine {
           if (!copy(conv_tmp_.view(off), old[i].view(off + keep * row), left) ||
               !copy(conv_tmp_.view(off + left), fresh[i].view(off), keep * row)) return false;
         }
-        // The next stage will overwrite fresh[i] as scratch. Its contents
-        // are still a source for the asynchronous D2D copies above.
-        if (bm_thread_sync(bm_) != BM_SUCCESS) {
+        if (plan_.sync(bm_) != BM_SUCCESS) {
           set_err("Failed to retire MTP convolution history copies");
           return false;
         }
@@ -1330,7 +911,7 @@ class Qwen38FastEngine {
     }
     size_t row = hidden_size_ * sizeof(uint16_t);
     if (!copy(s->hidden.view(), verify_output_->view((keep - 1) * row, row), row) ||
-        bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        plan_.sync(bm_) != BM_SUCCESS) return false;
     s->token_len = pos + keep;
     s->next_rope_pos = rp + keep;
     s->last_next_token = next;
@@ -1340,180 +921,83 @@ class Qwen38FastEngine {
   }
 
   int create_slot_locked() {
-    auto slot = std::make_unique<SessionSlot>();
-    slot->id = next_slot_id_++;
-    slot->rec.resize(num_lin_);
-    slot->conv_a.resize(num_stages_);
-    slot->conv_b.resize(num_stages_);
-    if (!slot->hidden.alloc(bm_, hidden_size_ * 2)) return -1;
-    slot->hk.resize(num_fa_);
-    slot->hv.resize(num_fa_);
-
-    for (int i = 0; i < num_lin_; ++i) {
-      if (!slot->rec[i].alloc(bm_, rec_layer_bytes_)) return -1;
-    }
-    for (int s = 0; s < num_stages_; ++s) {
-      if (!slot->conv_a[s].alloc(bm_, conv_stage_bytes_) ||
-          !slot->conv_b[s].alloc(bm_, conv_stage_bytes_)) {
-        return -1;
-      }
-    }
-    if (!grow_slot_kv(slot.get(), windows_.front())) return -1;
-    if (!zero_slot_states(slot.get(), /*zero_kv_all=*/false)) return -1;
-
-    int id = slot->id;
-    slots_[id] = std::move(slot);
-    return id;
+    return create_dense_slot(
+        [&](SessionSlot& s) { return s.hidden.alloc(bm_, hidden_size_ * 2); },
+        [&](SessionSlot* s) {
+          return grow_slot_kv(s, windows_.front()) && zero_slot_states(s, /*zero_kv_all=*/false);
+        });
   }
 
   bool discover_architecture(int req_capacity) {
-    auto find_req = [&](const std::string& name, NetRef& out) -> bool {
-      auto it = net_map_.find(name);
-      if (it == net_map_.end() || !it->second) {
-        set_err("Missing required network: " + name);
-        return false;
-      }
-      out = {name, it->second};
-      return true;
-    };
+    if (!discover_dense(req_capacity)) return false;
 
-    if (!find_req("qwen35_shift_head", shift_head_) ||
-        !find_req("qwen35_shift_tail", shift_tail_) ||
-        !find_req("qwen35_lm_head", lm_head_) ||
-        !find_req("qwen35_pf_gdn", pf_gdn_) ||
-        !find_req("qwen35_pf_fa", pf_fa_)) {
-      return false;
-    }
-    auto it_fac = net_map_.find("qwen35_pf_fa_causal");
-    if (it_fac != net_map_.end() && it_fac->second) {
-      pf_fa_causal_ = {"qwen35_pf_fa_causal", it_fac->second};
-    }
-    auto it_vit = net_map_.find("vit");
-    if (it_vit != net_map_.end() && it_vit->second) {
-      vit_net_ = {"vit", it_vit->second};
-      vit_spec_ = cv84x6_vit::inspect_qwen35_vit(vit_net_.info);
-      vit_max_patches_ = vit_spec_.max_patches;
-      vit_patch_dim_ = vit_spec_.patch_dim;
-    }
-
-    // Discover shift_stage_{0..S-2}
-    shift_stages_.clear();
-    for (int s = 0; ; ++s) {
-      std::string nm = "qwen35_shift_stage_" + std::to_string(s);
-      auto it = net_map_.find(nm);
-      if (it == net_map_.end() || !it->second) break;
-      shift_stages_.push_back({nm, it->second});
-    }
-    num_stages_ = static_cast<int>(shift_stages_.size()) + 1;
-    num_layers_ = num_stages_ * 4;
-    num_fa_ = num_stages_;
-    num_lin_ = num_stages_ * 3;
-
-    // Extract dimensions directly from qwen35_shift_head stage 0
-    const auto& hst = shift_head_.info->stages[0];
-    hidden_size_ = hst.input_shapes[0].dims[2];
-    conv_kernel_ = hst.input_shapes[1].dims[1];
-    conv_dim_ = hst.input_shapes[1].dims[2];
-    num_v_heads_ = hst.input_shapes[2].dims[1];
-    head_v_dim_ = hst.input_shapes[2].dims[2];
-    rot_dim_ = hst.input_shapes[5].dims[3];
-    qdim_ = hst.output_shapes[2].dims[2] / 2;
-    num_kv_heads_ = hst.output_shapes[3].dims[2];
-    attn_head_dim_ = hst.output_shapes[3].dims[3];
-    num_q_heads_ = qdim_ / attn_head_dim_;
-    num_k_heads_ = (conv_dim_ - num_v_heads_ * head_v_dim_) / (2 * head_v_dim_);
-
-    // Extract vocab_size and ArgMax output dtypes from qwen35_lm_head
-    if (!valid_lm_head(lm_head_.info, 1, hidden_size_)) {
-      set_err("Invalid lm_head tensor layout");
-      return false;
-    }
-    const auto& lst = lm_head_.info->stages[0];
-    logits_chunk_ = lst.output_shapes[0].dims[1];
-    vocab_size_ = logits_chunk_ * 4;
-    lm_am_val_dtype_ = lm_head_.info->output_dtypes[4];
-    lm_am_idx_dtype_ = lm_head_.info->output_dtypes[5];
-
-    // Extract KV windows from qwen35_shift_tail stages
-    windows_.clear();
-    for (int i = 0; i < shift_tail_.info->stage_num; ++i) {
-      int w = shift_tail_.info->stages[i].input_shapes[2].dims[1];
-      windows_.push_back(w);
-    }
-    std::sort(windows_.begin(), windows_.end());
-    windows_.erase(std::unique(windows_.begin(), windows_.end()), windows_.end());
-    if (windows_.empty()) {
-      set_err("No KV windows found in qwen35_shift_tail");
-      return false;
-    }
-    capacity_ = (req_capacity > 0) ? std::min(req_capacity, windows_.back()) : windows_.back();
-
-    // Per-layer prefill nets & bucket lengths
-    pf_pre_.resize(num_layers_);
-    pf_post_.resize(num_layers_);
-    for (int lid = 0; lid < num_layers_; ++lid) {
-      if (!find_req("qwen35_pf_L" + std::to_string(lid) + "_pre", pf_pre_[lid]) ||
-          !find_req("qwen35_pf_L" + std::to_string(lid) + "_post", pf_post_[lid])) {
-        return false;
-      }
-    }
-    pf_lens_.clear();
-    for (int i = 0; i < pf_pre_[0].info->stage_num; ++i) {
-      pf_lens_.push_back(pf_pre_[0].info->stages[i].input_shapes[0].dims[1]);
-    }
-    std::sort(pf_lens_.begin(), pf_lens_.end());
-    pf_lens_.erase(std::unique(pf_lens_.begin(), pf_lens_.end()), pf_lens_.end());
-    max_pf_len_ = pf_lens_.empty() ? 0 : pf_lens_.back();
-
-    // GDN prefill buckets & chunk sizes
-    gdn_lens_.clear();
-    gdn_chunk_by_len_.clear();
-    for (int i = 0; i < pf_gdn_.info->stage_num; ++i) {
-      int L = pf_gdn_.info->stages[i].input_shapes[0].dims[1];
-      int C = pf_gdn_.info->stages[i].input_shapes[6].dims[0];
-      gdn_lens_.push_back(L);
-      gdn_chunk_by_len_[L] = C;
-    }
-    std::sort(gdn_lens_.begin(), gdn_lens_.end());
-    gdn_lens_.erase(std::unique(gdn_lens_.begin(), gdn_lens_.end()), gdn_lens_.end());
-
-    // Causal FA configs (mq, mk)
-    fa_causal_set_.clear();
-    if (pf_fa_causal_.info) {
-      for (int i = 0; i < pf_fa_causal_.info->stage_num; ++i) {
-        int mq = pf_fa_causal_.info->stages[i].input_shapes[0].dims[1];
-        int mk = pf_fa_causal_.info->stages[i].input_shapes[1].dims[1];
-        fa_causal_set_[{mq, mk}] = i;
-      }
-    }
-
-    // Explicit-mask FA configs grouped by mk
-    fa_mask_mqs_by_mk_.clear();
-    max_pf_mask_bytes_ = 0;
-    for (int i = 0; i < pf_fa_.info->stage_num; ++i) {
-      int mq = pf_fa_.info->stages[i].input_shapes[0].dims[1];
-      int mk = pf_fa_.info->stages[i].input_shapes[1].dims[1];
-      fa_mask_mqs_by_mk_[mk].push_back(mq);
-      size_t mb = static_cast<size_t>(mq) * static_cast<size_t>(mk) * sizeof(uint16_t);
-      if (mb > max_pf_mask_bytes_) max_pf_mask_bytes_ = mb;
-    }
-    for (auto& kv : fa_mask_mqs_by_mk_) {
-      std::sort(kv.second.begin(), kv.second.end(), std::greater<int>());
-    }
-
+    batch_widths_.clear();
+    cb_packed_rec_ = false;
+    cb_pack_conv_by_b_.fill(false);
+    max_batch_ = 1;
     if (net_map_.count("qwen38_cb_fa")) {
       if (!find_req("qwen38_cb_fa", batch_fa_) || max_pf_len_ < 4) return false;
-      for (int b : {2, 4}) {
-        auto& nets = batch_nets_[b / 2 - 1];
-        nets.resize(num_stages_ + 2);
+      for (int b = 2; b <= 8; ++b) {
         const auto suffix = "_b" + std::to_string(b);
+        if (!net_map_.count("qwen38_cb_0" + suffix)) continue;
+        auto& nets = batch_nets_[b];
+        nets.resize(num_stages_ + 2);
         for (int s = 0; s <= num_stages_; ++s)
           if (!find_req("qwen38_cb_" + std::to_string(s) + suffix, nets[s])) return false;
         if (!find_req("qwen38_cb_lm" + suffix, nets.back()) ||
             !valid_lm_head(nets.back().info, b, hidden_size_, logits_chunk_) ||
-            nets.back().info->output_dtypes[4] != lm_am_val_dtype_ ||
-            nets.back().info->output_dtypes[5] != lm_am_idx_dtype_) return false;
+            nets.back().info->output_dtypes[shards_] != lm_am_val_dtype_ ||
+            nets.back().info->output_dtypes[shards_ + 1] != lm_am_idx_dtype_) return false;
+        // Detect packed rec [3, 48, 128, 128] and packed conv [b, 3, 4, 10240] from stage 0 inputs.
+        const auto& st0 = nets[0].info->stages[0];
+        bool has_packed_conv = false;
+        bool has_packed_rec = false;
+        for (int idx = 0; idx < nets[0].info->input_num; ++idx) {
+          const auto& sh = st0.input_shapes[idx];
+          if (sh.num_dims == 4 && sh.dims[0] == b && sh.dims[1] == 3 && sh.dims[2] == conv_kernel_) {
+            has_packed_conv = true;
+          }
+          if (sh.num_dims == 4 && sh.dims[0] == 3 && sh.dims[1] == num_v_heads_ && sh.dims[2] == head_v_dim_) {
+            has_packed_rec = true;
+          }
+        }
+        if (batch_widths_.empty()) {
+          cb_packed_rec_ = has_packed_rec;
+        } else if (cb_packed_rec_ != has_packed_rec) {
+          set_err("Mixed packed/unpacked rec ABI across CB widths");
+          return false;
+        }
+        cb_pack_conv_by_b_[b] = has_packed_conv;
+        batch_widths_.push_back(b);
+
+        auto it_fa = net_map_.find("qwen38_cb_fa" + suffix);
+        if (it_fa != net_map_.end() && it_fa->second) {
+          batch_fa_by_b_[b] = {"qwen38_cb_fa" + suffix, it_fa->second};
+        }
       }
+      if (!batch_widths_.empty()) max_batch_ = batch_widths_.back();
+    }
+
+    // Optional multi-row MTP verify recurrence (qwen38_verify_rec_b{2,3,4})
+    for (int live = 2; live <= 4; ++live) {
+      std::string nm = "qwen38_verify_rec_b" + std::to_string(live);
+      auto it = net_map_.find(nm);
+      if (it != net_map_.end() && it->second) {
+        verify_rec_by_b_[live] = {nm, it->second};
+      }
+    }
+
+    // Optional 2048-row KV page pack/unpack (qwen38_kv_pack, qwen38_kv_unpack)
+    kv_page_rows_ = 0;
+    kv_page_counts_.clear();
+    if (net_map_.count("qwen38_kv_pack") && net_map_.count("qwen38_kv_unpack")) {
+      if (!find_req("qwen38_kv_pack", kv_pack_) || !find_req("qwen38_kv_unpack", kv_unpack_)) return false;
+      kv_page_rows_ = kv_pack_.info->stages[0].input_shapes[0].dims[1];
+      for (int i = 0; i < kv_pack_.info->stage_num; ++i) {
+        kv_page_counts_.push_back(kv_pack_.info->stages[i].input_shapes[0].dims[0]);
+      }
+      std::sort(kv_page_counts_.begin(), kv_page_counts_.end(), std::greater<int>());
+      kv_page_counts_.erase(std::unique(kv_page_counts_.begin(), kv_page_counts_.end()), kv_page_counts_.end());
     }
 
     // Compute exact per-unit byte sizes
@@ -1538,21 +1022,36 @@ class Qwen38FastEngine {
       return false;
     }
 
-    const size_t rows = batch_fa_.info ? 4 : 1;
-    if (batch_fa_.info &&
-        (!batch_masks_.alloc(bm_, rows * windows_.back() * sizeof(uint16_t), true) ||
-         !pf_fa_gate_next_.alloc(bm_, rows * qdim_ * sizeof(uint16_t)) ||
-         !pad_.alloc(bm_, 2*conv_stage_bytes_ + 3*rec_layer_bytes_ + 2*kv_row_bytes_) ||
-         !device_zero(bm_, pad_.mem) || bm_thread_sync(bm_) != BM_SUCCESS)) return false;
+    const size_t rows = static_cast<size_t>(std::max(1, max_batch_));
+    if (batch_fa_.info) {
+      const size_t mask_bytes = rows * align_4k(static_cast<size_t>(windows_.back()) * sizeof(uint16_t));
+      bool need_pack_conv = false;
+      for (int b : batch_widths_) need_pack_conv |= cb_pack_conv_by_b_[b];
+      if (!batch_masks_.alloc(bm_, mask_bytes, true) ||
+          !pf_fa_gate_next_.alloc(bm_, rows * qdim_ * sizeof(uint16_t)) ||
+          !pad_.alloc(bm_, 2 * conv_stage_bytes_ + 3 * rec_layer_bytes_ + 2 * kv_row_bytes_) ||
+          !device_zero(bm_, pad_.mem) ||
+          (cb_packed_rec_ &&
+           (!batch_k_.alloc(bm_, rows * kv_row_bytes_) ||
+            !batch_v_.alloc(bm_, rows * kv_row_bytes_) ||
+            !batch_fa_q_tmp_.alloc(bm_, rows * qdim_ * sizeof(uint16_t)) ||
+            !batch_fa_out_tmp_.alloc(bm_, rows * qdim_ * sizeof(uint16_t)))) ||
+          (need_pack_conv &&
+           (!batch_conv_in_.alloc(bm_, rows * conv_stage_bytes_) ||
+            !batch_conv_out_.alloc(bm_, rows * conv_stage_bytes_))) ||
+          plan_.sync(bm_) != BM_SUCCESS) {
+        return false;
+      }
+    }
 
-    // lm_head cached-mapped outputs (4 logit slabs + 4-elem ArgMax vals & idxs)
-    for (int i = 0; i < 4; ++i) {
+    // Cached logit slabs and local ArgMax pairs
+    for (int i = 0; i < shards_; ++i) {
       if (!lm_logits_[i].alloc(bm_, rows * static_cast<size_t>(logits_chunk_) * sizeof(uint16_t), true, true)) {
         return false;
       }
     }
-    if (!lm_am_vals_.alloc(bm_, rows * 4u * dtype_bytes(lm_am_val_dtype_), true, true) ||
-        !lm_am_idxs_.alloc(bm_, rows * 4u * dtype_bytes(lm_am_idx_dtype_), true, true)) {
+    if (!lm_am_vals_.alloc(bm_, rows * shards_ * dtype_bytes(lm_am_val_dtype_), true, true) ||
+        !lm_am_idxs_.alloc(bm_, rows * shards_ * dtype_bytes(lm_am_idx_dtype_), true, true)) {
       return false;
     }
 
@@ -1580,73 +1079,9 @@ class Qwen38FastEngine {
       if (max_pf_mask_bytes_ > 0 && !pf_mask_.alloc(bm_, max_pf_mask_bytes_, true, false)) {
         return false;
       }
-      // Upload GDN static Schur-Apply constants per unique chunk size C
-      for (const auto& kv : gdn_chunk_by_len_) {
-        int C = kv.second;
-        if (gdn_dev_consts_.count(C)) continue;
-        GdnConstsBf16 gc;
-        gc.build(C);
-        auto dev_c = std::make_unique<GdnDevConsts>();
-        dev_c->C = C;
-        dev_c->stop_step = gc.stop_step;
-        auto upload = [&](IonBuf& buf, const std::vector<uint16_t>& vec) -> bool {
-          const size_t b = vec.size() * sizeof(uint16_t);
-          if (!buf.alloc(bm_, b, false, false)) return false;
-          return bm_memcpy_s2d_partial(bm_, buf.mem, const_cast<uint16_t*>(vec.data()),
-                                       static_cast<unsigned int>(b)) == BM_SUCCESS;
-        };
-        if (!upload(dev_c->tril_t, gc.tril_t) ||
-            !upload(dev_c->tril_inc, gc.tril_inc) ||
-            !upload(dev_c->block_masks, gc.block_masks) ||
-            !upload(dev_c->eye, gc.eye)) {
-          return false;
-        }
-        gdn_dev_consts_[C] = std::move(dev_c);
-      }
+      if (!upload_gdn_constants()) return false;
     }
-
-    // Optional ViT scratch (zeroed on alloc so recycled 0x7FC0 ION pages never leak into Gather indices!)
-    if (vit_net_.info && vit_max_patches_ > 0) {
-      const size_t mp = static_cast<size_t>(vit_max_patches_);
-      const size_t px_elem_b = vit_spec_.is_static
-                                   ? cv84x6_vit::vit_dtype_bytes(vit_spec_.px_dtype)
-                                   : sizeof(float);
-      const size_t pw_elem_b = vit_spec_.is_static
-                                   ? cv84x6_vit::vit_dtype_bytes(vit_spec_.pw_dtype)
-                                   : sizeof(float);
-      const size_t out_elem_b = vit_spec_.is_static
-                                    ? cv84x6_vit::vit_dtype_bytes(vit_spec_.out_dtype)
-                                    : sizeof(uint16_t);
-      if (!vit_in_px_.alloc(bm_, mp * vit_patch_dim_ * px_elem_b, false, false) ||
-          !vit_in_pid_.alloc(bm_, mp * 2u * sizeof(int32_t), false, false) ||
-          !vit_in_pidx_.alloc(bm_, mp * 4u * sizeof(int32_t), false, false) ||
-          !vit_in_pw_.alloc(bm_, mp * 4u * pw_elem_b, false, false) ||
-          (vit_spec_.is_static &&
-           !vit_in_mask_.alloc(bm_, mp * cv84x6_vit::vit_dtype_bytes(vit_spec_.mask_dtype), false, false)) ||
-          !vit_out_.alloc(bm_, (mp / 4u) * hidden_size_ * out_elem_b, false, false)) {
-        return false;
-      }
-      if (!vit_spec_.is_static &&
-          (!cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_px_.mem.u.device.device_addr, vit_in_px_.mem.size) ||
-           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pid_.mem.u.device.device_addr, vit_in_pid_.mem.size) ||
-           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pidx_.mem.u.device.device_addr, vit_in_pidx_.mem.size) ||
-           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_in_pw_.mem.u.device.device_addr, vit_in_pw_.mem.size) ||
-           !cv84x6_vit::addr_in_c906_mapped_ddr(vit_out_.mem.u.device.device_addr, vit_out_.mem.size))) {
-        set_err("ViT ION allocation crossed C906 map_to_kaddr() 0x1800000000 ceiling");
-        return false;
-      }
-      if (!device_zero(bm_, vit_in_px_.mem) ||
-          !device_zero(bm_, vit_in_pid_.mem) ||
-          !device_zero(bm_, vit_in_pidx_.mem) ||
-          !device_zero(bm_, vit_in_pw_.mem) ||
-          (vit_spec_.is_static && !device_zero(bm_, vit_in_mask_.mem)) ||
-          !device_zero(bm_, vit_out_.mem) ||
-          bm_thread_sync(bm_) != BM_SUCCESS) {
-        set_err("Failed zeroing ViT scratch ION buffers");
-        return false;
-      }
-    }
-    return true;
+    return alloc_vision_scratch();
   }
 
   void free_shared_scratch() {
@@ -1659,7 +1094,13 @@ class Qwen38FastEngine {
     batch_masks_.free();
     pad_.free();
     pf_fa_gate_next_.free();
-    for (int i = 0; i < 4; ++i) lm_logits_[i].free();
+    batch_k_.free();
+    batch_v_.free();
+    batch_conv_in_.free();
+    batch_conv_out_.free();
+    batch_fa_q_tmp_.free();
+    batch_fa_out_tmp_.free();
+    for (auto& slab : lm_logits_) slab.free();
     lm_am_vals_.free();
     lm_am_idxs_.free();
     pf_x_a_.free();
@@ -1687,35 +1128,15 @@ class Qwen38FastEngine {
     vit_out_.free();
   }
 
-  bool zero_kv_tail(SessionSlot* slot, int from_row, int to_row) {
-    if (from_row >= to_row) return true;
-    const size_t off_b = static_cast<size_t>(from_row) * kv_row_bytes_;
-    const size_t len_b = static_cast<size_t>(to_row - from_row) * kv_row_bytes_;
-    for (int f = 0; f < num_fa_; ++f) {
-      if (!device_zero(bm_, slot->hk[f].view(off_b, len_b)) ||
-          !device_zero(bm_, slot->hv[f].view(off_b, len_b))) {
-        set_err("bm_memset_device_ext failed zeroing KV tail");
-        return false;
-      }
-      if (((f + 1) % 4) == 0 || f + 1 == num_fa_) {
-        if (bm_thread_sync(bm_) != BM_SUCCESS) {
-          set_err("bm_thread_sync failed after KV tail zero");
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
   bool zero_slot_states(SessionSlot* slot, bool zero_kv_all) {
     int pending = 0;
-    for (int i = 0; i < num_lin_; ++i) {
-      if (!device_zero(bm_, slot->rec[i].view())) {
+    for (int s = 0; s < num_stages_; ++s) {
+      if (!device_zero(bm_, slot->rec_stage[s].view())) {
         set_err("Zeroing rec state failed");
         return false;
       }
       if (++pending >= 8) {
-        if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        if (plan_.sync(bm_) != BM_SUCCESS) return false;
         pending = 0;
       }
     }
@@ -1727,11 +1148,11 @@ class Qwen38FastEngine {
       }
       pending += 2;
       if (pending >= 8) {
-        if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+        if (plan_.sync(bm_) != BM_SUCCESS) return false;
         pending = 0;
       }
     }
-    if (pending > 0 && bm_thread_sync(bm_) != BM_SUCCESS) return false;
+    if (pending > 0 && plan_.sync(bm_) != BM_SUCCESS) return false;
     if (zero_kv_all && slot->kv_cap > 0) {
       return zero_kv_tail(slot, 0, slot->kv_cap);
     }
@@ -1747,7 +1168,7 @@ class Qwen38FastEngine {
     // At 98K -> 128K, allocating two full sets costs >14 GiB before
     // weights. Replace one FA layer at a time. On error the advertised
     // capacity remains the old lower bound, and all live rows are intact.
-    if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+    if (plan_.sync(bm_) != BM_SUCCESS) return false;
     for (int f = 0; f < num_fa_; ++f) {
       IonBuf key, value;
       auto& old_k = slot->hk[f];
@@ -1757,14 +1178,14 @@ class Qwen38FastEngine {
         if (!key.alloc(bm_, new_bytes) || !value.alloc(bm_, new_bytes)) return false;
         if (keep_bytes && (!copy(key.view(), old_k.view(), keep_bytes) ||
                            !copy(value.view(), old_v.view(), keep_bytes))) {
-          bm_thread_sync(bm_);
+          plan_.sync(bm_);
           return false;
         }
       }
       const size_t tail = new_bytes - keep_bytes;
       const bool cleared = device_zero(bm_, (reuse ? old_k : key).view(keep_bytes, tail)) &&
                            device_zero(bm_, (reuse ? old_v : value).view(keep_bytes, tail));
-      if (bm_thread_sync(bm_) != BM_SUCCESS || !cleared) {
+      if (plan_.sync(bm_) != BM_SUCCESS || !cleared) {
         set_err("Failed to clear KV tail during growth");
         return false;
       }
@@ -1777,108 +1198,10 @@ class Qwen38FastEngine {
     return true;
   }
 
-  static void set_bf16_tensor(bm_tensor_t& t, const bm_device_mem_t& m, std::initializer_list<int> dims) {
-    t.dtype = BM_BFLOAT16;
-    t.st_mode = BM_STORE_1N;
-    t.device_mem = m;
-    t.shape.num_dims = static_cast<int>(dims.size());
-    int i = 0;
-    for (int d : dims) t.shape.dims[i++] = d;
-  }
-
-  void prepare_decode_mask(int slot_id, int pos, int win) {
-    auto* m = static_cast<uint16_t*>(dec_mask_.mapped);
-    const uint16_t kZero = 0x0000u;
-    const uint16_t kNeg = f32_to_bf16(-10000.0f);
-    if (dec_mask_slot_id_ == slot_id && dec_mask_win_ == win && pos == dec_mask_valid_) {
-      // Incremental O(1) 2-byte flip!
-      m[pos] = kZero;
-      cpu_wc_barrier();
-      dec_mask_valid_ = pos + 1;
-      return;
-    }
-    for (int i = 0; i <= pos; ++i) m[i] = kZero;
-    for (int i = pos + 1; i < win; ++i) m[i] = kNeg;
-    cpu_wc_barrier();
-    dec_mask_slot_id_ = slot_id;
-    dec_mask_win_ = win;
-    dec_mask_valid_ = pos + 1;
-  }
-
-  bool run_lm_head(const bm_device_mem_t& hidden_1xH, int* out_next_token, float* out_logits_opt,
+  bool run_lm_head(const bm_device_mem_t& hidden, int* next, float* logits,
                    int batch = 1, int active = 1) {
-    bm_tensor_t in[1]{};
-    bm_tensor_t outs[6]{};
-    set_bf16_tensor(in[0], hidden_1xH, {1, batch, hidden_size_});
-    for (int i = 0; i < 4; ++i) {
-      set_bf16_tensor(outs[i], lm_logits_[i].view(), {batch, logits_chunk_});
-    }
-    outs[4].dtype = lm_am_val_dtype_;
-    outs[4].st_mode = BM_STORE_1N;
-    outs[4].device_mem = lm_am_vals_.view();
-    outs[4].shape.num_dims = 2;
-    outs[4].shape.dims[0] = batch;
-    outs[4].shape.dims[1] = 4;
-    outs[5].dtype = lm_am_idx_dtype_;
-    outs[5].st_mode = BM_STORE_1N;
-    outs[5].device_mem = lm_am_idxs_.view();
-    outs[5].shape.num_dims = 2;
-    outs[5].shape.dims[0] = batch;
-    outs[5].shape.dims[1] = 4;
-
-    const NetRef& lm = batch == 1 ? lm_head_ : batch_nets_[batch / 2 - 1].back();
-    if (!bmrt_launch_tensor_ex(bmrt_, lm.name.c_str(), in, 1, outs, 6, true, false)) {
-      set_err("bmrt_launch_tensor_ex failed for " + lm.name);
-      return false;
-    }
-    if (bm_thread_sync(bm_) != BM_SUCCESS) {
-      set_err("bm_thread_sync failed after " + lm.name);
-      return false;
-    }
-
-    // Read only the four per-core winners per row on the greedy path.
-    bm_mem_invalidate_partial_device_mem(bm_, &lm_am_vals_.mem, 0,
-                                         static_cast<unsigned int>(lm_am_vals_.logical_bytes));
-    bm_mem_invalidate_partial_device_mem(bm_, &lm_am_idxs_.mem, 0,
-                                         static_cast<unsigned int>(lm_am_idxs_.logical_bytes));
-    for (int row = 0; row < active; ++row) {
-      int best_tok = 0;
-      float best_val = -std::numeric_limits<float>::infinity();
-      for (int c = 0; c < 4; ++c) {
-        float v = 0.0f;
-        if (lm_am_val_dtype_ == BM_FLOAT32) {
-          v = static_cast<const float*>(lm_am_vals_.mapped)[row * 4 + c];
-        } else {
-          v = bf16_to_f32(static_cast<const uint16_t*>(lm_am_vals_.mapped)[row * 4 + c]);
-        }
-        int local_idx = 0;
-        if (lm_am_idx_dtype_ == BM_FLOAT32) {
-          const auto* idxf = static_cast<const float*>(lm_am_idxs_.mapped);
-          local_idx = static_cast<int>(idxf[row * 4 + c]);
-        } else {
-          const auto* idxi = static_cast<const int32_t*>(lm_am_idxs_.mapped);
-          local_idx = idxi[row * 4 + c];
-        }
-        if (v > best_val) {
-          best_val = v;
-          best_tok = c * logits_chunk_ + local_idx;
-        }
-      }
-      if (out_next_token) out_next_token[row] = best_tok;
-    }
-    if (out_logits_opt) {
-      for (int c = 0; c < 4; ++c) {
-        bm_mem_invalidate_partial_device_mem(bm_, &lm_logits_[c].mem, 0,
-                                             static_cast<unsigned int>(lm_logits_[c].logical_bytes));
-        const auto* src = static_cast<const uint16_t*>(lm_logits_[c].mapped);
-        for (int row = 0; row < active; ++row) {
-          float* dst = out_logits_opt + row * vocab_size_ + c * logits_chunk_;
-          for (int j = 0; j < logits_chunk_; ++j)
-            dst[j] = bf16_to_f32(src[row * logits_chunk_ + j]);
-        }
-      }
-    }
-    return true;
+    const NetRef& lm = batch == 1 ? lm_head_ : batch_nets_[batch].back();
+    return project(lm, hidden, next, logits, batch, active);
   }
 
   bool decode_one_fast(SessionSlot* slot, int32_t token_id,
@@ -1896,6 +1219,7 @@ class Qwen38FastEngine {
       if (!grow_slot_kv(slot, win)) return false;
       dec_mask_slot_id_ = -1;
     }
+    if (!ensure_kv_packed(slot, win)) return false;
 
     // 1. CPU W8 embedding unpack (or splice image token) + CPU M-RoPE into WC-mapped ION
     auto* x_dst = static_cast<uint16_t*>(dec_x_a_.mapped);
@@ -1919,9 +1243,9 @@ class Qwen38FastEngine {
       bm_tensor_t outs[5]{};
       set_bf16_tensor(ins[0], dec_x_a_.view(), {1, 1, hidden_size_});
       set_bf16_tensor(ins[1], conv_in[0].view(), {3, conv_kernel_, conv_dim_});
-      set_bf16_tensor(ins[2], slot->rec[0].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
-      set_bf16_tensor(ins[3], slot->rec[1].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
-      set_bf16_tensor(ins[4], slot->rec[2].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[2], rec_view(slot, 0), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[3], rec_view(slot, 1), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[4], rec_view(slot, 2), {1, num_v_heads_, head_v_dim_, head_v_dim_});
       set_bf16_tensor(ins[5], dec_cos_.view(), {1, 1, 1, rot_dim_});
       set_bf16_tensor(ins[6], dec_sin_.view(), {1, 1, 1, rot_dim_});
 
@@ -1931,7 +1255,7 @@ class Qwen38FastEngine {
       set_bf16_tensor(outs[3], slot->hk[0].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
       set_bf16_tensor(outs[4], slot->hv[0].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
 
-      if (!bmrt_launch_tensor_ex(bmrt_, shift_head_.name.c_str(), ins, 7, outs, 5, true, false)) {
+      if (!plan_.launch(bmrt_, shift_head_.name.c_str(), ins, 7, outs, 5, true, false)) {
         set_err("bmrt_launch_tensor_ex failed for qwen35_shift_head");
         return false;
       }
@@ -1952,9 +1276,9 @@ class Qwen38FastEngine {
       set_bf16_tensor(ins[3], slot->hv[s].view(0, win_kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
       set_bf16_tensor(ins[4], dec_mask_.view(0, win_mask_bytes), {1, 1, 1, win});
       set_bf16_tensor(ins[5], conv_in[s + 1].view(), {3, conv_kernel_, conv_dim_});
-      set_bf16_tensor(ins[6], slot->rec[rec_base + 0].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
-      set_bf16_tensor(ins[7], slot->rec[rec_base + 1].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
-      set_bf16_tensor(ins[8], slot->rec[rec_base + 2].view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[6], rec_view(slot, rec_base + 0), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[7], rec_view(slot, rec_base + 1), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+      set_bf16_tensor(ins[8], rec_view(slot, rec_base + 2), {1, num_v_heads_, head_v_dim_, head_v_dim_});
       set_bf16_tensor(ins[9], dec_cos_.view(), {1, 1, 1, rot_dim_});
       set_bf16_tensor(ins[10], dec_sin_.view(), {1, 1, 1, rot_dim_});
 
@@ -1964,7 +1288,7 @@ class Qwen38FastEngine {
       set_bf16_tensor(outs[3], slot->hk[s + 1].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
       set_bf16_tensor(outs[4], slot->hv[s + 1].view(kv_off, kv_row_bytes_), {1, 1, num_kv_heads_, attn_head_dim_});
 
-      if (!bmrt_launch_tensor_ex(bmrt_, shift_stages_[s].name.c_str(), ins, 11, outs, 5, true, false)) {
+      if (!plan_.launch(bmrt_, shift_stages_[s].name.c_str(), ins, 11, outs, 5, true, false)) {
         set_err("bmrt_launch_tensor_ex failed for " + shift_stages_[s].name);
         return false;
       }
@@ -1982,7 +1306,7 @@ class Qwen38FastEngine {
       set_bf16_tensor(ins[4], dec_mask_.view(0, win_mask_bytes), {1, 1, 1, win});
       set_bf16_tensor(outs[0], nxt_x->view(), {1, 1, hidden_size_});
 
-      if (!bmrt_launch_tensor_ex(bmrt_, shift_tail_.name.c_str(), ins, 5, outs, 1, true, false)) {
+      if (!plan_.launch(bmrt_, shift_tail_.name.c_str(), ins, 5, outs, 1, true, false)) {
         set_err("bmrt_launch_tensor_ex failed for qwen35_shift_tail");
         return false;
       }
@@ -2000,7 +1324,7 @@ class Qwen38FastEngine {
       slot->last_next_token = next_tok;
       if (out_next_token) *out_next_token = next_tok;
     } else {
-      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      if (plan_.sync(bm_) != BM_SUCCESS) {
         set_err("bm_thread_sync failed after intermediate decode step");
         return false;
       }
@@ -2024,6 +1348,11 @@ class Qwen38FastEngine {
     }
     if (slot->kv_cap < win) {
       if (!grow_slot_kv(slot, win)) return false;
+    }
+    if (!live) {
+      if (!ensure_kv_unpacked(slot)) return false;
+    } else if (kv_pack_.info) {
+      if (!ensure_kv_packed(slot, win)) return false;
     }
 
     // 1. Fill embeddings [1, L, H] + M-RoPE cos/sin [1, L, 1, rot_dim] in WC-mapped ION
@@ -2062,35 +1391,30 @@ class Qwen38FastEngine {
     // Fast path: exact causal (L, kv_len + L) in qwen35_pf_fa_causal (0 mask bandwidth!)
     const bool use_fa_causal = (!pad && pf_fa_causal_.info != nullptr &&
                                 fa_causal_set_.count({L, new_total}) > 0);
+    int fa_mk = win;
     int fa_tile_mq = L;
+    bool verify_packed_fa = false;
     if (live) {
+      verify_packed_fa = (live >= 2 && live <= 4 && batch_fa_by_b_[live].info != nullptr &&
+                          pick_window(kv_len + 1, windows_) == pick_window(kv_len + live, windows_));
       auto* masks = static_cast<uint16_t*>(verify_masks_.mapped);
+      const size_t stride_elems = verify_packed_fa ? static_cast<size_t>(win) : (mask_stride_ / sizeof(uint16_t));
+      const uint16_t kNeg = f32_to_bf16(-10000.0f);
       for (int r = 0; r < live; ++r) {
-        auto* m = masks + r * (mask_stride_ / sizeof(uint16_t));
+        auto* m = masks + static_cast<size_t>(r) * stride_elems;
         std::fill_n(m, kv_len + r + 1, uint16_t{0});
-        std::fill(m + kv_len + r + 1, m + win, f32_to_bf16(-10000.0f));
+        std::fill(m + kv_len + r + 1, m + win, kNeg);
       }
       cpu_wc_barrier();
     } else if (!use_fa_causal) {
-      auto it = fa_mask_mqs_by_mk_.find(win);
-      if (it == fa_mask_mqs_by_mk_.end()) {
-        set_err("No qwen35_pf_fa bucket for mk=" + std::to_string(win));
+      if (!pick_pf_fa_tile(kv_len, L, win, fa_mask_mqs_by_mk_, fa_mk, fa_tile_mq)) {
+        set_err("No qwen35_pf_fa bucket for L=" + std::to_string(L) + " win=" + std::to_string(win));
         return false;
       }
-      fa_tile_mq = -1;
-      for (int cand : it->second) {
-        if (cand <= L && (L % cand) == 0) {
-          fa_tile_mq = cand;
-          break;
-        }
-      }
-      if (fa_tile_mq <= 0) {
-        set_err("No qwen35_pf_fa mq tile divides L=" + std::to_string(L) + " for mk=" + std::to_string(win));
-        return false;
-      }
-      // If single tile (L == fa_tile_mq), fill mask ONCE for all 16 FA layers!
-      if (fa_tile_mq == L) {
-        fill_pf_causal_mask(kv_len, L, win, pad);
+      // Fill mask ONCE before the 64-layer loop (for n_tiles > 1 with pad == 0,
+      // subsequent tiles update only the changed diagonal columns).
+      if (fa_tile_mq == L || pad == 0) {
+        fill_pf_causal_mask(kv_len, fa_tile_mq, fa_mk, pad);
       }
     }
 
@@ -2108,11 +1432,11 @@ class Qwen38FastEngine {
     IonBuf* cur_x = &pf_x_a_;
     IonBuf* nxt_x = &pf_x_b_;
 
-    // 2. Run all 64 layers in static 4-core Batched Prefill
+    // 2. Run all 64 layers in static Batched Prefill
     for (int lid = 0; lid < num_layers_; ++lid) {
       // A 2048-row layer submits up to six large kernels. Bound outstanding
       // mailbox work while retaining overlap within each layer.
-      if (L >= 256 && lid && bm_thread_sync(bm_) != BM_SUCCESS) {
+      if (L >= 256 && lid && plan_.sync(bm_) != BM_SUCCESS) {
         set_err("Failed to synchronize prefill before layer " + std::to_string(lid));
         return false;
       }
@@ -2140,13 +1464,13 @@ class Qwen38FastEngine {
           set_bf16_tensor(outs[5], pf_gdn_z_.view(0, v_chunk_b), {1, L, num_v_heads_ * head_v_dim_});
           set_bf16_tensor(outs[6], c_out_view, {1, conv_kernel_, conv_dim_});
 
-          if (!bmrt_launch_tensor_ex(bmrt_, pf_pre_[lid].name.c_str(), ins, 2, outs, 7, true, false)) {
+          if (!plan_.launch(bmrt_, pf_pre_[lid].name.c_str(), ins, 2, outs, 7, true, false)) {
             set_err("bmrt_launch_tensor_ex failed for " + pf_pre_[lid].name);
             return false;
           }
         }
 
-        // 2b. Shared weight-free 4-core static qwen35_pf_gdn (L=2048 via 4 x L=512)
+        // 2b. Shared weight-free static qwen35_pf_gdn (L=2048 via 4 x L=512)
         if (live) {
           if (!verify_recurrent(slot, lin_idx, live)) return false;
         } else {
@@ -2164,9 +1488,9 @@ class Qwen38FastEngine {
           const size_t g_sb = static_cast<size_t>(step_l) * num_v_heads_ * sizeof(uint16_t);
 
           for (int h = 0; h < halves; ++h) {
-            // Ping-pong rec between slot->rec[lin_idx] and pf_rec_tmp_ (avoid input==output aliasing!)
-            IonBuf* r_in = (h % 2 == 0) ? &slot->rec[lin_idx] : &pf_rec_tmp_;
-            IonBuf* r_out = (h % 2 == 0) ? &pf_rec_tmp_ : &slot->rec[lin_idx];
+            // Ping-pong rec between slot rec slice and pf_rec_tmp_ (avoid input==output aliasing!)
+            bm_device_mem_t r_in = (h % 2 == 0) ? rec_view(slot, lin_idx) : pf_rec_tmp_.view();
+            bm_device_mem_t r_out = (h % 2 == 0) ? pf_rec_tmp_.view() : rec_view(slot, lin_idx);
             bm_tensor_t ins[10]{};
             bm_tensor_t outs[2]{};
             set_bf16_tensor(ins[0], pf_gdn_q_.view(h * k_sb, k_sb), {1, step_l, num_k_heads_, head_v_dim_});
@@ -2174,24 +1498,27 @@ class Qwen38FastEngine {
             set_bf16_tensor(ins[2], pf_gdn_v_.view(h * v_sb, v_sb), {1, step_l, num_v_heads_, head_v_dim_});
             set_bf16_tensor(ins[3], pf_gdn_g_.view(h * g_sb, g_sb), {1, step_l, num_v_heads_});
             set_bf16_tensor(ins[4], pf_gdn_beta_.view(h * g_sb, g_sb), {1, step_l, num_v_heads_});
-            set_bf16_tensor(ins[5], r_in->view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+            set_bf16_tensor(ins[5], r_in, {1, num_v_heads_, head_v_dim_, head_v_dim_});
             set_bf16_tensor(ins[6], gc.tril_t.view(), {C, C});
             set_bf16_tensor(ins[7], gc.tril_inc.view(), {1, 1, C, C});
             set_bf16_tensor(ins[8], gc.block_masks.view(), {gc.stop_step, 1, C, C});
             set_bf16_tensor(ins[9], gc.eye.view(), {1, 1, C, C});
 
             set_bf16_tensor(outs[0], pf_gdn_core_.view(h * v_sb, v_sb), {1, step_l, num_v_heads_, head_v_dim_});
-            set_bf16_tensor(outs[1], r_out->view(), {1, num_v_heads_, head_v_dim_, head_v_dim_});
+            set_bf16_tensor(outs[1], r_out, {1, num_v_heads_, head_v_dim_, head_v_dim_});
 
-            if (!bmrt_launch_tensor_ex(bmrt_, pf_gdn_.name.c_str(), ins, 10, outs, 2, true, false)) {
+            if (!plan_.launch(bmrt_, pf_gdn_.name.c_str(), ins, 10, outs, 2, true, false)) {
               set_err("bmrt_launch_tensor_ex failed for qwen35_pf_gdn");
               return false;
             }
           }
           if (halves % 2 == 1) {
-            // O(1) zero-copy ownership swap: pf_rec_tmp_ holds the updated state, old slot->rec
-            // becomes next layer's scratch (ordered strictly in TPU command FIFO, zero sync/d2d!).
-            std::swap(slot->rec[lin_idx], pf_rec_tmp_);
+            if (plan_.sync(bm_) != BM_SUCCESS ||
+                !copy(rec_view(slot, lin_idx), pf_rec_tmp_.view(), rec_layer_bytes_) ||
+                plan_.sync(bm_) != BM_SUCCESS) {
+              set_err("Failed to commit GDN recurrent state after prefill");
+              return false;
+            }
           }
         }
 
@@ -2204,7 +1531,7 @@ class Qwen38FastEngine {
           set_bf16_tensor(ins[2], pf_gdn_z_.view(0, v_chunk_b), {1, L, num_v_heads_ * head_v_dim_});
           set_bf16_tensor(outs[0], nxt_x->view(0, x_chunk_b), {1, L, hidden_size_});
 
-          if (!bmrt_launch_tensor_ex(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
+          if (!plan_.launch(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
             set_err("bmrt_launch_tensor_ex failed for " + pf_post_[lid].name);
             return false;
           }
@@ -2228,21 +1555,48 @@ class Qwen38FastEngine {
           set_bf16_tensor(outs[2], slot->hv[fa_idx].view(kv_write_off, kv_chunk_b), {1, L, num_kv_heads_, attn_head_dim_});
           set_bf16_tensor(outs[3], pf_fa_gate_.view(0, q_fa_chunk_b), {1, L, qdim_});
 
-          if (!bmrt_launch_tensor_ex(bmrt_, pf_pre_[lid].name.c_str(), ins, 3, outs, 4, true, false)) {
+          if (!plan_.launch(bmrt_, pf_pre_[lid].name.c_str(), ins, 3, outs, 4, true, false)) {
             set_err("bmrt_launch_tensor_ex failed for " + pf_pre_[lid].name);
             return false;
           }
         }
 
-        // 2b. Shared 4-core static FA (zero-mask causal fast path OR tiled explicit mask)
+        // 2b. Shared static FA (zero-mask causal fast path OR tiled explicit mask)
         if (live) {
-          for (int r = 0; r < live; ++r) {
-            const int w = pick_window(kv_len + r + 1, windows_);
-            if (!fa_row(pf_fa_q_.view(r * 12288, 12288),
-                        slot->hk[fa_idx].view(0, w * kv_row_bytes_),
-                        slot->hv[fa_idx].view(0, w * kv_row_bytes_),
-                        verify_masks_.view(r * mask_stride_, w * 2),
-                        pf_fa_out_.view(r * 12288, 12288), w)) return false;
+          if (verify_packed_fa) {
+            const size_t kv_bytes = static_cast<size_t>(win) * kv_row_bytes_;
+            bm_tensor_t args[10]{}, fa{};
+            int ai = 0;
+            set_bf16_tensor(args[ai++], pf_fa_q_.view(0, static_cast<size_t>(live) * 12288), {1, live, num_q_heads_, attn_head_dim_});
+            set_bf16_tensor(args[ai++], verify_masks_.view(0, static_cast<size_t>(live) * win * 2), {1, live, 1, win});
+            for (int r = 0; r < live; ++r) {
+              set_bf16_tensor(args[ai++], slot->hk[fa_idx].view(0, kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+              set_bf16_tensor(args[ai++], slot->hv[fa_idx].view(0, kv_bytes), {1, win, num_kv_heads_, attn_head_dim_});
+            }
+            set_bf16_tensor(fa, pf_fa_out_.view(0, static_cast<size_t>(live) * 12288), {1, live, qdim_});
+            if (!plan_.launch(bmrt_, batch_fa_by_b_[live].name.c_str(), args, ai, &fa, 1, true, false)) {
+              set_err("bmrt_launch_tensor_ex failed for verify " + batch_fa_by_b_[live].name);
+              return false;
+            }
+          } else {
+            for (int r = 0; r < live; ++r) {
+              const int w = pick_window(kv_len + r + 1, windows_);
+              if (kv_pack_.info && batch_fa_.info) {
+                bm_tensor_t args[4]{}, fa{};
+                set_bf16_tensor(args[0], pf_fa_q_.view(r * 12288, 12288), {1, 1, 24, 256});
+                set_bf16_tensor(args[1], slot->hk[fa_idx].view(0, w * kv_row_bytes_), {1, w, 4, 256});
+                set_bf16_tensor(args[2], slot->hv[fa_idx].view(0, w * kv_row_bytes_), {1, w, 4, 256});
+                set_bf16_tensor(args[3], verify_masks_.view(r * mask_stride_, w * 2), {1, 1, 1, w});
+                set_bf16_tensor(fa, pf_fa_out_.view(r * 12288, 12288), {1, 1, 6144});
+                if (!plan_.launch(bmrt_, batch_fa_.name.c_str(), args, 4, &fa, 1, true, false)) return false;
+              } else {
+                if (!fa_row(pf_fa_q_.view(r * 12288, 12288),
+                            slot->hk[fa_idx].view(0, w * kv_row_bytes_),
+                            slot->hv[fa_idx].view(0, w * kv_row_bytes_),
+                            verify_masks_.view(r * mask_stride_, w * 2),
+                            pf_fa_out_.view(r * 12288, 12288), w)) return false;
+              }
+            }
           }
         } else if (use_fa_causal) {
           const size_t total_kv_b = static_cast<size_t>(new_total) * kv_row_bytes_;
@@ -2253,38 +1607,49 @@ class Qwen38FastEngine {
           set_bf16_tensor(ins[2], slot->hv[fa_idx].view(0, total_kv_b), {1, new_total, num_kv_heads_, attn_head_dim_});
           set_bf16_tensor(outs[0], pf_fa_out_.view(0, q_fa_chunk_b), {1, L, qdim_});
 
-          if (!bmrt_launch_tensor_ex(bmrt_, pf_fa_causal_.name.c_str(), ins, 3, outs, 1, true, false)) {
+          if (!plan_.launch(bmrt_, pf_fa_causal_.name.c_str(), ins, 3, outs, 1, true, false)) {
             set_err("bmrt_launch_tensor_ex failed for qwen35_pf_fa_causal");
             return false;
           }
         } else {
-          const size_t win_kv_b = static_cast<size_t>(win) * kv_row_bytes_;
+          const size_t mk_kv_b = static_cast<size_t>(fa_mk) * kv_row_bytes_;
           const size_t tile_q_b = static_cast<size_t>(fa_tile_mq) * qdim_ * sizeof(uint16_t);
-          const size_t tile_mask_b = static_cast<size_t>(fa_tile_mq) * static_cast<size_t>(win) * sizeof(uint16_t);
+          const size_t tile_mask_b = static_cast<size_t>(fa_tile_mq) * static_cast<size_t>(fa_mk) * sizeof(uint16_t);
           const int n_tiles = L / fa_tile_mq;
+          if (n_tiles > 1 && pad == 0 && fa_idx > 0) {
+            // Reset only the L changed columns [kv_len, kv_len + L) back to tile 0.
+            reset_pf_causal_mask_window(kv_len, L, fa_tile_mq, fa_mk);
+          }
           for (int t = 0; t < n_tiles; ++t) {
             if (n_tiles > 1) {
-              // Sync before mutating shared pf_mask_ for the next tile
-              if (t > 0 && bm_thread_sync(bm_) != BM_SUCCESS) {
-                set_err("bm_thread_sync failed between FA mask tiles");
-                return false;
+              if (t > 0) {
+                if (plan_.sync(bm_) != BM_SUCCESS) {
+                  set_err("bm_thread_sync failed between FA mask tiles");
+                  return false;
+                }
+                if (pad == 0) {
+                  advance_pf_causal_mask_tile(kv_len, t, fa_tile_mq, fa_mk);
+                } else {
+                  fill_pf_causal_mask(kv_len + t * fa_tile_mq, fa_tile_mq, fa_mk, pad);
+                }
+              } else if (pad != 0) {
+                fill_pf_causal_mask(kv_len, fa_tile_mq, fa_mk, pad);
               }
-              fill_pf_causal_mask(kv_len + t * fa_tile_mq, fa_tile_mq, win, pad);
             }
             bm_tensor_t ins[4]{};
             bm_tensor_t outs[1]{};
             set_bf16_tensor(ins[0], pf_fa_q_.view(t * tile_q_b, tile_q_b), {1, fa_tile_mq, num_q_heads_, attn_head_dim_});
-            set_bf16_tensor(ins[1], slot->hk[fa_idx].view(0, win_kv_b), {1, win, num_kv_heads_, attn_head_dim_});
-            set_bf16_tensor(ins[2], slot->hv[fa_idx].view(0, win_kv_b), {1, win, num_kv_heads_, attn_head_dim_});
-            set_bf16_tensor(ins[3], pf_mask_.view(0, tile_mask_b), {1, 1, fa_tile_mq, win});
+            set_bf16_tensor(ins[1], slot->hk[fa_idx].view(0, mk_kv_b), {1, fa_mk, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(ins[2], slot->hv[fa_idx].view(0, mk_kv_b), {1, fa_mk, num_kv_heads_, attn_head_dim_});
+            set_bf16_tensor(ins[3], pf_mask_.view(0, tile_mask_b), {1, 1, fa_tile_mq, fa_mk});
             set_bf16_tensor(outs[0], pf_fa_out_.view(t * tile_q_b, tile_q_b), {1, fa_tile_mq, qdim_});
 
-            if (!bmrt_launch_tensor_ex(bmrt_, pf_fa_.name.c_str(), ins, 4, outs, 1, true, false)) {
+            if (!plan_.launch(bmrt_, pf_fa_.name.c_str(), ins, 4, outs, 1, true, false)) {
               set_err("bmrt_launch_tensor_ex failed for qwen35_pf_fa");
               return false;
             }
           }
-          if (n_tiles > 1 && bm_thread_sync(bm_) != BM_SUCCESS) {
+          if (n_tiles > 1 && plan_.sync(bm_) != BM_SUCCESS) {
             set_err("bm_thread_sync failed after tiled qwen35_pf_fa");
             return false;
           }
@@ -2299,7 +1664,7 @@ class Qwen38FastEngine {
           set_bf16_tensor(ins[2], pf_fa_gate_.view(0, q_fa_chunk_b), {1, L, qdim_});
           set_bf16_tensor(outs[0], nxt_x->view(0, x_chunk_b), {1, L, hidden_size_});
 
-          if (!bmrt_launch_tensor_ex(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
+          if (!plan_.launch(bmrt_, pf_post_[lid].name.c_str(), ins, 3, outs, 1, true, false)) {
             set_err("bmrt_launch_tensor_ex failed for " + pf_post_[lid].name);
             return false;
           }
@@ -2311,24 +1676,31 @@ class Qwen38FastEngine {
     if (live) {
       verify_output_ = cur_x;
       const size_t row = hidden_size_ * sizeof(uint16_t);
-      for (int r = 0; r < live; ++r) {
-        if (!run_lm_head(cur_x->view(r * row, row), predictions + r, nullptr)) return false;
-        if (r + 1 < live && predictions[r] != chunk_ids[r + 1]) break;
+      const int lm_b = cb_packed_rec_ ? pick_cb_batch(live, batch_widths_) : -1;
+      if (lm_b >= live && lm_b <= L && !batch_nets_[lm_b].empty()) {
+        if (!run_lm_head(cur_x->view(0, static_cast<size_t>(lm_b) * row), predictions, nullptr, lm_b, live)) {
+          return false;
+        }
+      } else {
+        for (int r = 0; r < live; ++r) {
+          if (!run_lm_head(cur_x->view(r * row, row), predictions + r, nullptr)) return false;
+          if (r + 1 < live && predictions[r] != chunk_ids[r + 1]) break;
+        }
       }
       return true;
     }
     if (pad) {
       // Compact K/V with non-overlapping copies via a dead GDN buffer.
       // Position IDs were computed without padding. Erase stale rows too.
-      if (bm_thread_sync(bm_) != BM_SUCCESS) return false;
+      if (plan_.sync(bm_) != BM_SUCCESS) return false;
       const size_t bytes = (L - pad) * kv_row_bytes_;
       auto tmp = pf_gdn_v_.view(0, bytes);
       for (int i = 0; i < num_fa_; ++i) {
         for (auto* buf : {&slot->hk[i], &slot->hv[i]}) {
           if (!copy(tmp, buf->view(pad * kv_row_bytes_, bytes), bytes) ||
-              bm_thread_sync(bm_) != BM_SUCCESS ||
+              plan_.sync(bm_) != BM_SUCCESS ||
               !copy(buf->view(0, bytes), tmp, bytes) ||
-              bm_thread_sync(bm_) != BM_SUCCESS) return false;
+              plan_.sync(bm_) != BM_SUCCESS) return false;
         }
       }
       if (!zero_kv_tail(slot, L - pad, L)) return false;
@@ -2347,7 +1719,7 @@ class Qwen38FastEngine {
       slot->last_next_token = next_tok;
       if (out_next_token) *out_next_token = next_tok;
     } else {
-      if (bm_thread_sync(bm_) != BM_SUCCESS) {
+      if (plan_.sync(bm_) != BM_SUCCESS) {
         set_err("bm_thread_sync failed after prefill chunk");
         return false;
       }
@@ -2362,23 +1734,109 @@ class Qwen38FastEngine {
       uint16_t* row = dst + static_cast<size_t>(i) * mk;
       const int valid = std::min(mk, history_len + i + 1);
       if (valid > 0) std::memset(row, 0, static_cast<size_t>(valid) * sizeof(uint16_t));
-      // Padded queries may attend only to padded values (all zero).
       if (pad && valid > pad) std::fill_n(row, pad, kNeg);
       for (int j = valid; j < mk; ++j) row[j] = kNeg;
     }
     cpu_wc_barrier();
   }
 
-  struct GdnDevConsts {
-    int C = 0;
-    int stop_step = 0;
-    IonBuf tril_t;
-    IonBuf tril_inc;
-    IonBuf block_masks;
-    IonBuf eye;
-  };
+  // Reset only the L chunk columns [history_len, history_len + L) back to tile 0.
+  void reset_pf_causal_mask_window(int history_len, int L, int mq, int mk) {
+    auto* dst = static_cast<uint16_t*>(pf_mask_.mapped);
+    const uint16_t kNeg = f32_to_bf16(-10000.0f);
+    const int end_col = std::min(mk, history_len + L);
+    for (int i = 0; i < mq; ++i) {
+      uint16_t* row = dst + static_cast<size_t>(i) * mk;
+      const int valid = std::min(end_col, history_len + i + 1);
+      if (valid > history_len) {
+        std::memset(row + history_len, 0, static_cast<size_t>(valid - history_len) * sizeof(uint16_t));
+      }
+      for (int j = valid; j < end_col; ++j) row[j] = kNeg;
+    }
+    cpu_wc_barrier();
+  }
 
-  bool fault_ = false;
+  // Advance incremental mask from tile (t - 1) to tile t: only mq entries per row flip to 0.
+  void advance_pf_causal_mask_tile(int history_len, int t, int mq, int mk) {
+    auto* dst = static_cast<uint16_t*>(pf_mask_.mapped);
+    for (int i = 0; i < mq; ++i) {
+      const int prev_valid = std::min(mk, history_len + (t - 1) * mq + i + 1);
+      const int cur_valid = std::min(mk, history_len + t * mq + i + 1);
+      if (cur_valid > prev_valid) {
+        uint16_t* row = dst + static_cast<size_t>(i) * mk;
+        std::memset(row + prev_valid, 0, static_cast<size_t>(cur_valid - prev_valid) * sizeof(uint16_t));
+      }
+    }
+    cpu_wc_barrier();
+  }
+
+  bm_device_mem_t rec_view(SessionSlot* s, int lin) const {
+    return s->rec_stage[lin / 3].view(static_cast<size_t>(lin % 3) * rec_layer_bytes_, rec_layer_bytes_);
+  }
+
+  bm_device_mem_t ckpt_view(int k, int lin) const {
+    return checkpoints_[k][lin / 3].view(static_cast<size_t>(lin % 3) * rec_layer_bytes_, rec_layer_bytes_);
+  }
+
+  bool run_kv_convert(SessionSlot* s, bool pack, int from_page, int num_pages) {
+    if (num_pages <= 0) return true;
+    const NetRef& net = pack ? kv_pack_ : kv_unpack_;
+    if (!net.info || kv_page_rows_ <= 0) return true;
+    const size_t page_bytes = static_cast<size_t>(kv_page_rows_) * kv_row_bytes_;
+    int p = from_page;
+    int rem = num_pages;
+    while (rem > 0) {
+      int chunk = 1;
+      for (int c : kv_page_counts_) {
+        if (c <= rem) {
+          chunk = c;
+          break;
+        }
+      }
+      const size_t off_b = static_cast<size_t>(p) * page_bytes;
+      const size_t len_b = static_cast<size_t>(chunk) * page_bytes;
+      // Launch 4 independent K/V slabs per call across the selected cores (in-place).
+      for (int f = 0; f < num_fa_; f += 2) {
+        bm_tensor_t ins[4]{}, outs[4]{};
+        bm_device_mem_t views[4] = {
+            s->hk[f].view(off_b, len_b),
+            s->hv[f].view(off_b, len_b),
+            s->hk[f + 1].view(off_b, len_b),
+            s->hv[f + 1].view(off_b, len_b),
+        };
+        for (int c = 0; c < 4; ++c) {
+          set_bf16_tensor(ins[c], views[c], {chunk, kv_page_rows_, static_cast<int>(kv_row_bytes_ / 2)});
+          set_bf16_tensor(outs[c], views[c], {chunk, kv_page_rows_, static_cast<int>(kv_row_bytes_ / 2)});
+        }
+        if (!plan_.launch(bmrt_, net.name.c_str(), ins, 4, outs, 4, true, false)) {
+          set_err("bmrt_launch_tensor_ex failed for " + net.name);
+          return false;
+        }
+      }
+      p += chunk;
+      rem -= chunk;
+    }
+    return true;
+  }
+
+  bool ensure_kv_packed(SessionSlot* s, int win) {
+    if (!kv_pack_.info || kv_page_rows_ <= 0) return true;
+    int need = kv_prefix_pages(win, windows_, kv_page_rows_);
+    need = std::min(need, s->token_len / kv_page_rows_);
+    if (s->packed_pages < need) {
+      if (!run_kv_convert(s, /*pack=*/true, s->packed_pages, need - s->packed_pages)) return false;
+      s->packed_pages = need;
+    }
+    return true;
+  }
+
+  bool ensure_kv_unpacked(SessionSlot* s) {
+    if (!kv_unpack_.info || s->packed_pages <= 0) return true;
+    if (!run_kv_convert(s, /*pack=*/false, 0, s->packed_pages)) return false;
+    s->packed_pages = 0;
+    return true;
+  }
+
   std::string gain_path_;
   std::array<float, 5120> seed_gain_{};
   bool verify_ready_ = false;
@@ -2387,66 +1845,21 @@ class Qwen38FastEngine {
   IonBuf verify_masks_, conv_tmp_, draft_next_;
   size_t mask_stride_ = 0;
   IonBuf* verify_output_ = nullptr;
-  mutable std::mutex mu_;
-  bm_handle_t bm_ = nullptr;
-  void* bmrt_ = nullptr;
-  int dev_id_ = 0;
-  int eos_id_ = 0;
 
-  std::vector<std::string> net_names_;
-  std::unordered_map<std::string, const bm_net_info_t*> net_map_;
-
-  NetRef shift_head_;
-  std::vector<NetRef> shift_stages_;
-  NetRef shift_tail_;
-  NetRef lm_head_, batch_fa_;
-  std::array<std::vector<NetRef>, 2> batch_nets_;
+  std::array<std::vector<NetRef>, 9> batch_nets_;
+  std::array<NetRef, 9> batch_fa_by_b_;
+  std::array<NetRef, 5> verify_rec_by_b_;
+  NetRef kv_pack_, kv_unpack_;
+  std::vector<int> batch_widths_;
+  std::array<bool, 9> cb_pack_conv_by_b_{};
+  bool cb_packed_rec_ = false;
+  int max_batch_ = 1;
+  int kv_page_rows_ = 0;
+  std::vector<int> kv_page_counts_;
   IonBuf batch_masks_, pad_, pf_fa_gate_next_;
-  NetRef pf_gdn_;
-  NetRef pf_fa_causal_;
-  NetRef pf_fa_;
-  NetRef vit_net_;
-  cv84x6_vit::StaticVitSpec vit_spec_{};
-  std::vector<NetRef> pf_pre_;
-  std::vector<NetRef> pf_post_;
+  IonBuf batch_k_, batch_v_, batch_conv_in_, batch_conv_out_;
+  IonBuf batch_fa_q_tmp_, batch_fa_out_tmp_;
 
-  int hidden_size_ = 0;
-  int vocab_size_ = 0;
-  int logits_chunk_ = 0;
-  bm_data_type_t lm_am_val_dtype_ = BM_FLOAT32;
-  bm_data_type_t lm_am_idx_dtype_ = BM_INT32;
-  int capacity_ = 0;
-  int num_stages_ = 0;
-  int num_layers_ = 0;
-  int num_fa_ = 0;
-  int num_lin_ = 0;
-  int conv_kernel_ = 4;
-  int conv_dim_ = 8192;
-  int num_k_heads_ = 16;
-  int num_v_heads_ = 32;
-  int head_v_dim_ = 128;
-  int num_q_heads_ = 16;
-  int num_kv_heads_ = 4;
-  int attn_head_dim_ = 256;
-  int qdim_ = 4096;
-  int rot_dim_ = 64;
-  int vit_max_patches_ = 0;
-  int vit_patch_dim_ = 1536;
-
-  size_t rec_layer_bytes_ = 0;
-  size_t conv_stage_bytes_ = 0;
-  size_t kv_row_bytes_ = 0;
-  size_t max_pf_mask_bytes_ = 0;
-  int max_pf_len_ = 0;
-
-  std::vector<int> windows_;
-  std::vector<int> pf_lens_;
-  std::vector<int> gdn_lens_;
-  std::unordered_map<int, int> gdn_chunk_by_len_;
-  std::map<std::pair<int, int>, int> fa_causal_set_;
-  std::unordered_map<int, std::vector<int>> fa_mask_mqs_by_mk_;
-
-  EmbedTable embed_;
   MRopeTable mrope_;
 
   // Shared Decode scratch
@@ -2455,13 +1868,6 @@ class Qwen38FastEngine {
   IonBuf dec_qg_;
   IonBuf dec_cos_;
   IonBuf dec_sin_;
-  IonBuf dec_mask_;
-  IonBuf lm_logits_[4];
-  IonBuf lm_am_vals_;
-  IonBuf lm_am_idxs_;
-  int dec_mask_slot_id_ = -1;
-  int dec_mask_win_ = 0;
-  int dec_mask_valid_ = 0;
 
   // Shared Prefill scratch
   IonBuf pf_x_a_;
@@ -2480,15 +1886,6 @@ class Qwen38FastEngine {
   IonBuf pf_fa_gate_;
   IonBuf pf_fa_out_;
   IonBuf pf_mask_;
-  std::unordered_map<int, std::unique_ptr<GdnDevConsts>> gdn_dev_consts_;
-
-  // Shared ViT scratch
-  IonBuf vit_in_px_;
-  IonBuf vit_in_pid_;
-  IonBuf vit_in_pidx_;
-  IonBuf vit_in_pw_;
-  IonBuf vit_in_mask_;
-  IonBuf vit_out_;
 
   // Adaptive MTP-1 gating parameters (defaults calibrated for CV84X6 Qwen3.8-27B).
   int mtp_max_pos_ = 4096;
@@ -2497,10 +1894,6 @@ class Qwen38FastEngine {
   int mtp_window_ = 8;
   int mtp_cooldown_steps_ = 16;
 
-  // Multi-slot ION sessions
-  int next_slot_id_ = 0;
-  std::unordered_map<int, std::unique_ptr<SessionSlot>> slots_;
-  SessionSlot* active_slot_ = nullptr;
 };
 
 }  // namespace
@@ -2510,12 +1903,17 @@ class Qwen38FastEngine {
 extern "C" {
 
 void* cv_q38f_open(const char* bmodel_path, int dev_id, int eos_id, int capacity) {
+  return cv_q38f_open_with_cores(bmodel_path, dev_id, eos_id, capacity, nullptr, 0, 0);
+}
+
+void* cv_q38f_open_with_cores(const char* bmodel_path, int dev_id, int eos_id,
+                              int capacity, const int* ids, int count, int declared) {
   if (!bmodel_path || !*bmodel_path) {
-    cv84x6::q38::set_err("Empty bmodel_path");
+    cv84x6::q38::Qwen38FastEngine::set_err("Empty bmodel_path");
     return nullptr;
   }
   auto eng = std::make_unique<cv84x6::q38::Qwen38FastEngine>();
-  if (!eng->open(bmodel_path, dev_id, eos_id, capacity)) {
+  if (!eng->open(bmodel_path, dev_id, eos_id, capacity, ids, count, declared)) {
     return nullptr;
   }
   return eng.release();
@@ -2530,7 +1928,7 @@ void cv_q38f_close(void* handle) {
   delete static_cast<cv84x6::q38::Qwen38FastEngine*>(handle);
 }
 
-const char* cv_q38f_last_error(void) { return cv84x6::q38::g_last_err.c_str(); }
+const char* cv_q38f_last_error(void) { return cv84x6::q38::Qwen38FastEngine::error(); }
 
 int cv_q38f_net_count(void* handle) {
   return handle ? static_cast<cv84x6::q38::Qwen38FastEngine*>(handle)->net_count() : 0;
@@ -2550,6 +1948,10 @@ int cv_q38f_vocab_size(void* handle) {
 
 int cv_q38f_capacity(void* handle) {
   return handle ? static_cast<cv84x6::q38::Qwen38FastEngine*>(handle)->capacity() : 0;
+}
+
+int cv_q38f_max_batch(void* handle) {
+  return handle ? static_cast<cv84x6::q38::Qwen38FastEngine*>(handle)->max_batch() : 0;
 }
 
 int cv_q38f_has_vision(void* handle) {

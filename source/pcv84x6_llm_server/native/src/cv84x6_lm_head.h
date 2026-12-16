@@ -1,18 +1,19 @@
 #pragma once
 
-#include <bmruntime_interface.h>
+#include "cv84x6_launch.h"
 #include <climits>
 #include <cstdint>
 
 namespace cv84x6 {
 
 // Weight precision (native BF16, W8 or W4) is internal to the graph. Validate
-// the public tensors before binding the four slabs and optional ArgMax pair.
+// the public tensors before binding the vocabulary slabs and optional ArgMax pair.
 inline bool valid_lm_head(const bm_net_info_t* net, int batch, int hidden, int chunk = 0,
                           bool allow_logits_only = false, bool fixed_argmax = false) {
-  if (!net || net->stage_num < 1 || !net->stages || net->input_num != 1 ||
+  if (!net || !supported_cores(net->core_num) || batch <= 0 || net->stage_num < 1 || !net->stages || net->input_num != 1 ||
       !net->input_dtypes || !net->output_dtypes || net->input_dtypes[0] != BM_BFLOAT16 ||
-      (net->output_num != 6 && !(allow_logits_only && net->output_num == 4))) return false;
+      (net->output_num != net->core_num + 2 && !(allow_logits_only && net->output_num == net->core_num))) return false;
+  const int n = net->core_num;
   const auto& st = net->stages[0];
   if (!st.input_shapes || !st.output_shapes || hidden <= 0) return false;
   auto fits = [](const bm_shape_t& shape, int64_t elements) {
@@ -29,12 +30,12 @@ inline bool valid_lm_head(const bm_net_info_t* net, int batch, int hidden, int c
     chunk = st.output_shapes[0].dims[1];
   }
   if (chunk <= 0 || chunk > INT_MAX / 8) return false;
-  for (int c = 0; c < 4; ++c) {
-    if (net->output_dtypes[c] != BM_BFLOAT16 || !fits(st.output_shapes[c], batch * chunk)) return false;
+  for (int c = 0; c < n; ++c) {
+    if (net->output_dtypes[c] != BM_BFLOAT16 || !fits(st.output_shapes[c], int64_t(batch) * chunk)) return false;
   }
-  if (net->output_num == 4) return true;
-  const auto val = net->output_dtypes[4], idx = net->output_dtypes[5];
-  return fits(st.output_shapes[4], batch * 4) && fits(st.output_shapes[5], batch * 4) &&
+  if (net->output_num == net->core_num) return true;
+  const auto val = net->output_dtypes[n], idx = net->output_dtypes[n + 1];
+  return fits(st.output_shapes[n], int64_t(batch) * n) && fits(st.output_shapes[n + 1], int64_t(batch) * n) &&
          (val == BM_FLOAT32 || (!fixed_argmax && val == BM_BFLOAT16)) &&
          (idx == BM_INT32 || (!fixed_argmax && idx == BM_FLOAT32));
 }

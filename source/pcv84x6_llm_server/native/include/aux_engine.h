@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "cv84x6_cores.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,6 +34,7 @@ class EmbedEngine {
 
   // `dev_id` is the NPU index (0 on CV84X6). False on failure; see last_error.
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
 
   int seq_len() const;      // longest input the graphs accept
   int hidden_size() const;  // width of the pooled vector before truncation
@@ -61,6 +64,7 @@ class RerankEngine {
   RerankEngine& operator=(const RerankEngine&) = delete;
 
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
 
   int seq_len() const;
   int hidden_size() const;

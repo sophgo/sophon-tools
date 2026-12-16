@@ -1,15 +1,19 @@
-// Zero-copy pipelined 4-core static fused MiniCPM-V-4.7-35B-A3B engine:
+// Zero-copy pipelined static fused MiniCPM-V-4.7-35B-A3B engine:
 // - Single-burst 12-launch shifted Decode (shift_head + shift_stage_0..8 + shift_tail + lm_head)
 //   with zero mid-token bm_thread_sync and direct 128K lazy ION KV cache + sliding zeroing (NaN-proof).
-// - Zero-copy batched 4-core static Prefill: 1D DP pad single-chunk (L in 4..2048), 3D Schur-Apply
+// - Zero-copy batched static Prefill: 1D DP pad single-chunk (L in 4..2048), 3D Schur-Apply
 //   GDN (L in 4..1024), tiled static Causal FA up to 128K, 18-IO 4x/2x/1x packed-scale A16MatMul MoE
 //   with async double-buffered CPU/TPU wave overlap + TPU row gather, and weight-free residual add.
-// - Static 4-core BF16 multi-bucket ViT (`minicpmv47_vit_16x` / `minicpmv47_vit_4x`, N <= 1280).
+// - Static BF16 multi-bucket ViT (`minicpmv47_vit_16x` / `minicpmv47_vit_4x`, N <= 1280).
 // - CPU BF16/W8 token embedding + Canvas 3D M-RoPE (`mrope_section=[11,11,10]`).
 // - O10 multi-slot zero-copy ION sessions + Host-RAM prefix-cache snapshot/restore.
 
+#include "cv84x6_device.h"
 #include "cv84x6_embed_table.h"
-#include "cv84x6_lm_head.h"
+#include "cv84x6_experts.h"
+#include "cv84x6_expert_routing.h"
+#include "cv84x6_prefill.h"
+#include "cv84x6_shifted_sessions.h"
 #include "minicpmv47_fast_engine.h"
 #include "qwen4_cpu_ops.hpp"
 
@@ -32,6 +36,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -63,10 +68,7 @@ constexpr int kQDim = kQHeads * kHeadDim;                 // 4096
 constexpr int kKvRowElems = kKvHeads * kHeadDim;          // 512 bf16
 constexpr int kKvRowBytes = kKvRowElems * 2;              // 1024 B
 constexpr int kRopeDim = 64;
-constexpr int kDefaultVocab = 248144;
 constexpr int kPaddedVocab = 248320;
-constexpr int kLmChunks = 4;
-constexpr int kLmChunk = kPaddedVocab / kLmChunks;        // 62080
 constexpr int kNumExperts = 256;
 constexpr int kTopK = 8;
 constexpr int kPatchSize = 14;
@@ -75,18 +77,6 @@ constexpr size_t kPageSize = 4096u;
 
 constexpr uint32_t kSnapMagic = 0x3734434Du;  // "MC47"
 constexpr uint32_t kSnapVersion = 1u;
-
-struct SnapshotHeader {
-  uint32_t magic;
-  uint32_t version;
-  int32_t length;
-  int32_t max_pos;
-  int32_t conv_bank;
-  int32_t num_linear;
-  int32_t num_stages;
-  int32_t reserved[9];
-};
-static_assert(sizeof(SnapshotHeader) == 64, "SnapshotHeader must be 64 bytes");
 
 inline constexpr size_t align_4k(size_t n) {
   return (n == 0) ? kPageSize : ((n + kPageSize - 1u) & ~(kPageSize - 1u));
@@ -97,16 +87,9 @@ inline double now_us() {
   return std::chrono::duration<double, std::micro>(clk::now().time_since_epoch()).count();
 }
 
-inline bm_device_mem_t view_mem(const bm_device_mem_t& base, size_t offset, size_t size) {
-  return bm_mem_from_device(base.u.device.device_addr + offset, static_cast<unsigned int>(size));
-}
+using cv84x6::shifted::view_mem;
 
-inline bm_tensor_t make_t(bm_device_mem_t mem, bm_data_type_t dtype, const bm_shape_t& shape) {
-  bm_tensor_t t{};
-  bmrt_tensor_with_device(&t, mem, dtype, shape);
-  t.st_mode = BM_STORE_1N;
-  return t;
-}
+using cv84x6::make_t;
 
 inline std::string dir_of_path(const char* path) {
   std::string s(path ? path : "");
@@ -114,22 +97,7 @@ inline std::string dir_of_path(const char* path) {
   return (pos == std::string::npos) ? std::string(".") : s.substr(0, pos);
 }
 
-inline uint64_t read_ion_npu_free_bytes() {
-  FILE* f = std::fopen("/sys/kernel/debug/ion/cvi_npu_heap_dump/summary", "r");
-  if (!f) return 0;
-  char line[512];
-  uint64_t free_bytes = 0;
-  while (std::fgets(line, sizeof(line), f)) {
-    unsigned long long sz = 0, used = 0;
-    if (std::sscanf(line, "[%*d] npu heap size:%llu bytes, used:%llu bytes", &sz, &used) == 2 ||
-        std::sscanf(line, "[%*d] npu heap size: %llu bytes, used: %llu bytes", &sz, &used) == 2) {
-      free_bytes = (sz > used) ? static_cast<uint64_t>(sz - used) : 0ull;
-      break;
-    }
-  }
-  std::fclose(f);
-  return free_bytes;
-}
+using cv84x6::read_ion_npu_free_bytes;
 
 struct MappedDevMem {
   bm_device_mem_t mem{};
@@ -185,14 +153,24 @@ struct CanvasMRopeCpu {
   }
 };
 
-struct MiniCPMV47Engine {
-  bm_handle_t dev = nullptr;
-  void* rt = nullptr;
+struct MiniCPMV47Engine : cv84x6::ShiftedExperts<kNumLayers, kTopK>,
+                          cv84x6::shifted::Sessions<MiniCPMV47Engine> {
+  static constexpr cv84x6::shifted::Geometry geometry{
+      kSnapMagic, kSnapVersion, kNumStages, kLinearPerStage,
+      kConvDim * kConvK * 2u, kRecElems * 2u, kKvRowBytes};
+  auto& recurrent_memory() { return rec_stage_buf; }
+  auto& recurrent_mapping() { return rec_stage_vaddr; }
+  bool unpack_snapshot() const { return true; }
+  void discard_packed_pages() {}
+  static void kv_error(const std::string&) {}
+  void invalidate_masks() {
+    dec_mask_cached_win = 0;
+    dec_mask_cached_pos = -1;
+    fa_mask_c_pos = -1;
+  }
+
   int eos_id = 248044;
   int capacity = 131072;
-  int vocab_size = kDefaultVocab;
-  int lm_chunk = kLmChunk;
-  bool use_lm_argmax = true;
   bool failed = false;
   bool hw_fault = false;
   bool profile = false;
@@ -201,17 +179,16 @@ struct MiniCPMV47Engine {
   const bm_net_info_t* shift_head_net = nullptr;
   const bm_net_info_t* shift_stage_net[kNumStages - 1]{};
   const bm_net_info_t* shift_tail_net = nullptr;
-  const bm_net_info_t* lm_head_net = nullptr;
 
   const bm_net_info_t* pf_pre_net[kNumLayers]{};
   const bm_net_info_t* pf_mid_net[kNumLayers]{};
   const bm_net_info_t* pf_gdn_net = nullptr;
   const bm_net_info_t* pf_res_add_net = nullptr;
   const bm_net_info_t* pf_fa_net = nullptr;
+  const bm_net_info_t* pf_fa_causal_net = nullptr;
   const bm_net_info_t* pf_expert_mlp_net = nullptr;
   const bm_net_info_t* pf_expert_mlp_2x_net = nullptr;
   const bm_net_info_t* pf_expert_mlp_4x_net = nullptr;
-  const bm_net_info_t* pf_row_gather_net = nullptr;
 
   const bm_net_info_t* vit_16x_net = nullptr;
   const bm_net_info_t* vit_4x_net = nullptr;
@@ -223,15 +200,18 @@ struct MiniCPMV47Engine {
   int pf_max_len = 0;
   std::vector<int> pf_gdn_lens;
   std::vector<std::pair<int, int>> pf_fa_configs;  // (mq, mk)
+  std::vector<cv84x6::mc47::PrefillFaStage> pf_fa_stages;
+  std::map<std::pair<int, int>, int> pf_fa_causal_map;  // (mq, mk) -> stage_idx
   int pf_fa_max_mq = 0;
   int pf_fa_max_mk = 0;
   std::vector<int> pf_exp_lens;
   int pf_exp_max_len = 0;
   std::vector<int> pf_exp_2x_lens;
   std::vector<int> pf_exp_4x_lens;
+  cv84x6::mc47::ExpertStages pf_exp_stages{};
+  cv84x6::experts::StageIndex expert_index;
   std::vector<int> pf_row_gather_lens;
-  bool exp_mlp_packed_scales = false;
-  bool exp_packed_scales_resident = false;
+  bool exp_mlp_direct_coeff = false;
   bool has_batched_pf = false;
 
   std::vector<std::pair<int, int>> vit_16x_buckets;  // (patches, stage_idx), sorted asc
@@ -242,190 +222,7 @@ struct MiniCPMV47Engine {
   CanvasMRopeCpu mrope{};
 
   // Expert coeff_mem addresses (resolved once at open from shift_head/stage/tail)
-  struct LayerExpertCoeffAddrs {
-    uint64_t gw = 0, gs = 0, uw = 0, us = 0, dw = 0, ds = 0;
-  };
-  LayerExpertCoeffAddrs layer_exp_coeff[kNumLayers]{};
-  static constexpr size_t kPackedScaleExpertElems = 49152u;
-  static constexpr size_t kPackedScaleExpertBytes = kPackedScaleExpertElems * 2u;       // 96 KiB
-  static constexpr size_t kPackedScaleLayerBytes = 256u * kPackedScaleExpertBytes;      // 24 MiB
-  bm_device_mem_t pf_exp_packed_scales_ion[kNumLayers]{};
-  std::vector<uint16_t> pf_exp_packed_scales_host[kNumLayers];
-  bm_device_mem_t pf_exp_packed_scales_scratch{};
-  void* pf_exp_packed_scales_scratch_vaddr = nullptr;
-  int pf_exp_packed_scales_scratch_lid = -1;
 
-  // Persistent worker pool & async MoE TPU launcher
-  struct FastPool {
-    static constexpr int kMaxThreads = 8;
-    int num_threads = 1;
-    std::vector<std::thread> workers;
-    std::atomic<uint64_t> epoch{0};
-    std::atomic<int> active_n{0};
-    std::atomic<int> done_cnt{0};
-    std::atomic<bool> stop{false};
-    std::mutex mu;
-    std::condition_variable cv;
-    std::function<void(int, int)> fn;
-    bool started = false;
-
-    void init(int requested = 0) {
-      if (started) return;
-      int hw = static_cast<int>(std::thread::hardware_concurrency());
-      if (hw <= 0) hw = 4;
-      num_threads = (requested > 0) ? std::min(requested, kMaxThreads) : std::min(hw, kMaxThreads);
-      if (num_threads <= 1) {
-        num_threads = 1;
-        started = true;
-        return;
-      }
-      workers.reserve(size_t(num_threads - 1));
-      for (int t = 1; t < num_threads; ++t) {
-        workers.emplace_back([this, t]() {
-          uint64_t seen = 0;
-          while (true) {
-            uint64_t cur = epoch.load(std::memory_order_acquire);
-            if (cur == seen) {
-              for (int spin = 0; spin < 2000; ++spin) {
-                cur = epoch.load(std::memory_order_acquire);
-                if (cur != seen) break;
-#if defined(__aarch64__)
-                asm volatile("yield" ::: "memory");
-#endif
-              }
-              if (cur == seen) {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&]() { return epoch.load(std::memory_order_acquire) != seen; });
-                cur = epoch.load(std::memory_order_acquire);
-              }
-            }
-            seen = cur;
-            if (stop.load(std::memory_order_acquire)) break;
-            const int nt = active_n.load(std::memory_order_relaxed);
-            if (t < nt && fn) fn(t, nt);
-            done_cnt.fetch_add(1, std::memory_order_release);
-          }
-        });
-      }
-      started = true;
-    }
-
-    void run_n(int nt, std::function<void(int, int)> f) {
-      if (!started) init();
-      nt = std::max(1, std::min(nt, num_threads));
-      if (nt <= 1 || workers.empty()) {
-        f(0, 1);
-        return;
-      }
-      fn = std::move(f);
-      active_n.store(nt, std::memory_order_relaxed);
-      done_cnt.store(0, std::memory_order_relaxed);
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        epoch.fetch_add(1, std::memory_order_release);
-      }
-      cv.notify_all();
-      fn(0, nt);
-      const int wait_w = num_threads - 1;
-      while (done_cnt.load(std::memory_order_acquire) < wait_w) {
-#if defined(__aarch64__)
-        asm volatile("yield" ::: "memory");
-#else
-        std::this_thread::yield();
-#endif
-      }
-      fn = nullptr;
-    }
-
-    void run(std::function<void(int, int)> f) { run_n(num_threads, std::move(f)); }
-
-    void shutdown() {
-      if (!started) return;
-      stop.store(true, std::memory_order_release);
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        epoch.fetch_add(1, std::memory_order_release);
-      }
-      cv.notify_all();
-      for (auto& w : workers) {
-        if (w.joinable()) w.join();
-      }
-      workers.clear();
-      started = false;
-    }
-
-    ~FastPool() { shutdown(); }
-  };
-  FastPool pool{};
-
-  struct MoeLaunchWorker {
-    std::thread th;
-    std::mutex mu;
-    std::condition_variable cv_in;
-    std::condition_variable cv_out;
-    std::function<bool()> task;
-    bool has_task = false;
-    bool task_done = false;
-    bool task_ok = true;
-    bool stop = false;
-    bool started = false;
-
-    void init() {
-      if (started) return;
-      stop = false;
-      started = true;
-      th = std::thread([this]() {
-        while (true) {
-          std::function<bool()> cur;
-          {
-            std::unique_lock<std::mutex> lk(mu);
-            cv_in.wait(lk, [&]() { return has_task || stop; });
-            if (stop && !has_task) break;
-            cur = std::move(task);
-            has_task = false;
-          }
-          bool ok = cur ? cur() : true;
-          {
-            std::lock_guard<std::mutex> lk(mu);
-            task_ok = ok;
-            task_done = true;
-          }
-          cv_out.notify_one();
-        }
-      });
-    }
-
-    void submit(std::function<bool()> fn) {
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        task = std::move(fn);
-        task_done = false;
-        task_ok = true;
-        has_task = true;
-      }
-      cv_in.notify_one();
-    }
-
-    bool wait() {
-      std::unique_lock<std::mutex> lk(mu);
-      cv_out.wait(lk, [&]() { return task_done; });
-      return task_ok;
-    }
-
-    void shutdown() {
-      if (!started) return;
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        stop = true;
-      }
-      cv_in.notify_one();
-      if (th.joinable()) th.join();
-      started = false;
-    }
-
-    ~MoeLaunchWorker() { shutdown(); }
-  };
-  MoeLaunchWorker moe_launcher{};
 
   // Engine-owned global ION allocations (freed on close)
   std::vector<bm_device_mem_t> owned_mems;
@@ -444,13 +241,6 @@ struct MiniCPMV47Engine {
   int dec_mask_cached_win = 0;
   int dec_mask_cached_pos = -1;
 
-  // LM Head output buffers
-  bm_device_mem_t lm_out_buf[kLmChunks]{};
-  bm_device_mem_t lm_am_val_dev{};
-  void* lm_am_val_vaddr = nullptr;
-  bm_device_mem_t lm_am_idx_dev{};
-  void* lm_am_idx_vaddr = nullptr;
-  std::vector<uint16_t> h_logits_bf16;
 
   // Shared Prefill scratch buffers
   bm_device_mem_t pf_x_buf[2]{};
@@ -475,6 +265,7 @@ struct MiniCPMV47Engine {
   void* pf_fa_mask_vaddr = nullptr;
   size_t pf_fa_mask_stride = 0;
   int pf_fa_mask_slots = 4;
+  cv84x6::mc47::PrefillMask pf_fa_mask_state[4]{};
   int fa_mask_c_pos = -1;
   int fa_mask_c_vL = -1;
   int fa_mask_c_L = -1;
@@ -486,40 +277,7 @@ struct MiniCPMV47Engine {
     bm_device_mem_t block_masks{};
     bm_device_mem_t eye{};
   };
-  GdnMaskSet pf_gdn_c4{}, pf_gdn_c16{}, pf_gdn_c64{};
-
-  // MoE Prefill buffers & reusable host scratch
-  bm_device_mem_t pf_mm_buf{};
-  void* pf_mm_vaddr = nullptr;
-  bm_device_mem_t pf_tk_idx_buf{};
-  void* pf_tk_idx_vaddr = nullptr;
-  bm_device_mem_t pf_tk_w_buf{};
-  void* pf_tk_w_vaddr = nullptr;
-  bm_device_mem_t pf_moe_acc_buf{};
-  void* pf_moe_acc_vaddr = nullptr;
-  bm_device_mem_t pf_exp_x_buf[2]{};
-  void* pf_exp_x_vaddr[2]{};
-  bm_device_mem_t pf_exp_y_buf[2]{};
-  void* pf_exp_y_vaddr[2]{};
-  bm_device_mem_t pf_row_gather_idx_buf[2]{};
-  void* pf_row_gather_idx_vaddr[2]{};
-  int exp_bank_rows = 4096;
-  int tpu_row_gather_mode = 2;  // 0=off, 1=wave0, 2=all (default 2 when pf_row_gather available)
-  bool moe_async_launch = true;
-
-  std::vector<float> pf_moe_acc_f32;
-  std::vector<int32_t> pf_moe_idx_host;
-  std::vector<float> pf_moe_w_host;
-  std::vector<int> pf_moe_hit_tok;
-  std::vector<float> pf_moe_hit_w;
-  std::vector<uint8_t> pf_moe_tok_total;
-  std::vector<uint8_t> pf_moe_tok_seen;
-  std::vector<int> pf_moe_wv_cnt;
-  std::vector<int> pf_moe_wv_off;
-  std::vector<int> pf_moe_wv_cursor;
-  std::vector<int> pf_moe_wv_active_toks;
-  std::vector<int> pf_moe_wv_slots;
-  std::vector<float> pf_moe_wv_weights;
+  GdnMaskSet pf_gdn_c4{}, pf_gdn_c16{}, pf_gdn_c32{}, pf_gdn_c64{};
 
   // Shared ViT scratch buffers
   bm_device_mem_t vit_pix_buf{};
@@ -543,6 +301,8 @@ struct MiniCPMV47Engine {
   int conv_bank = 0;
   bm_device_mem_t conv_stage_buf[2][kNumStages]{};
   bm_device_mem_t conv_buf[2][kNumLinear]{};
+  bm_device_mem_t rec_stage_buf[kNumStages]{};
+  void* rec_stage_vaddr[kNumStages]{};
   bm_device_mem_t rec_buf[kNumLinear]{};
   void* rec_vaddr[kNumLinear]{};
   bm_device_mem_t pf_rec_tmp{};
@@ -560,6 +320,8 @@ struct MiniCPMV47Engine {
     int conv_bank = 0;
     bm_device_mem_t conv_stage_buf[2][kNumStages]{};
     bm_device_mem_t conv_buf[2][kNumLinear]{};
+    bm_device_mem_t rec_stage_buf[kNumStages]{};
+    void* rec_stage_vaddr[kNumStages]{};
     bm_device_mem_t rec_buf[kNumLinear]{};
     void* rec_vaddr[kNumLinear]{};
     bm_device_mem_t pf_rec_tmp{};
@@ -603,10 +365,7 @@ struct MiniCPMV47Engine {
       bmrt_destroy(rt);
       rt = nullptr;
     }
-    if (dev) {
-      bm_dev_free(dev);
-      dev = nullptr;
-    }
+    dev = nullptr;
   }
 
   // --- Memory helpers ---
@@ -651,25 +410,9 @@ struct MiniCPMV47Engine {
     return alloc_mapped_raw(owned_mapped, out, vaddr_out, req_bytes, cached);
   }
 
-  bool read_cached(bm_device_mem_t& mem, const void* vaddr, void* dst, size_t bytes, size_t offset = 0) {
-    if (bytes == 0) return true;
-    if (bm_mem_invalidate_partial_device_mem(dev, &mem, static_cast<unsigned int>(offset),
-                                             static_cast<unsigned int>(bytes)) != BM_SUCCESS) {
-      return false;
-    }
-    std::memcpy(dst, static_cast<const uint8_t*>(vaddr) + offset, bytes);
-    return true;
-  }
-
-  bool flush_cached(bm_device_mem_t& mem, size_t bytes, size_t offset = 0) {
-    if (bytes == 0) return true;
-    return bm_mem_flush_partial_device_mem(dev, &mem, static_cast<unsigned int>(offset),
-                                           static_cast<unsigned int>(bytes)) == BM_SUCCESS;
-  }
-
   bool launch(const bm_net_info_t* net, const bm_tensor_t* ins, bm_tensor_t* outs) {
     if (hw_fault || failed) return false;
-    bool ok = bmrt_launch_tensor_ex(rt, net->name, ins, net->input_num, outs, net->output_num, true, true);
+    bool ok = plan_.launch(rt, net->name, ins, net->input_num, outs, net->output_num, true, true);
     if (!ok) {
       hw_fault = true;
       failed = true;
@@ -679,7 +422,7 @@ struct MiniCPMV47Engine {
 
   bool sync_dev() {
     if (hw_fault || failed) return false;
-    if (bm_thread_sync(dev) != BM_SUCCESS) {
+    if (plan_.sync(dev) != BM_SUCCESS) {
       hw_fault = true;
       failed = true;
       return false;
@@ -706,26 +449,6 @@ struct MiniCPMV47Engine {
   }
 
   // --- Lazy ION KV allocation & hardware zeroing (100% NaN-proof) ---
-  bool zero_kv_range(bm_device_mem_t hk[kNumStages], bm_device_mem_t hv[kNumStages],
-                     int row_start, int row_end) {
-    if (row_end <= row_start) return true;
-    const size_t off_b = size_t(row_start) * kKvRowBytes;
-    const size_t len_b = size_t(row_end - row_start) * kKvRowBytes;
-    int z = 0;
-    for (int s = 0; s < kNumStages; ++s) {
-      if (bm_memset_device_ext(dev, &z, 1, view_mem(hk[s], off_b, len_b)) != BM_SUCCESS ||
-          bm_memset_device_ext(dev, &z, 1, view_mem(hv[s], off_b, len_b)) != BM_SUCCESS) {
-        hw_fault = true;
-        failed = true;
-        return false;
-      }
-      if (((s & 3) == 3) || (s + 1 == kNumStages)) {
-        if (!sync_dev()) return false;
-      }
-    }
-    return true;
-  }
-
   int choose_kv_target(int req, int cap_max) const {
     const int floor_cap = std::min(cap_max, std::max(initial_kv_cap(), req));
     // Snap KV capacity to the smallest compiled Decode stage window >= floor_cap so +256
@@ -745,66 +468,6 @@ struct MiniCPMV47Engine {
       }
     }
     return std::max(target, floor_cap);
-  }
-
-  bool ensure_kv_capacity_and_zero(int need_rows) {
-    if (failed) return false;
-    const int cap_max = std::max(64, std::max(capacity, max_stage_win));
-    const int req = std::min(cap_max, std::max(need_rows, 64));
-    if (kv_cap < req) {
-      const int target = choose_kv_target(req, cap_max);
-      const size_t alloc_b = align_4k(size_t(target) * kKvRowBytes);
-      bm_device_mem_t new_hk[kNumStages]{};
-      bm_device_mem_t new_hv[kNumStages]{};
-      auto cleanup_new = [&]() {
-        for (int s = 0; s < kNumStages; ++s) {
-          if (new_hv[s].size > 0) bm_free_device(dev, new_hv[s]);
-          if (new_hk[s].size > 0) bm_free_device(dev, new_hk[s]);
-        }
-      };
-      for (int s = 0; s < kNumStages; ++s) {
-        if (bm_malloc_device_byte(dev, &new_hk[s], static_cast<unsigned int>(alloc_b)) != BM_SUCCESS ||
-            bm_malloc_device_byte(dev, &new_hv[s], static_cast<unsigned int>(alloc_b)) != BM_SUCCESS) {
-          cleanup_new();
-          return false;
-        }
-      }
-      if (length > 0 && kv_cap > 0) {
-        const size_t copy_b = size_t(length) * kKvRowBytes;
-        for (int s = 0; s < kNumStages; ++s) {
-          if (bm_memcpy_d2d_byte(dev, new_hk[s], 0, hk_buf[s], 0, copy_b) != BM_SUCCESS ||
-              bm_memcpy_d2d_byte(dev, new_hv[s], 0, hv_buf[s], 0, copy_b) != BM_SUCCESS) {
-            cleanup_new();
-            hw_fault = true;
-            failed = true;
-            return false;
-          }
-          if (((s & 3) == 3) || (s + 1 == kNumStages)) {
-            if (!sync_dev()) {
-              cleanup_new();
-              return false;
-            }
-          }
-        }
-      }
-      for (int s = 0; s < kNumStages; ++s) {
-        if (hv_buf[s].size > 0) bm_free_device(dev, hv_buf[s]);
-        if (hk_buf[s].size > 0) bm_free_device(dev, hk_buf[s]);
-        hk_buf[s] = new_hk[s];
-        hv_buf[s] = new_hv[s];
-      }
-      kv_cap = target;
-      kv_zeroed_end = length;
-    }
-    if (kv_zeroed_end < req) {
-      const int start = std::max(kv_zeroed_end, length);
-      const int end = std::min(kv_cap, std::max(req, start + 256));
-      if (end > start) {
-        if (!zero_kv_range(hk_buf, hv_buf, start, end)) return false;
-      }
-      kv_zeroed_end = std::max(kv_zeroed_end, end);
-    }
-    return true;
   }
 
   // --- Slot lifecycle ---
@@ -846,10 +509,19 @@ struct MiniCPMV47Engine {
         }
       }
     }
-    for (int i = 0; i < kNumLinear; ++i) {
-      ok &= alloc_mapped_raw(sl.slot_mapped, &sl.rec_buf[i], &sl.rec_vaddr[i], kRecElems * 2u, /*cached=*/true);
+    const size_t one_rec = size_t(kRecElems) * 2u;
+    for (int s = 0; s < kNumStages; ++s) {
+      ok &= alloc_mapped_raw(sl.slot_mapped, &sl.rec_stage_buf[s], &sl.rec_stage_vaddr[s],
+                             size_t(kLinearPerStage) * one_rec, /*cached=*/true);
+      for (int j = 0; j < kLinearPerStage; ++j) {
+        const int idx = s * kLinearPerStage + j;
+        sl.rec_buf[idx] = view_mem(sl.rec_stage_buf[s], size_t(j) * one_rec, one_rec);
+        sl.rec_vaddr[idx] = sl.rec_stage_vaddr[s]
+                                ? static_cast<uint8_t*>(sl.rec_stage_vaddr[s]) + size_t(j) * one_rec
+                                : nullptr;
+      }
     }
-    ok &= alloc_mapped_raw(sl.slot_mapped, &sl.pf_rec_tmp, &sl.pf_rec_tmp_vaddr, kRecElems * 2u, /*cached=*/true);
+    ok &= alloc_mapped_raw(sl.slot_mapped, &sl.pf_rec_tmp, &sl.pf_rec_tmp_vaddr, one_rec, /*cached=*/true);
 
     const int init_cap = initial_kv_cap();
     const size_t kv_bytes = align_4k(size_t(init_cap) * kKvRowBytes);
@@ -889,8 +561,8 @@ struct MiniCPMV47Engine {
     } else {
       zero_recs(0, kNumLinear);
     }
-    for (int i = 0; i < kNumLinear; ++i) {
-      if (!flush_cached(sl.rec_buf[i], kRecElems * 2u)) return false;
+    for (int s = 0; s < kNumStages; ++s) {
+      if (!flush_cached(sl.rec_stage_buf[s], size_t(kLinearPerStage) * kRecElems * 2u)) return false;
     }
     if (sl.kv_cap > 0) {
       if (!zero_kv_range(sl.hk_buf, sl.hv_buf, 0, sl.kv_cap)) return false;
@@ -910,6 +582,10 @@ struct MiniCPMV47Engine {
       for (int s = 0; s < kNumStages; ++s) std::swap(conv_stage_buf[b][s], sl.conv_stage_buf[b][s]);
       for (int i = 0; i < kNumLinear; ++i) std::swap(conv_buf[b][i], sl.conv_buf[b][i]);
     }
+    for (int s = 0; s < kNumStages; ++s) {
+      std::swap(rec_stage_buf[s], sl.rec_stage_buf[s]);
+      std::swap(rec_stage_vaddr[s], sl.rec_stage_vaddr[s]);
+    }
     for (int i = 0; i < kNumLinear; ++i) {
       std::swap(rec_buf[i], sl.rec_buf[i]);
       std::swap(rec_vaddr[i], sl.rec_vaddr[i]);
@@ -926,55 +602,9 @@ struct MiniCPMV47Engine {
     slot_mapped.swap(sl.slot_mapped);
   }
 
-  int create_session() {
-    if (failed) return -1;
-    std::unique_ptr<SessionSlot> sl(new (std::nothrow) SessionSlot);
-    if (!sl || !alloc_slot(*sl)) return -1;
-    if (!zero_slot_state(*sl)) {
-      free_slot(*sl);
-      return -1;
-    }
-    const int sid = next_slot_id++;
-    slots.emplace(sid, std::move(sl));
-    return sid;
-  }
-
-  bool select_session(int slot_id) {
-    if (failed) return false;
-    if (slot_id == active_slot_id) return true;
-    auto it_dst = slots.find(slot_id);
-    if (it_dst == slots.end()) return false;
-    dec_mask_cached_win = 0;
-    dec_mask_cached_pos = -1;
-    fa_mask_c_pos = -1;
-    auto it_cur = slots.find(active_slot_id);
-    if (it_cur != slots.end()) {
-      swap_slot_with_active(*it_cur->second);
-    }
-    swap_slot_with_active(*it_dst->second);
-    active_slot_id = slot_id;
-    return true;
-  }
-
-  bool destroy_session(int slot_id) {
-    if (slot_id <= 0) return false;
-    auto it = slots.find(slot_id);
-    if (it == slots.end()) return false;
-    if (slot_id == active_slot_id) {
-      if (!select_session(0)) return false;
-      it = slots.find(slot_id);
-      if (it == slots.end()) return false;
-    }
-    free_slot(*it->second);
-    slots.erase(it);
-    return true;
-  }
-
   bool reset() {
     if (failed) return false;
-    dec_mask_cached_win = 0;
-    dec_mask_cached_pos = -1;
-    fa_mask_c_pos = -1;
+    invalidate_masks();
 
     std::vector<uint8_t> z(size_t(kLinearPerStage) * kConvDim * kConvK * 2u, 0);
     for (int s = 0; s < kNumStages; ++s) {
@@ -993,8 +623,8 @@ struct MiniCPMV47Engine {
     } else {
       zero_recs(0, kNumLinear);
     }
-    for (int i = 0; i < kNumLinear; ++i) {
-      if (!flush_cached(rec_buf[i], kRecElems * 2u)) return false;
+    for (int s = 0; s < kNumStages; ++s) {
+      if (!flush_cached(rec_stage_buf[s], size_t(kLinearPerStage) * kRecElems * 2u)) return false;
     }
     // Zero any previously written KV rows (and ensure at least initial_kv_cap zeroed)
     const int z_rows = std::min(kv_cap, std::max(length, initial_kv_cap()));
@@ -1011,126 +641,12 @@ struct MiniCPMV47Engine {
   // --- Pre-interleaved W4BF16 expert scales (0x4100, scale) for 18-IO 4x MoE ---
   bool init_packed_expert_scales() {
     if (!has_batched_pf || !exp_mlp_packed_scales) return true;
-    const char* env = std::getenv("CV_MC47_PACKED_SCALES");
-    std::string mode = (env && env[0]) ? std::string(env) : std::string("auto");
-    bool want_ion = true;
-    if (mode == "host") {
-      want_ion = false;
-    } else if (mode == "auto") {
-      const uint64_t free_ion = read_ion_npu_free_bytes();
-      want_ion = (free_ion == 0 || free_ion >= (3ull << 30));
-    }
-
-    bool ion_ok = want_ion;
-    if (ion_ok) {
-      for (int lid = 0; lid < kNumLayers; ++lid) {
-        if (bm_malloc_device_byte(dev, &pf_exp_packed_scales_ion[lid],
-                                  static_cast<unsigned int>(kPackedScaleLayerBytes)) != BM_SUCCESS) {
-          ion_ok = false;
-          for (int k = 0; k < lid; ++k) {
-            bm_free_device(dev, pf_exp_packed_scales_ion[k]);
-            pf_exp_packed_scales_ion[k] = bm_device_mem_t{};
-          }
-          break;
-        }
-      }
-      if (ion_ok) {
-        for (int lid = 0; lid < kNumLayers; ++lid) {
-          owned_mems.push_back(pf_exp_packed_scales_ion[lid]);
-        }
-      }
-    }
-    exp_packed_scales_resident = ion_ok;
-    if (!exp_packed_scales_resident) {
-      if (!alloc_mapped(&pf_exp_packed_scales_scratch, &pf_exp_packed_scales_scratch_vaddr,
-                        kPackedScaleLayerBytes, /*cached=*/false)) {
-        return false;
-      }
-      pf_exp_packed_scales_scratch_lid = -1;
-    }
-
-    constexpr size_t kRawLayerElems = 256u * 8192u;
-    constexpr size_t kRawLayerBytes = kRawLayerElems * 2u;  // 4 MiB
-    std::vector<uint16_t> raw_gs(kRawLayerElems);
-    std::vector<uint16_t> raw_us(kRawLayerElems);
-    std::vector<uint16_t> raw_ds(kRawLayerElems);
-    std::vector<uint16_t> packed_tmp;
-    if (exp_packed_scales_resident) packed_tmp.resize(256u * kPackedScaleExpertElems);
-
-    for (int lid = 0; lid < kNumLayers; ++lid) {
-      const auto& c = layer_exp_coeff[lid];
-      if (bm_memcpy_d2s_partial(dev, raw_gs.data(), bm_mem_from_device(c.gs, kRawLayerBytes),
-                                static_cast<unsigned int>(kRawLayerBytes)) != BM_SUCCESS ||
-          bm_memcpy_d2s_partial(dev, raw_us.data(), bm_mem_from_device(c.us, kRawLayerBytes),
-                                static_cast<unsigned int>(kRawLayerBytes)) != BM_SUCCESS ||
-          bm_memcpy_d2s_partial(dev, raw_ds.data(), bm_mem_from_device(c.ds, kRawLayerBytes),
-                                static_cast<unsigned int>(kRawLayerBytes)) != BM_SUCCESS) {
-        return false;
-      }
-      uint16_t* dst_layer = nullptr;
-      if (exp_packed_scales_resident) {
-        dst_layer = packed_tmp.data();
-      } else {
-        pf_exp_packed_scales_host[lid].resize(256u * kPackedScaleExpertElems);
-        dst_layer = pf_exp_packed_scales_host[lid].data();
-      }
-      auto pack_experts = [&](int e_lo, int e_hi) {
-        for (int e = e_lo; e < e_hi; ++e) {
-          uint16_t* dst_e = dst_layer + size_t(e) * kPackedScaleExpertElems;
-          const uint16_t* gs_e = raw_gs.data() + size_t(e) * 8192u;
-          const uint16_t* us_e = raw_us.data() + size_t(e) * 8192u;
-          const uint16_t* ds_e = raw_ds.data() + size_t(e) * 8192u;
-          uint16_t* out_gs = dst_e;
-          uint16_t* out_us = dst_e + 16384u;
-          uint16_t* out_ds = dst_e + 32768u;
-          for (int i = 0; i < 32; ++i) {
-            for (int l = 0; l < 16; ++l) {
-              const size_t s_off = (size_t(l) * 32u + size_t(i)) * 16u;
-              const size_t d_off = (size_t(i) * 16u + size_t(l)) * 32u;
-              for (int g = 0; g < 16; ++g) {
-                out_gs[d_off + size_t(g) * 2u + 0u] = 0x4100u;
-                out_gs[d_off + size_t(g) * 2u + 1u] = gs_e[s_off + size_t(g)];
-                out_us[d_off + size_t(g) * 2u + 0u] = 0x4100u;
-                out_us[d_off + size_t(g) * 2u + 1u] = us_e[s_off + size_t(g)];
-              }
-            }
-          }
-          for (int h = 0; h < kHidden; ++h) {
-            uint16_t* d = out_ds + size_t(h) * 8u;
-            for (int g = 0; g < 4; ++g) {
-              d[size_t(g) * 2u + 0u] = 0x4100u;
-              d[size_t(g) * 2u + 1u] = ds_e[size_t(g) * kHidden + size_t(h)];
-            }
-          }
-        }
-      };
-      if (pool.started && pool.num_threads > 1) {
-        pool.run([&](int tid, int nt) { pack_experts((256 * tid) / nt, (256 * (tid + 1)) / nt); });
-      } else {
-        pack_experts(0, 256);
-      }
-      if (exp_packed_scales_resident) {
-        if (bm_memcpy_s2d_partial(dev, pf_exp_packed_scales_ion[lid], dst_layer,
-                                  static_cast<unsigned int>(kPackedScaleLayerBytes)) != BM_SUCCESS) {
-          return false;
-        }
-      }
-    }
-    return true;
+    return pack_scales("CV_MC47_PACKED_SCALES", pool, owned_mems,
+                       [this](auto* mem, void** ptr, size_t bytes, bool cached) {
+                         return alloc_mapped(mem, ptr, bytes, cached);
+                       });
   }
 
-  uint64_t ensure_packed_scales_for_layer(int lid) {
-    if (exp_packed_scales_resident) {
-      return bm_mem_get_device_addr(pf_exp_packed_scales_ion[lid]);
-    }
-    if (pf_exp_packed_scales_scratch_lid != lid) {
-      std::memcpy(pf_exp_packed_scales_scratch_vaddr, pf_exp_packed_scales_host[lid].data(),
-                  kPackedScaleLayerBytes);
-      cpu_dsb_sy();
-      pf_exp_packed_scales_scratch_lid = lid;
-    }
-    return bm_mem_get_device_addr(pf_exp_packed_scales_scratch);
-  }
 
   // --- Stage pickers ---
   int pick_decode_stage(int s, int need_kv) const {
@@ -1165,26 +681,17 @@ struct MiniCPMV47Engine {
     return best;
   }
 
+  int pick_pf_fa_causal_stage(int mq, int mk) const {
+    auto it = pf_fa_causal_map.find({mq, mk});
+    return (it == pf_fa_causal_map.end()) ? -1 : it->second;
+  }
+
   int pick_pf_fa_slice(int rem_valid, int rem_pad, int total_kv) const {
-    int best = -1;
-    int best_cov = -1;
-    int best_mk = INT_MAX;
-    for (size_t i = 0; i < pf_fa_configs.size(); ++i) {
-      const int mq = pf_fa_configs[i].first;
-      const int mk = pf_fa_configs[i].second;
-      if (mk < total_kv || mq > rem_pad) continue;
-      const int cov = std::min(mq, rem_valid);
-      if (cov > best_cov || (cov == best_cov && mk < best_mk) ||
-          (cov == best_cov && mk == best_mk && mq < pf_fa_configs[size_t(best)].first)) {
-        best_cov = cov;
-        best_mk = mk;
-        best = static_cast<int>(i);
-      }
-    }
-    return best;
+    return cv84x6::mc47::select_prefill_fa(pf_fa_stages, rem_valid, rem_pad, total_kv);
   }
 
   bool can_tile_causal_fa(int valid_L, int pad_L, int total_kv) const {
+    if (valid_L == pad_L && pick_pf_fa_causal_stage(pad_L, total_kv) >= 0) return true;
     if (!pf_fa_net || pf_fa_configs.empty()) return false;
     int off = 0;
     while (off < valid_L) {
@@ -1239,69 +746,8 @@ struct MiniCPMV47Engine {
   }
 
   // --- Decode single-burst (12 launches, 1 sync, 0 mid-token syncs) ---
-  bool launch_lm_head(bm_device_mem_t x_final) {
-    const auto& st = lm_head_net->stages[0];
-    bm_tensor_t in0 = make_t(x_final, lm_head_net->input_dtypes[0], st.input_shapes[0]);
-    bm_tensor_t outs[kLmChunks + 2];
-    for (int i = 0; i < kLmChunks; ++i) {
-      outs[i] = make_t(lm_out_buf[i], lm_head_net->output_dtypes[i], st.output_shapes[i]);
-    }
-    if (use_lm_argmax) {
-      outs[kLmChunks] = make_t(lm_am_val_dev, lm_head_net->output_dtypes[kLmChunks], st.output_shapes[kLmChunks]);
-      outs[kLmChunks + 1] =
-          make_t(lm_am_idx_dev, lm_head_net->output_dtypes[kLmChunks + 1], st.output_shapes[kLmChunks + 1]);
-    }
-    return launch(lm_head_net, &in0, outs);
-  }
-
-  bool read_logits_and_argmax(int* out_token, float* out_logits_opt) {
-    if (use_lm_argmax && !out_logits_opt) {
-      float vals[kLmChunks]{};
-      int32_t idxs[kLmChunks]{};
-      if (lm_head_net->output_dtypes[kLmChunks] == BM_BFLOAT16) {
-        uint16_t raw_v[kLmChunks]{};
-        if (!read_cached(lm_am_val_dev, lm_am_val_vaddr, raw_v, sizeof(raw_v))) return false;
-        for (int c = 0; c < kLmChunks; ++c) vals[c] = bf16_to_f32(raw_v[c]);
-      } else {
-        if (!read_cached(lm_am_val_dev, lm_am_val_vaddr, vals, sizeof(vals))) return false;
-      }
-      if (lm_head_net->output_dtypes[kLmChunks + 1] == BM_FLOAT32) {
-        float raw_i[kLmChunks]{};
-        if (!read_cached(lm_am_idx_dev, lm_am_idx_vaddr, raw_i, sizeof(raw_i))) return false;
-        for (int c = 0; c < kLmChunks; ++c) idxs[c] = static_cast<int32_t>(std::lround(raw_i[c]));
-      } else {
-        if (!read_cached(lm_am_idx_dev, lm_am_idx_vaddr, idxs, sizeof(idxs))) return false;
-      }
-      int best_chunk = 0;
-      for (int c = 1; c < kLmChunks; ++c) {
-        if (vals[c] > vals[best_chunk]) best_chunk = c;
-      }
-      int tok = best_chunk * lm_chunk + idxs[best_chunk];
-      if (tok < 0 || tok >= vocab_size) tok = std::max(0, std::min(vocab_size - 1, tok));
-      if (out_token) *out_token = tok;
-      return true;
-    }
-    const int padded_v = kLmChunks * lm_chunk;
-    if (static_cast<int>(h_logits_bf16.size()) != padded_v) h_logits_bf16.resize(size_t(padded_v));
-    for (int i = 0; i < kLmChunks; ++i) {
-      if (bm_memcpy_d2s_partial(dev, h_logits_bf16.data() + size_t(i) * lm_chunk, lm_out_buf[i],
-                                static_cast<unsigned int>(size_t(lm_chunk) * 2u)) != BM_SUCCESS) {
-        return false;
-      }
-    }
-    int best_id = 0;
-    float best_val = -1e30f;
-    const uint16_t* p = h_logits_bf16.data();
-    for (int i = 0; i < vocab_size; ++i) {
-      const float v = bf16_to_f32(p[i]);
-      if (out_logits_opt) out_logits_opt[i] = v;
-      if (v > best_val) {
-        best_val = v;
-        best_id = i;
-      }
-    }
-    if (out_token) *out_token = best_id;
-    return true;
+  bool launch_lm_head(bm_device_mem_t hidden) {
+    return project(hidden, [this](auto net, auto in, auto out) { return launch(net, in, out); });
   }
 
   void update_decode_mask(int win, int pos) {
@@ -1454,18 +900,27 @@ struct MiniCPMV47Engine {
     return true;
   }
 
+  static constexpr int kMaxBatch = 8;
+  int max_batch = 1;
   struct BatchGraphs {
     const bm_net_info_t* pre[kNumStages]{};
     const bm_net_info_t* mid[kNumLayers]{};
+    const bm_net_info_t* seg[kNumStages]{};
+    const bm_net_info_t* tail = nullptr;
     const bm_net_info_t* lm = nullptr;
-  } graphs[2];
-  const bm_net_info_t *batch_fa = nullptr;
+    bool has_segments = false;
+    bool has_per_layer = false;
+  } cb[kMaxBatch + 1];
+  const bm_net_info_t* cb_fa[kMaxBatch + 1]{};
+  const bm_net_info_t* batch_fa = nullptr;
   struct BatchBuffer {
     bm_device_mem_t mem{};
     void* ptr = nullptr;
     uint16_t* data() const { return static_cast<uint16_t*>(ptr); }
   } indices, masks;
+  bm_device_mem_t cb_seg_buf{};
   bm_device_mem_t pad_conv{}, pad_next{}, pad_rec{}, pad_k{}, pad_v{};
+  bm_device_mem_t pad_conv3{}, pad_next3{}, pad_rec3{};
   static constexpr size_t row_bytes = kHidden * 2u;
   bool trace_batch = false, sync_batch = false;
   int in_flight = 0;
@@ -1477,7 +932,7 @@ struct MiniCPMV47Engine {
   // Validate all tensor widths before the first asynchronous launch. A
   // promoted FP32 input would otherwise overrun the upstream BF16 view.
   static bool batch_io(const bm_net_info_t* net, int st, const std::vector<int>& in,
-                       const std::vector<int>& out, bool lm = false) {
+                       const std::vector<int>& out) {
     if (!net || st >= net->stage_num || net->input_num != int(in.size()) ||
         net->output_num != int(out.size())) return false;
     auto fits = [](const bm_shape_t& shape, int count) {
@@ -1491,8 +946,7 @@ struct MiniCPMV47Engine {
     for (int i = 0; i < net->input_num; ++i)
       if (net->input_dtypes[i] != BM_BFLOAT16 || !fits(stage.input_shapes[i], in[i])) return false;
     for (int i = 0; i < net->output_num; ++i) {
-      auto type = lm && i >= kLmChunks ? (i == kLmChunks ? BM_FLOAT32 : BM_INT32) : BM_BFLOAT16;
-      if (net->output_dtypes[i] != type || !fits(stage.output_shapes[i], out[i])) return false;
+      if (net->output_dtypes[i] != BM_BFLOAT16 || !fits(stage.output_shapes[i], out[i])) return false;
     }
     return true;
   }
@@ -1500,56 +954,124 @@ struct MiniCPMV47Engine {
   template<class Lookup>
   bool init_batch(Lookup find) {
     batch_fa = find("minicpmv47_cb_fa");
-    if (!batch_fa) return true;
+    cb_fa[1] = batch_fa;
+    if (!batch_fa) {
+      max_batch = 1;
+      return true;
+    }
     if (!has_batched_pf || batch_fa->stage_num != int(stage_wins[0].size())) return false;
     for (int st = 0; st < batch_fa->stage_num; ++st) {
       int w = stage_wins[0][st];
-      if (!batch_io(batch_fa, st, {kQDim, w*kKvRowElems, w*kKvRowElems, w}, {kQDim})) return false;
+      if (!batch_io(batch_fa, st, {kQDim, w * kKvRowElems, w * kKvRowElems, w}, {kQDim})) return false;
     }
-    for (int b : {2, 4}) {
-      auto& g = graphs[b / 2 - 1];
-      const auto suffix = "_b" + std::to_string(b);
-      g.lm = find("minicpmv47_cb_lm" + suffix);
-      const int h = b*kHidden, q = b*kQDim, chunk = b*lm_chunk;
-      if (!batch_io(g.lm, 0, {h}, {chunk, chunk, chunk, chunk, b*kLmChunks, b*kLmChunks}, true))
-        return false;
-      std::vector<int> linear_in{h}, linear_out{h, b*kTopK}, pre_out{q, q};
-      for (int i = 0; i < b; ++i) {
-        linear_in.insert(linear_in.end(), {kConvK*kConvDim, kRecElems});
-        linear_out.push_back(kConvK*kConvDim);
-        pre_out.insert(pre_out.end(), {kKvRowElems, kKvRowElems});
+    for (int b = 2; b <= kMaxBatch; ++b) {
+      auto* fnet = find("minicpmv47_cb_fa_b" + std::to_string(b));
+      if (!fnet) continue;
+      if (fnet->stage_num != int(stage_wins[0].size())) return false;
+      for (int st = 0; st < fnet->stage_num; ++st) {
+        int w = stage_wins[0][st];
+        std::vector<int> fin{b * kQDim, b * w};
+        for (int i = 0; i < b; ++i) fin.insert(fin.end(), {w * kKvRowElems, w * kKvRowElems});
+        if (!batch_io(fnet, st, fin, {b * kQDim})) return false;
       }
-      for (int lid = 0; lid < kNumLayers; ++lid) {
+      cb_fa[b] = fnet;
+    }
+
+    max_batch = 1;
+    for (int b = 2; b <= kMaxBatch; ++b) {
+      const auto suffix = "_b" + std::to_string(b);
+      auto* lm = find("minicpmv47_cb_lm" + suffix);
+      if (!lm) continue;
+      auto& g = cb[b];
+      const int h = b * kHidden, q = b * kQDim;
+      if (!cv84x6::valid_lm_head(lm, b, kHidden, lm_chunk, false, true)) return false;
+      g.lm = lm;
+
+      std::vector<int> pre_out{q, q};
+      for (int i = 0; i < b; ++i) pre_out.insert(pre_out.end(), {kKvRowElems, kKvRowElems});
+
+      // Check fused segment graphs (`minicpmv47_cb_segment_{0..9}_b{b}` + tail `cb_L39_b{b}`)
+      bool seg_ok = true;
+      const bool merged_pre = (b <= 4);
+      auto* tail_net = find("minicpmv47_cb_L39" + suffix);
+      if (!batch_io(tail_net, 0, {h, q, q}, {h, b * kTopK})) seg_ok = false;
+      for (int s = 0; seg_ok && s < kNumStages; ++s) {
+        auto* snet = find("minicpmv47_cb_segment_" + std::to_string(s) + suffix);
+        std::vector<int> sin{s == 0 ? h : 5 * h};
+        std::vector<int> sout{h};
+        for (int i = 0; i < b; ++i) {
+          sin.insert(sin.end(), {kLinearPerStage * kConvK * kConvDim, kLinearPerStage * kRecElems});
+          sout.push_back(kLinearPerStage * kConvK * kConvDim);
+        }
+        if (merged_pre) {
+          sin.insert(sin.end(), {b * kRopeDim, b * kRopeDim});
+          sout.insert(sout.end(), pre_out.begin(), pre_out.end());
+        } else {
+          auto* pnet = find("minicpmv47_cb_L" + std::to_string(4 * s + 3) + "_pre" + suffix);
+          if (!batch_io(pnet, 0, {h, b * kRopeDim, b * kRopeDim}, pre_out)) seg_ok = false;
+          g.pre[s] = pnet;
+        }
+        if (!batch_io(snet, 0, sin, sout)) seg_ok = false;
+        g.seg[s] = snet;
+      }
+      if (seg_ok) {
+        g.tail = tail_net;
+        g.has_segments = true;
+      }
+
+      // Check legacy per-layer graphs (`cb_L{0..39}_b{b}` + `cb_L{4s+3}_pre_b{b}`)
+      bool per_ok = true;
+      std::vector<int> linear_in{h}, linear_out{h, b * kTopK};
+      for (int i = 0; i < b; ++i) {
+        linear_in.insert(linear_in.end(), {kConvK * kConvDim, kRecElems});
+        linear_out.push_back(kConvK * kConvDim);
+      }
+      for (int lid = 0; per_ok && lid < kNumLayers; ++lid) {
         std::string name = "minicpmv47_cb_L" + std::to_string(lid);
-        auto net = find(name + suffix);
+        auto* net = find(name + suffix);
         if (lid % 4 == 3) {
-          auto pre = find(name + "_pre" + suffix);
-          if (!batch_io(pre, 0, {h, b*kRopeDim, b*kRopeDim}, pre_out) ||
-              !batch_io(net, 0, {h, q, q}, {h, b*kTopK})) return false;
-          g.pre[lid/4] = pre;
+          auto* pre = find(name + "_pre" + suffix);
+          if (!batch_io(pre, 0, {h, b * kRopeDim, b * kRopeDim}, pre_out) ||
+              !batch_io(net, 0, {h, q, q}, {h, b * kTopK})) {
+            per_ok = false;
+          } else {
+            g.pre[lid / 4] = pre;
+          }
         } else if (!batch_io(net, 0, linear_in, linear_out)) {
-          return false;
+          per_ok = false;
         }
         g.mid[lid] = net;
       }
+      g.has_per_layer = per_ok;
+      if (!g.has_segments && !g.has_per_layer) return false;
+      max_batch = b;
     }
+    if (max_batch < 2) return false;
+
     auto map = [&](BatchBuffer& buf, size_t bytes, bool cached = true) {
       return alloc_mapped(&buf.mem, &buf.ptr, bytes, cached);
     };
-    if (!map(indices, kNumLayers*route_stride) ||
-        !map(masks, 4u*max_stage_win*2, false) ||
-        !alloc(&pad_conv, kConvK*kConvDim*2) || !alloc(&pad_next, kConvK*kConvDim*2) ||
-        !alloc(&pad_rec, kRecElems*2) || !alloc(&pad_k, kKvRowBytes) || !alloc(&pad_v, kKvRowBytes))
+    const size_t mb = size_t(max_batch);
+    if (!map(indices, kNumLayers * route_stride) ||
+        !map(masks, mb * size_t(max_stage_win) * 2u, false) ||
+        !alloc(&cb_seg_buf, 5u * mb * row_bytes) ||
+        !alloc(&pad_conv, kConvK * kConvDim * 2u) || !alloc(&pad_next, kConvK * kConvDim * 2u) ||
+        !alloc(&pad_rec, kRecElems * 2u) ||
+        !alloc(&pad_conv3, size_t(kLinearPerStage) * kConvK * kConvDim * 2u) ||
+        !alloc(&pad_next3, size_t(kLinearPerStage) * kConvK * kConvDim * 2u) ||
+        !alloc(&pad_rec3, size_t(kLinearPerStage) * kRecElems * 2u) ||
+        !alloc(&pad_k, kKvRowBytes) || !alloc(&pad_v, kKvRowBytes))
       return false;
     int zero = 0;
-    for (auto mem : {pad_conv, pad_rec})
+    for (auto mem : {pad_conv, pad_rec, pad_conv3, pad_rec3})
       if (bm_memset_device_ext(dev, &zero, 1, mem) != BM_SUCCESS) return false;
     return sync_dev();
   }
 
   bool batch_launch(const bm_net_info_t* net, int st, const bm_device_mem_t* src,
                     const bm_device_mem_t* dst) {
-    bm_tensor_t ins[9], outs[10];
+    bm_tensor_t ins[20], outs[20];
+    if (net->input_num > 20 || net->output_num > 20) return false;
     const auto& s = net->stages[st];
     for (int i = 0; i < net->input_num; ++i)
       ins[i] = make_t(src[i], net->input_dtypes[i], s.input_shapes[i]);
@@ -1566,10 +1088,9 @@ struct MiniCPMV47Engine {
     }
     double t = trace_batch ? now_us() : 0;
     if (!launch(net, ins, outs)) return false;
-    if (trace_batch) { submit_us += now_us()-t; ++submits; }
-    // Stay below the 16-entry hardware mailbox and bound the outstanding
-    // work on error. Diagnostic mode fences every graph independently.
-    if (++in_flight >= 8 || sync_batch) {
+    if (trace_batch) { submit_us += now_us() - t; ++submits; }
+    // Stay below the 16-entry hardware mailbox and bound outstanding work.
+    if (++in_flight >= 10 || sync_batch) {
       in_flight = 0;
       if (!sync_dev()) return false;
     }
@@ -1577,35 +1098,84 @@ struct MiniCPMV47Engine {
   }
 
   bool step_batch(const int32_t* ids, const int32_t* tokens, int n, int32_t* next) {
-    if (!batch_fa || failed || !ids || !tokens || !next || n < 2 || n > 4) return false;
-    const int b = n == 2 ? 2 : 4;
-    auto& g = graphs[b/2-1];
-    int st[4]{}, win[4]{};
-    SessionSlot* lanes[4]{};
+    if (!batch_fa || failed || !ids || !tokens || !next || n < 1 || n > max_batch) return false;
+    if (n == 1) {
+      if (ids[0] <= 0 || !slots.count(ids[0]) || tokens[0] < 0 || tokens[0] >= vocab_size) return false;
+      int nxt = 0;
+      if (!select_session(ids[0]) || !decode_one(tokens[0], nullptr, nullptr, true, &nxt, nullptr))
+        return false;
+      next[0] = nxt;
+      return true;
+    }
+    int b = 0;
+    for (int cand = n; cand <= max_batch; ++cand) {
+      if (cb[cand].lm && (cb[cand].has_segments || cb[cand].has_per_layer)) {
+        b = cand;
+        break;
+      }
+    }
+    if (b < 2) return false;
+    auto& g = cb[b];
+    const char* no_seg_env = std::getenv("CV_MC47_NO_SEGMENTS");
+    const bool use_segments = g.has_segments && !(no_seg_env && std::strcmp(no_seg_env, "1") == 0);
+    if (!use_segments && !g.has_per_layer) return false;
+
     for (int i = 0; i < n; ++i) {
       if (ids[i] <= 0 || !slots.count(ids[i]) || tokens[i] < 0 || tokens[i] >= vocab_size) return false;
       for (int j = 0; j < i; ++j) if (ids[j] == ids[i]) return false;
     }
+
+    int orig_st[kMaxBatch]{}, orig_win[kMaxBatch]{};
+    int order[kMaxBatch]{};
     for (int i = 0; i < n; ++i) {
+      order[i] = i;
       if (!select_session(ids[i]) || length >= capacity) return false;
-      st[i] = pick_decode_stage(0, length + 1);
-      if (st[i] < 0) return false;
-      win[i] = stage_wins[0][st[i]];
-      if (!ensure_kv_capacity_and_zero(win[i])) return false;
-      embed.lookup_bf16(tokens[i], static_cast<uint16_t*>(pf_x_vaddr[0])+i*kHidden);
-      mrope.compute_1d(max_pos+1, static_cast<uint16_t*>(pf_cos_vaddr)+i*kRopeDim,
-                        static_cast<uint16_t*>(pf_sin_vaddr)+i*kRopeDim);
-      auto mask = masks.data() + i*max_stage_win;
-      std::fill_n(mask, length+1, 0);
-      std::fill(mask+length+1, mask+win[i], f32_to_bf16(-10000.f));
-      lanes[i] = slots.at(ids[i]).get();
+      orig_st[i] = pick_decode_stage(0, length + 1);
+      if (orig_st[i] < 0) return false;
+      orig_win[i] = stage_wins[0][size_t(orig_st[i])];
+      if (!ensure_kv_capacity_and_zero(orig_win[i])) return false;
+    }
+    // Group lanes with identical decode windows contiguously so packed `cb_fa_b{k}`
+    // runs zero-copy even for alternating/heterogeneous contexts.
+    std::stable_sort(order, order + n, [&](int a, int c) { return orig_win[a] < orig_win[c]; });
+
+    int st[kMaxBatch]{}, win[kMaxBatch]{};
+    SessionSlot* lanes[kMaxBatch]{};
+    for (int i = 0; i < n; ++i) {
+      const int oi = order[i];
+      st[i] = orig_st[oi];
+      win[i] = orig_win[oi];
+      if (!select_session(ids[oi])) return false;
+      embed.lookup_bf16(tokens[oi], static_cast<uint16_t*>(pf_x_vaddr[0]) + size_t(i) * kHidden);
+      mrope.compute_1d(max_pos + 1, static_cast<uint16_t*>(pf_cos_vaddr) + size_t(i) * kRopeDim,
+                       static_cast<uint16_t*>(pf_sin_vaddr) + size_t(i) * kRopeDim);
+      lanes[i] = slots.at(ids[oi]).get();
     }
     // Return all active slots to the table before taking any ION views.
     if (!select_session(0)) return false;
+
+    bool has_packed_fa[kMaxBatch + 1]{};
+    const char* no_pfa = std::getenv("CV_MC47_NO_PACKED_FA");
+    const bool allow_pfa = !(no_pfa && std::strcmp(no_pfa, "1") == 0);
+    for (int k = 2; k <= kMaxBatch; ++k) has_packed_fa[k] = allow_pfa && (cb_fa[k] != nullptr);
+    const auto fa_groups = cv84x6::mc47::pack_cb_window_groups(st, win, n, has_packed_fa, kMaxBatch);
+
+    // Fill masks contiguously per FA window group so packed `cb_fa_b{g}` reads [1, g, 1, w] zero-copy.
+    const uint16_t bf_neg = f32_to_bf16(-10000.0f);
+    for (const auto& grp : fa_groups) {
+      uint16_t* base_m = masks.data() + size_t(grp.start) * size_t(max_stage_win);
+      for (int k = 0; k < grp.count; ++k) {
+        const auto* sl = lanes[grp.start + k];
+        uint16_t* row = base_m + size_t(k) * size_t(grp.win);
+        std::fill_n(row, sl->length + 1, uint16_t(0));
+        std::fill(row + sl->length + 1, row + grp.win, bf_neg);
+      }
+    }
     if (n < b) {
-      std::memset(static_cast<uint16_t*>(pf_x_vaddr[0])+n*kHidden, 0, row_bytes);
+      const size_t pad_cnt = size_t(b - n);
+      std::memset(static_cast<uint16_t*>(pf_x_vaddr[0]) + size_t(n) * kHidden, 0, pad_cnt * row_bytes);
       for (void* ptr : {pf_cos_vaddr, pf_sin_vaddr})
-        std::memset(static_cast<uint16_t*>(ptr)+n*kRopeDim, 0, kRopeDim*2);
+        std::memset(static_cast<uint16_t*>(ptr) + size_t(n) * kRopeDim, 0, pad_cnt * kRopeDim * 2u);
     }
     cpu_dsb_sy();
     submit_us = gdn_us = attn_us = fa_us = 0;
@@ -1613,223 +1183,192 @@ struct MiniCPMV47Engine {
     sync_batch = std::getenv("CV_MC47_BATCH_SYNC") != nullptr;
     trace_batch = std::getenv("CV_MC47_BATCH_PROFILE") != nullptr;
     const double begin = now_us();
-    for (int lid = 0; lid < kNumLayers; ++lid) {
-      const double start = trace_batch ? now_us() : 0;
-      int s = lid / 4;
-      bm_device_mem_t inputs[9] = {view_mem(pf_x_buf[lid%2], 0, b*row_bytes)};
-      bm_device_mem_t outputs[6] = {view_mem(pf_x_buf[1-lid%2], 0, b*row_bytes),
-                                     view_mem(indices.mem, lid*route_stride, b*kTopK*2)};
-      if (lid%4 == 3) {
-        bm_device_mem_t pre_in[] = {inputs[0], view_mem(pf_cos_buf, 0, b*kRopeDim*2),
-                                    view_mem(pf_sin_buf, 0, b*kRopeDim*2)};
-        bm_device_mem_t pre_out[10] = {view_mem(pf_q_buf, 0, b*kQDim*2),
-                                       view_mem(pf_gate_buf, 0, b*kQDim*2)};
-        for (int i = 0; i < b; ++i) {
-          auto sl = lanes[i];
-          pre_out[2+2*i] = sl ? view_mem(sl->hk_buf[s], sl->length*kKvRowBytes, kKvRowBytes) : pad_k;
-          pre_out[3+2*i] = sl ? view_mem(sl->hv_buf[s], sl->length*kKvRowBytes, kKvRowBytes) : pad_v;
-        }
-        if (!batch_launch(g.pre[s], 0, pre_in, pre_out)) return false;
-        if (trace_batch && !sync_dev()) return false;
-        const double fa_start = trace_batch ? now_us() : 0;
-        for (int i = 0; i < n; ++i) {
-          auto sl = lanes[i];
-          bm_device_mem_t fa_in[] = {view_mem(pf_q_buf, i*kQDim*2, kQDim*2),
-                                     view_mem(sl->hk_buf[s], 0, win[i]*kKvRowBytes),
-                                     view_mem(sl->hv_buf[s], 0, win[i]*kKvRowBytes),
-                                     view_mem(masks.mem, i*max_stage_win*2, win[i]*2)};
-          auto dst = view_mem(pf_fa_out_buf, i*kQDim*2, kQDim*2);
-          if (!batch_launch(batch_fa, st[i], fa_in, &dst)) return false;
-        }
-        if (trace_batch) {
-          if (!sync_dev()) return false;
-          fa_us += now_us()-fa_start;
-        }
-        inputs[1] = view_mem(pf_fa_out_buf, 0, b*kQDim*2);
-        inputs[2] = pre_out[1];
-      } else {
-        int l = 3*s+lid%4;
-        for (int i = 0; i < b; ++i) {
-          auto sl = lanes[i];
-          inputs[1+2*i] = sl ? sl->conv_buf[sl->conv_bank][l] : pad_conv;
-          inputs[2+2*i] = sl ? sl->rec_buf[l] : pad_rec;
-          outputs[2+i] = sl ? sl->conv_buf[1-sl->conv_bank][l] : pad_next;
+
+    auto launch_stage_fa = [&](int s, bm_device_mem_t q_src, bm_device_mem_t fa_dst) -> bool {
+      if (trace_batch && !sync_dev()) return false;
+      const double fa_start = trace_batch ? now_us() : 0;
+      for (const auto& grp : fa_groups) {
+        if (grp.count >= 2 && cb_fa[grp.count]) {
+          bm_device_mem_t fin[2 + 2 * kMaxBatch];
+          fin[0] = view_mem(q_src, size_t(grp.start) * kQDim * 2u, size_t(grp.count) * kQDim * 2u);
+          fin[1] = view_mem(masks.mem, size_t(grp.start) * size_t(max_stage_win) * 2u,
+                            size_t(grp.count) * size_t(grp.win) * 2u);
+          for (int k = 0; k < grp.count; ++k) {
+            const auto* sl = lanes[grp.start + k];
+            fin[2 + 2 * k] = view_mem(sl->hk_buf[s], 0, size_t(grp.win) * kKvRowBytes);
+            fin[3 + 2 * k] = view_mem(sl->hv_buf[s], 0, size_t(grp.win) * kKvRowBytes);
+          }
+          auto fdst = view_mem(fa_dst, size_t(grp.start) * kQDim * 2u, size_t(grp.count) * kQDim * 2u);
+          if (!batch_launch(cb_fa[grp.count], grp.stage, fin, &fdst)) return false;
+        } else {
+          for (int k = 0; k < grp.count; ++k) {
+            const int idx_l = grp.start + k;
+            const auto* sl = lanes[idx_l];
+            bm_device_mem_t fin[4] = {
+                view_mem(q_src, size_t(idx_l) * kQDim * 2u, kQDim * 2u),
+                view_mem(sl->hk_buf[s], 0, size_t(grp.win) * kKvRowBytes),
+                view_mem(sl->hv_buf[s], 0, size_t(grp.win) * kKvRowBytes),
+                view_mem(masks.mem, (size_t(grp.start) * size_t(max_stage_win) + size_t(k) * size_t(grp.win)) * 2u,
+                         size_t(grp.win) * 2u),
+            };
+            auto fdst = view_mem(fa_dst, size_t(idx_l) * kQDim * 2u, kQDim * 2u);
+            if (!batch_launch(batch_fa, grp.stage, fin, &fdst)) return false;
+          }
         }
       }
-      if (!batch_launch(g.mid[lid], 0, inputs, outputs)) return false;
       if (trace_batch) {
         if (!sync_dev()) return false;
-        (lid%4 == 3 ? attn_us : gdn_us) += now_us()-start;
+        fa_us += now_us() - fa_start;
       }
+      return true;
+    };
+
+    bm_device_mem_t x_final{};
+    if (use_segments) {
+      const bool merged_pre = (b <= 4);
+      const size_t x_bytes = size_t(b) * row_bytes;
+      const size_t q_bytes = size_t(b) * kQDim * 2u;
+      const bm_device_mem_t seg_x = view_mem(cb_seg_buf, 0, x_bytes);
+      const bm_device_mem_t seg_fa = view_mem(cb_seg_buf, x_bytes, q_bytes);
+      const bm_device_mem_t seg_gate = view_mem(cb_seg_buf, x_bytes + q_bytes, q_bytes);
+      const bm_device_mem_t seg_packed = view_mem(cb_seg_buf, 0, 5u * x_bytes);
+      const bm_device_mem_t q_view = view_mem(pf_q_buf, 0, q_bytes);
+      const bm_device_mem_t cos_view = view_mem(pf_cos_buf, 0, size_t(b) * kRopeDim * 2u);
+      const bm_device_mem_t sin_view = view_mem(pf_sin_buf, 0, size_t(b) * kRopeDim * 2u);
+
+      for (int s = 0; s < kNumStages; ++s) {
+        bm_device_mem_t sins[20], souts[20];
+        int ni = 0, no = 0;
+        sins[ni++] = (s == 0) ? view_mem(pf_x_buf[0], 0, x_bytes) : seg_packed;
+        for (int i = 0; i < b; ++i) {
+          const auto* sl = lanes[i];
+          sins[ni++] = sl ? sl->conv_stage_buf[sl->conv_bank][s] : pad_conv3;
+          sins[ni++] = sl ? sl->rec_stage_buf[s] : pad_rec3;
+        }
+        if (merged_pre) {
+          sins[ni++] = cos_view;
+          sins[ni++] = sin_view;
+        }
+        souts[no++] = seg_x;
+        for (int i = 0; i < b; ++i) {
+          const auto* sl = lanes[i];
+          souts[no++] = sl ? sl->conv_stage_buf[1 - sl->conv_bank][s] : pad_next3;
+        }
+        if (merged_pre) {
+          souts[no++] = q_view;
+          souts[no++] = seg_gate;
+          for (int i = 0; i < b; ++i) {
+            const auto* sl = lanes[i];
+            souts[no++] = sl ? view_mem(sl->hk_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_k;
+            souts[no++] = sl ? view_mem(sl->hv_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_v;
+          }
+        }
+        if (!batch_launch(g.seg[s], 0, sins, souts)) return false;
+
+        if (!merged_pre) {
+          bm_device_mem_t pin[3] = {seg_x, cos_view, sin_view};
+          bm_device_mem_t pout[2 + 2 * kMaxBatch];
+          pout[0] = q_view;
+          pout[1] = seg_gate;
+          for (int i = 0; i < b; ++i) {
+            const auto* sl = lanes[i];
+            pout[2 + 2 * i] = sl ? view_mem(sl->hk_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_k;
+            pout[3 + 2 * i] = sl ? view_mem(sl->hv_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_v;
+          }
+          if (!batch_launch(g.pre[s], 0, pin, pout)) return false;
+        }
+        if (!launch_stage_fa(s, q_view, seg_fa)) return false;
+      }
+
+      // Tail L39 post-FA
+      bm_device_mem_t tins[3] = {seg_x, seg_fa, seg_gate};
+      bm_device_mem_t touts[2] = {
+          view_mem(pf_x_buf[1], 0, x_bytes),
+          view_mem(indices.mem, 39u * route_stride, size_t(b) * kTopK * 2u),
+      };
+      if (!batch_launch(g.tail, 0, tins, touts)) return false;
+      x_final = touts[0];
+    } else {
+      for (int lid = 0; lid < kNumLayers; ++lid) {
+        const double start = trace_batch ? now_us() : 0;
+        int s = lid / 4;
+        bm_device_mem_t inputs[20] = {view_mem(pf_x_buf[lid % 2], 0, size_t(b) * row_bytes)};
+        bm_device_mem_t outputs[20] = {
+            view_mem(pf_x_buf[1 - lid % 2], 0, size_t(b) * row_bytes),
+            view_mem(indices.mem, size_t(lid) * route_stride, size_t(b) * kTopK * 2u),
+        };
+        if (lid % 4 == 3) {
+          bm_device_mem_t pre_in[] = {inputs[0], view_mem(pf_cos_buf, 0, size_t(b) * kRopeDim * 2u),
+                                      view_mem(pf_sin_buf, 0, size_t(b) * kRopeDim * 2u)};
+          bm_device_mem_t pre_out[2 + 2 * kMaxBatch];
+          pre_out[0] = view_mem(pf_q_buf, 0, size_t(b) * kQDim * 2u);
+          pre_out[1] = view_mem(pf_gate_buf, 0, size_t(b) * kQDim * 2u);
+          for (int i = 0; i < b; ++i) {
+            auto* sl = lanes[i];
+            pre_out[2 + 2 * i] = sl ? view_mem(sl->hk_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_k;
+            pre_out[3 + 2 * i] = sl ? view_mem(sl->hv_buf[s], size_t(sl->length) * kKvRowBytes, kKvRowBytes) : pad_v;
+          }
+          if (!batch_launch(g.pre[s], 0, pre_in, pre_out)) return false;
+          if (!launch_stage_fa(s, pre_out[0], view_mem(pf_fa_out_buf, 0, size_t(b) * kQDim * 2u))) return false;
+          inputs[1] = view_mem(pf_fa_out_buf, 0, size_t(b) * kQDim * 2u);
+          inputs[2] = pre_out[1];
+        } else {
+          int l = 3 * s + lid % 4;
+          for (int i = 0; i < b; ++i) {
+            auto* sl = lanes[i];
+            inputs[1 + 2 * i] = sl ? sl->conv_buf[sl->conv_bank][l] : pad_conv;
+            inputs[2 + 2 * i] = sl ? sl->rec_buf[l] : pad_rec;
+            outputs[2 + i] = sl ? sl->conv_buf[1 - sl->conv_bank][l] : pad_next;
+          }
+        }
+        if (!batch_launch(g.mid[lid], 0, inputs, outputs)) return false;
+        if (trace_batch) {
+          if (!sync_dev()) return false;
+          (lid % 4 == 3 ? attn_us : gdn_us) += now_us() - start;
+        }
+      }
+      x_final = view_mem(pf_x_buf[0], 0, size_t(b) * row_bytes);
     }
+
     const double lm_start = now_us();
-    bm_device_mem_t lm_out[] = {lm_out_buf[0], lm_out_buf[1], lm_out_buf[2], lm_out_buf[3],
-                                lm_am_val_dev, lm_am_idx_dev};
-    auto hidden = view_mem(pf_x_buf[0], 0, b*row_bytes);
-    if (!batch_launch(g.lm, 0, &hidden, lm_out) || !sync_dev()) return false;
-    float values[16];
-    int32_t idx[16];
-    if (!read_cached(lm_am_val_dev, lm_am_val_vaddr, values, n*16) ||
-        !read_cached(lm_am_idx_dev, lm_am_idx_vaddr, idx, n*16)) return false;
+    const size_t lm_chunk_b = size_t(b) * size_t(lm_chunk) * 2u;
+    bm_device_mem_t lm_out[cv84x6::kMaxCores + 2];
+    for (int j = 0; j < shards; ++j) lm_out[j] = view_mem(lm_out_buf[j], 0, lm_chunk_b);
+    lm_out[shards] = view_mem(lm_am_val_dev, 0, winner_bytes(b));
+    lm_out[shards + 1] = view_mem(lm_am_idx_dev, 0, winner_bytes(b));
+    if (!batch_launch(g.lm, 0, &x_final, lm_out) || !sync_dev()) return false;
+    float values[kMaxBatch * cv84x6::kMaxCores]{};
+    int32_t idx[kMaxBatch * cv84x6::kMaxCores]{};
+    if (!read_cached(lm_am_val_dev, lm_am_val_vaddr, values, winner_bytes(n)) ||
+        !read_cached(lm_am_idx_dev, lm_am_idx_vaddr, idx, winner_bytes(n))) return false;
     for (int i = 0; i < n; ++i) {
-      int off = i*kLmChunks;
-      int best = std::max_element(values+off, values+off+kLmChunks)-values;
-      next[i] = (best-off)*lm_chunk + idx[best];
-      if (next[i] < 0 || next[i] >= vocab_size) return false;
-      auto sl = lanes[i];
+      int tok = winner(values, idx, i);
+      if (tok < 0 || tok >= vocab_size) return false;
+      next[order[i]] = tok;
+      auto* sl = lanes[i];
       ++sl->length;
       ++sl->max_pos;
       sl->conv_bank ^= 1;
     }
     if (trace_batch) {
       double end = now_us();
-      if (bm_mem_invalidate_partial_device_mem(dev, &indices.mem, 0, kNumLayers*route_stride) != BM_SUCCESS)
-        return false;
-      for (int l = 0; l < kNumLayers; ++l) {
-        bool seen[kNumExperts]{};
-        for (int i = 0; i < n*kTopK; ++i) {
-          float f = bf16_to_f32(indices.data()[l*(route_stride/2)+i]);
-          if (!(f >= 0 && f < kNumExperts)) return false;
-          if (!seen[int(f)]) ++unique;
-          seen[int(f)] = true;
-        }
-      }
       std::fprintf(stderr, "MC47,%d,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
-                   n, unique, submits, gdn_us, attn_us-fa_us, fa_us, end-lm_start, submit_us, end-begin);
+                   n, unique, submits, gdn_us, attn_us - fa_us, fa_us, end - lm_start, submit_us, end - begin);
     }
     return true;
   }
 
-  // --- Batched 4-core static Prefill ---
-  struct PfChunk {
-    int valid_L = 0;
-    int pad_L = 0;
-  };
-
-  static double pf_chunk_cost_ms(int valid_L, int pad_L) {
-    const double act_exp = 256.0 * (1.0 - std::pow(248.0 / 256.0, double(valid_L)));
-    const double moe_ms = 4.3 * act_exp;
-    const double fixed_ms = 35.0;
-    const double non_moe_ms = 0.52 * double(pad_L);
-    const double pad_ov_ms = (pad_L > valid_L) ? 45.0 : 0.0;
-    return moe_ms + fixed_ms + non_moe_ms + pad_ov_ms;
+  // --- Batched static Prefill ---
+  std::vector<cv84x6::shifted::PfChunk> plan_pf_chunks(int total_count, int start_pos) const {
+    if (!has_batched_pf) return {};
+    const char* pad = std::getenv("CV_MC47_PF_PAD_SINGLE");
+    const bool can_pad = !pad || std::strcmp(pad, "0") != 0;
+    return cv84x6::shifted::plan_chunks(pf_lens, total_count, start_pos, can_pad,
+        [&](int pos, int valid, int padded) {
+          return pos + valid <= capacity && can_tile_causal_fa(valid, padded, pos + valid);
+        });
   }
 
-  std::vector<PfChunk> plan_pf_chunks(int total_count, int start_pos) const {
-    std::vector<PfChunk> plan;
-    if (!has_batched_pf || pf_lens.empty() || total_count < pf_lens.front()) return plan;
-
-    const char* pad_env = std::getenv("CV_MC47_PF_PAD_SINGLE");
-    const bool can_pad = !(pad_env && std::strcmp(pad_env, "0") == 0);
-
-    const int min_L = pf_lens.front();
-    const int max_L = pf_lens.back();
-
-    auto chunk_feasible = [&](int cur_pos, int valid_L, int pad_L) -> bool {
-      if (cur_pos + valid_L > capacity) return false;
-      return can_tile_causal_fa(valid_L, pad_L, cur_pos + valid_L);
-    };
-
-    // 1) Peel full max_L exact chunks (zero padding waste)
-    int cur_pos = start_pos;
-    int rem = total_count;
-    while (rem >= max_L && chunk_feasible(cur_pos, max_L, max_L)) {
-      plan.push_back(PfChunk{max_L, max_L});
-      cur_pos += max_L;
-      rem -= max_L;
-    }
-
-    const int aligned = (rem / min_L) * min_L;
-    if (aligned < min_L) return plan;
-
-    if (!can_pad) {
-      while (rem >= min_L) {
-        int chosen = 0;
-        for (auto it = pf_lens.rbegin(); it != pf_lens.rend(); ++it) {
-          if (*it <= rem && chunk_feasible(cur_pos, *it, *it)) {
-            chosen = *it;
-            break;
-          }
-        }
-        if (chosen == 0) break;
-        plan.push_back(PfChunk{chosen, chosen});
-        cur_pos += chosen;
-        rem -= chosen;
-      }
-      return plan;
-    }
-
-    // 2) Optimal 1D DP over remaining aligned prefix (< max_L)
-    const int n_states = aligned / min_L;
-    constexpr double kInf = 1e18;
-    constexpr double kPadMarginMs = 60.0;
-    std::vector<double> dp(size_t(n_states + 1), kInf);
-    std::vector<PfChunk> choice(size_t(n_states + 1), PfChunk{0, 0});
-    dp[0] = 0.0;
-
-    for (int s = 1; s <= n_states; ++s) {
-      const int r = s * min_L;
-      const int pos_for_r = cur_pos + (aligned - r);
-      for (auto it = pf_lens.rbegin(); it != pf_lens.rend(); ++it) {
-        const int L = *it;
-        if (L > r || (L % min_L) != 0) continue;
-        const int prev_s = s - (L / min_L);
-        if (dp[size_t(prev_s)] >= kInf * 0.5) continue;
-        if (!chunk_feasible(pos_for_r, L, L)) continue;
-        const double cost = pf_chunk_cost_ms(L, L) + dp[size_t(prev_s)];
-        if (cost < dp[size_t(s)]) {
-          dp[size_t(s)] = cost;
-          choice[size_t(s)] = PfChunk{L, L};
-        }
-      }
-      if (r >= 4) {
-        int pad_L = 0;
-        for (int L : pf_lens) {
-          if (L > r) {
-            pad_L = L;
-            break;
-          }
-        }
-        if (pad_L > r && chunk_feasible(pos_for_r, r, pad_L)) {
-          const double cost = pf_chunk_cost_ms(r, pad_L);
-          if (cost + kPadMarginMs < dp[size_t(s)]) {
-            dp[size_t(s)] = cost;
-            choice[size_t(s)] = PfChunk{r, pad_L};
-          }
-        }
-      }
-    }
-
-    if (dp[size_t(n_states)] >= kInf * 0.5) {
-      // Fallback greedy
-      int r = aligned;
-      while (r >= min_L) {
-        int chosen = 0;
-        for (auto it = pf_lens.rbegin(); it != pf_lens.rend(); ++it) {
-          if (*it <= r && chunk_feasible(cur_pos, *it, *it)) {
-            chosen = *it;
-            break;
-          }
-        }
-        if (chosen == 0) break;
-        plan.push_back(PfChunk{chosen, chosen});
-        cur_pos += chosen;
-        r -= chosen;
-      }
-      return plan;
-    }
-
-    int s = n_states;
-    while (s > 0) {
-      const PfChunk ch = choice[size_t(s)];
-      if (ch.valid_L <= 0) break;
-      plan.push_back(ch);
-      s -= ch.valid_L / min_L;
-    }
-    return plan;
-  }
-
-  // 18-IO 4x/2x/1x MoE wave pipeline + weight-free pf_res_add
   bool launch_pf_moe_and_add(int lid, int pf_st, int pad_L, int valid_L,
                              bm_device_mem_t res_shared, bm_device_mem_t res_out) {
     const int L = pad_L;
@@ -1851,33 +1390,12 @@ struct MiniCPMV47Engine {
       return false;
     }
 
-    const size_t total_hits = size_t(vL) * kTopK;
-    const uint16_t* mm_host = static_cast<const uint16_t*>(pf_mm_vaddr);
-
-    struct ExpSlice {
-      int exp = 0;
-      int hit_off = 0;
-      int valid_rows = 0;
-      int slot_off = 0;
-    };
-    struct ExpJob {
-      int count = 1;
-      int st_idx = 0;
-      int M = 0;
-      ExpSlice sl[4]{};
-    };
-    struct Wave {
-      std::vector<ExpJob> jobs;
-      std::vector<ExpSlice> slices;
-      int used_rows = 0;
-      int valid_rows = 0;
-      int tpu_gather_st = -1;
-      int tpu_gather_R = 0;
-    };
+    using cv84x6::mc47::ExpJob;
+    using cv84x6::mc47::ExpSlice;
+    using Wave = cv84x6::mc47::ExpertWave;
     std::vector<Wave> waves;
     std::vector<ExpJob> jobs;
-    int* hit_tok = nullptr;
-    float* hit_w = nullptr;
+    const int* hit_tok = nullptr;
 
     const bool tpu_rg_avail =
         (pf_row_gather_net != nullptr && !pf_row_gather_lens.empty() &&
@@ -1889,71 +1407,9 @@ struct MiniCPMV47Engine {
         tpu_rg_avail ? std::min(exp_bank_rows, pf_row_gather_lens.back()) : exp_bank_rows;
 
     auto run_plan = [&]() -> bool {
-      const int32_t* idx_host = nullptr;
-      if (idx_is_i32) {
-        idx_host = static_cast<const int32_t*>(pf_tk_idx_vaddr);
-      } else {
-        if (pf_moe_idx_host.size() < total_hits) pf_moe_idx_host.resize(total_hits);
-        int32_t* dst_i = pf_moe_idx_host.data();
-        if (idx_is_f32) {
-          const float* p = static_cast<const float*>(pf_tk_idx_vaddr);
-          for (size_t i = 0; i < total_hits; ++i) dst_i[i] = static_cast<int32_t>(std::lround(p[i]));
-        } else {
-          const uint16_t* p = static_cast<const uint16_t*>(pf_tk_idx_vaddr);
-          for (size_t i = 0; i < total_hits; ++i) dst_i[i] = static_cast<int32_t>(std::lround(bf16_to_f32(p[i])));
-        }
-        idx_host = dst_i;
-      }
-      const float* w_host = nullptr;
-      if (w_is_f32) {
-        w_host = static_cast<const float*>(pf_tk_w_vaddr);
-      } else {
-        if (pf_moe_w_host.size() < total_hits) pf_moe_w_host.resize(total_hits);
-        float* dst_w = pf_moe_w_host.data();
-        const uint16_t* wp = static_cast<const uint16_t*>(pf_tk_w_vaddr);
-        for (size_t i = 0; i < total_hits; ++i) dst_w[i] = bf16_to_f32(wp[i]);
-        w_host = dst_w;
-      }
-
-      if (pf_moe_tok_total.size() < size_t(vL)) pf_moe_tok_total.resize(size_t(vL), 0);
-      if (pf_moe_tok_seen.size() < size_t(vL)) pf_moe_tok_seen.resize(size_t(vL), 0);
-      std::memset(pf_moe_tok_total.data(), 0, size_t(vL));
-      std::memset(pf_moe_tok_seen.data(), 0, size_t(vL));
-
-      int exp_cnt[kNumExperts]{};
-      for (int t = 0; t < vL; ++t) {
-        uint8_t tc = 0;
-        const size_t base = size_t(t) * kTopK;
-        for (int k = 0; k < kTopK; ++k) {
-          const int e = idx_host[base + size_t(k)];
-          if (e >= 0 && e < kNumExperts) {
-            ++exp_cnt[e];
-            ++tc;
-          }
-        }
-        pf_moe_tok_total[size_t(t)] = tc;
-      }
-      int exp_off[kNumExperts + 1]{};
-      for (int e = 0; e < kNumExperts; ++e) exp_off[e + 1] = exp_off[e] + exp_cnt[e];
-      const size_t n_valid_hits = static_cast<size_t>(exp_off[kNumExperts]);
-      if (pf_moe_hit_tok.size() < n_valid_hits) pf_moe_hit_tok.resize(n_valid_hits);
-      if (pf_moe_hit_w.size() < n_valid_hits) pf_moe_hit_w.resize(n_valid_hits);
-      hit_tok = pf_moe_hit_tok.data();
-      hit_w = pf_moe_hit_w.data();
-      int cursor[kNumExperts];
-      std::memcpy(cursor, exp_off, sizeof(cursor));
-      for (int t = 0; t < vL; ++t) {
-        for (int k = 0; k < kTopK; ++k) {
-          const size_t i = size_t(t) * kTopK + size_t(k);
-          const int e = idx_host[i];
-          if (e >= 0 && e < kNumExperts) {
-            const int p = cursor[e]++;
-            hit_tok[size_t(p)] = t;
-            hit_w[size_t(p)] = w_host[i];
-          }
-        }
-      }
-
+      hit_tok = routing.group(vL, pf_tk_idx_vaddr, pf_tk_w_vaddr, idx_is_i32, idx_is_f32, w_is_f32);
+      const auto& exp_cnt = routing.count;
+      const auto& exp_off = routing.offset;
       const int n_stages = static_cast<int>(pf_exp_lens.size());
       std::vector<std::vector<ExpSlice>> buckets(static_cast<size_t>(n_stages));
       for (int e = 0; e < kNumExperts; ++e) {
@@ -1962,61 +1418,67 @@ struct MiniCPMV47Engine {
         int pos = 0;
         while (pos < c) {
           const int chunk = std::min(c - pos, pf_exp_max_len);
-          const int st = pick_pf_exp_stage(chunk);
-          if (st < 0) return false;
-          buckets[size_t(st)].push_back(ExpSlice{e, exp_off[e] + pos, chunk, 0});
+          const int st = cv84x6::mc47::expert_stage(pf_exp_lens, chunk, /*group=*/exp_mlp_direct_coeff);
+          const int st_fb = (st >= 0) ? st : pick_pf_exp_stage(chunk);
+          if (st_fb < 0) return false;
+          buckets[size_t(st_fb)].push_back(ExpSlice{e, exp_off[e] + pos, chunk, 0, 0});
           pos += chunk;
         }
       }
 
       jobs.reserve(kNumExperts);
-      for (int st = n_stages - 1; st >= 0; --st) {
-        const auto& bvec = buckets[size_t(st)];
-        if (bvec.empty()) continue;
-        const int M = pf_exp_lens[size_t(st)];
-        const int st4 = (pf_expert_mlp_4x_net && exp_mlp_packed_scales) ? pick_pf_exp_4x_stage(M) : -1;
-        const int st2 = pf_expert_mlp_2x_net ? pick_pf_exp_2x_stage(M) : -1;
-        size_t i = 0;
-        if (st4 >= 0) {
-          for (; i + 3 < bvec.size(); i += 4) {
-            ExpJob jb{};
-            jb.count = 4;
-            jb.st_idx = st4;
-            jb.M = M;
-            for (int k = 0; k < 4; ++k) jb.sl[k] = bvec[i + size_t(k)];
-            jobs.push_back(jb);
-          }
+      if (exp_mlp_direct_coeff) {
+        std::vector<ExpSlice> ordered;
+        ordered.reserve(kNumExperts);
+        for (int st = n_stages - 1; st >= 0; --st) {
+          const auto& bvec = buckets[size_t(st)];
+          ordered.insert(ordered.end(), bvec.begin(), bvec.end());
         }
-        if (st2 >= 0) {
-          for (; i + 1 < bvec.size(); i += 2) {
+        if (!ordered.empty()) {
+          jobs = cv84x6::mc47::expert_jobs(ordered, pf_exp_stages, expert_index);
+          if (jobs.empty()) return false;
+        }
+      } else {
+        for (int st = n_stages - 1; st >= 0; --st) {
+          const auto& bvec = buckets[size_t(st)];
+          if (bvec.empty()) continue;
+          const int M = pf_exp_lens[size_t(st)];
+          const int st4 = (pf_expert_mlp_4x_net && exp_mlp_packed_scales) ? pick_pf_exp_4x_stage(M) : -1;
+          const int st2 = pf_expert_mlp_2x_net ? pick_pf_exp_2x_stage(M) : -1;
+          size_t i = 0;
+          if (st4 >= 0) {
+            for (; i + 3 < bvec.size(); i += 4) {
+              ExpJob jb{};
+              jb.count = 4;
+              jb.st_idx = st4;
+              jb.M = M;
+              for (int k = 0; k < 4; ++k) jb.sl[k] = bvec[i + size_t(k)];
+              jobs.push_back(jb);
+            }
+          }
+          if (st2 >= 0) {
+            for (; i + 1 < bvec.size(); i += 2) {
+              ExpJob jb{};
+              jb.count = 2;
+              jb.st_idx = st2;
+              jb.M = M;
+              jb.sl[0] = bvec[i];
+              jb.sl[1] = bvec[i + 1];
+              jobs.push_back(jb);
+            }
+          }
+          for (; i < bvec.size(); ++i) {
             ExpJob jb{};
-            jb.count = 2;
-            jb.st_idx = st2;
+            jb.count = 1;
+            jb.st_idx = st;
             jb.M = M;
             jb.sl[0] = bvec[i];
-            jb.sl[1] = bvec[i + 1];
             jobs.push_back(jb);
           }
-        }
-        for (; i < bvec.size(); ++i) {
-          ExpJob jb{};
-          jb.count = 1;
-          jb.st_idx = st;
-          jb.M = M;
-          jb.sl[0] = bvec[i];
-          jobs.push_back(jb);
         }
       }
 
-      auto append_job = [](Wave& wv, ExpJob jb) {
-        for (int k = 0; k < jb.count; ++k) {
-          jb.sl[k].slot_off = wv.used_rows;
-          wv.used_rows += jb.M;
-          wv.valid_rows += jb.sl[k].valid_rows;
-          wv.slices.push_back(jb.sl[k]);
-        }
-        wv.jobs.push_back(jb);
-      };
+      auto append_job = [](Wave& wv, ExpJob jb) { wv.append(jb); };
 
       constexpr int kMaxWaveJobs = 96;
       if (!jobs.empty()) {
@@ -2061,6 +1523,8 @@ struct MiniCPMV47Engine {
 
         for (size_t wi = 0; wi < waves.size(); ++wi) {
           const bool want_tpu_rg = use_tpu_gath_all || (use_tpu_gath_w0 && wi == 0);
+          const int wave_cap = want_tpu_rg ? rg_max_rows : exp_bank_rows;
+          if (exp_mlp_direct_coeff) waves[wi].repack(pf_exp_stages, wave_cap, expert_index);
           if (want_tpu_rg && waves[wi].used_rows <= rg_max_rows) {
             const int st = pick_pf_row_gather_stage(waves[wi].used_rows);
             if (st >= 0 && pf_row_gather_lens[size_t(st)] <= exp_bank_rows) {
@@ -2070,17 +1534,6 @@ struct MiniCPMV47Engine {
           }
         }
       }
-      return true;
-    };
-
-    bool mm_invalidated = false;
-    auto invalidate_mm_buf = [&]() -> bool {
-      if (mm_invalidated) return true;
-      if (bm_mem_invalidate_partial_device_mem(dev, &pf_mm_buf, 0,
-                                               static_cast<unsigned int>(mm_valid_bytes)) != BM_SUCCESS) {
-        return false;
-      }
-      mm_invalidated = true;
       return true;
     };
 
@@ -2096,289 +1549,26 @@ struct MiniCPMV47Engine {
       std::memset(dst_acc, 0, mm_valid_bytes);
       cpu_dsb_sy();
     } else {
-      constexpr size_t kGwStride = 512u * 1024u;
-      constexpr size_t kUwStride = 512u * 1024u;
-      constexpr size_t kDwStride = 2048u * 256u;
-      const auto& coeff = layer_exp_coeff[lid];
-      const uint64_t packed_s_base = ensure_packed_scales_for_layer(lid);
-      const uint64_t x_base[2] = {bm_mem_get_device_addr(pf_exp_x_buf[0]), bm_mem_get_device_addr(pf_exp_x_buf[1])};
-      const uint64_t y_base[2] = {bm_mem_get_device_addr(pf_exp_y_buf[0]), bm_mem_get_device_addr(pf_exp_y_buf[1])};
-
-      auto gather_wave = [&](const Wave& wv, int bank) -> bool {
-        if (wv.tpu_gather_st >= 0) {
-          int32_t* idx_dst = static_cast<int32_t*>(pf_row_gather_idx_vaddr[bank]);
-          std::memset(idx_dst, 0, size_t(wv.tpu_gather_R) * 4u);
-          for (const auto& sl : wv.slices) {
-            int32_t* d = idx_dst + sl.slot_off;
-            for (int r = 0; r < sl.valid_rows; ++r) d[r] = hit_tok[size_t(sl.hit_off + r)];
-          }
-          cpu_dsb_sy();
-          return true;
-        }
-        if (!mm_invalidated && !invalidate_mm_buf()) return false;
-        uint16_t* dst_base = static_cast<uint16_t*>(pf_exp_x_vaddr[bank]);
-        for (const auto& sl : wv.slices) {
-          uint16_t* dst = dst_base + size_t(sl.slot_off) * kHidden;
-          for (int r = 0; r < sl.valid_rows; ++r) {
-            const int tok = hit_tok[size_t(sl.hit_off + r)];
-            std::memcpy(dst + size_t(r) * kHidden, mm_host + size_t(tok) * kHidden, kHidden * 2u);
-          }
-        }
-        cpu_dsb_sy();
-        return true;
+      static_assert(kHidden == kExpertHidden && kNumExperts == 256);
+      auto submit = [&](const bm_net_info_t* net, const bm_tensor_t* in, bm_tensor_t* out) {
+        return launch(net, in, out);
       };
-
-      auto launch_wave_only = [&](const Wave& wv, int bank) -> bool {
-        if (wv.tpu_gather_st >= 0) {
-          const auto* gnet = pf_row_gather_net;
-          const auto& gst = gnet->stages[wv.tpu_gather_st];
-          const size_t src_b = size_t(gst.input_shapes[0].dims[0]) * kHidden * 2u;
-          const size_t dst_b = size_t(wv.tpu_gather_R) * kHidden * 2u;
-          bm_tensor_t gins[2] = {
-              make_t(view_mem(pf_mm_buf, 0, src_b), gnet->input_dtypes[0], gst.input_shapes[0]),
-              make_t(view_mem(pf_row_gather_idx_buf[bank], 0, size_t(wv.tpu_gather_R) * 4u),
-                     gnet->input_dtypes[1], gst.input_shapes[1]),
-          };
-          bm_tensor_t gout = make_t(view_mem(pf_exp_x_buf[bank], 0, dst_b),
-                                    gnet->output_dtypes[0], gst.output_shapes[0]);
-          if (!launch(gnet, gins, &gout)) return false;
-        }
-        for (const auto& job : wv.jobs) {
-          const auto* net = (job.count == 4) ? pf_expert_mlp_4x_net
-                            : ((job.count == 2) ? pf_expert_mlp_2x_net : pf_expert_mlp_net);
-          const auto& st = net->stages[job.st_idx];
-          const size_t tot_xyb = size_t(job.count) * size_t(job.M) * kHidden * 2u;
-          const size_t off_b = size_t(job.sl[0].slot_off) * kHidden * 2u;
-          bm_tensor_t ins[17];
-          ins[0] = make_t(bm_mem_from_device(x_base[bank] + off_b, tot_xyb),
-                          net->input_dtypes[0], st.input_shapes[0]);
-          for (int k = 0; k < job.count; ++k) {
-            const size_t e = size_t(job.sl[k].exp);
-            const int bi = 1 + k * 4;
-            ins[bi + 0] = make_t(bm_mem_from_device(coeff.gw + e * kGwStride, kGwStride),
-                                 net->input_dtypes[bi + 0], st.input_shapes[bi + 0]);
-            ins[bi + 1] = make_t(bm_mem_from_device(coeff.uw + e * kUwStride, kUwStride),
-                                 net->input_dtypes[bi + 1], st.input_shapes[bi + 1]);
-            ins[bi + 2] = make_t(bm_mem_from_device(coeff.dw + e * kDwStride, kDwStride),
-                                 net->input_dtypes[bi + 2], st.input_shapes[bi + 2]);
-            ins[bi + 3] = make_t(bm_mem_from_device(packed_s_base + e * kPackedScaleExpertBytes,
-                                                    kPackedScaleExpertBytes),
-                                 net->input_dtypes[bi + 3], st.input_shapes[bi + 3]);
-          }
-          bm_tensor_t out0 = make_t(bm_mem_from_device(y_base[bank] + off_b, tot_xyb),
-                                    net->output_dtypes[0], st.output_shapes[0]);
-          if (!launch(net, ins, &out0)) return false;
-        }
-        return true;
-      };
-
       auto reduce_wave = [&](const Wave& wv, int bank) -> bool {
         const size_t inv_bytes = size_t(wv.used_rows) * kHidden * 2u;
         if (bm_mem_invalidate_partial_device_mem(dev, &pf_exp_y_buf[bank], 0,
                                                  static_cast<unsigned int>(inv_bytes)) != BM_SUCCESS) {
           return false;
         }
-        const int total_r = wv.valid_rows;
-        if (total_r <= 0) return true;
-
-        if (pf_moe_wv_cnt.size() < size_t(vL)) pf_moe_wv_cnt.resize(size_t(vL), 0);
-        if (pf_moe_wv_off.size() < size_t(vL + 1)) pf_moe_wv_off.resize(size_t(vL + 1), 0);
-        if (pf_moe_wv_cursor.size() < size_t(vL)) pf_moe_wv_cursor.resize(size_t(vL), 0);
-        if (pf_moe_wv_slots.size() < size_t(total_r)) pf_moe_wv_slots.resize(size_t(total_r));
-        if (pf_moe_wv_weights.size() < size_t(total_r)) pf_moe_wv_weights.resize(size_t(total_r));
-        std::memset(pf_moe_wv_cnt.data(), 0, size_t(vL) * sizeof(int));
-
-        for (const auto& sl : wv.slices) {
-          for (int r = 0; r < sl.valid_rows; ++r) ++pf_moe_wv_cnt[size_t(hit_tok[size_t(sl.hit_off + r)])];
-        }
-        pf_moe_wv_active_toks.clear();
-        pf_moe_wv_active_toks.reserve(size_t(std::min(vL, total_r)));
-        int run_off = 0;
-        for (int t = 0; t < vL; ++t) {
-          pf_moe_wv_off[size_t(t)] = run_off;
-          pf_moe_wv_cursor[size_t(t)] = run_off;
-          const int c = pf_moe_wv_cnt[size_t(t)];
-          if (c > 0) {
-            pf_moe_wv_active_toks.push_back(t);
-            run_off += c;
-          }
-        }
-        pf_moe_wv_off[size_t(vL)] = run_off;
-
-        for (const auto& sl : wv.slices) {
-          for (int r = 0; r < sl.valid_rows; ++r) {
-            const int tok = hit_tok[size_t(sl.hit_off + r)];
-            const int pos_i = pf_moe_wv_cursor[size_t(tok)]++;
-            pf_moe_wv_slots[size_t(pos_i)] = sl.slot_off + r;
-            pf_moe_wv_weights[size_t(pos_i)] = hit_w[size_t(sl.hit_off + r)];
-          }
-        }
-
-        const uint16_t* src_base = static_cast<const uint16_t*>(pf_exp_y_vaddr[bank]);
-        const int n_act = static_cast<int>(pf_moe_wv_active_toks.size());
-        const int* act_toks = pf_moe_wv_active_toks.data();
-        const int* wv_off = pf_moe_wv_off.data();
-        const int* wv_slots = pf_moe_wv_slots.data();
-        const float* wv_w = pf_moe_wv_weights.data();
-        const uint8_t* tok_tot = pf_moe_tok_total.data();
-        uint8_t* tok_seen = pf_moe_tok_seen.data();
-
-        auto reduce_slice = [&](int a_lo, int a_hi) {
-          const uint16_t* r_ptrs[8];
-          float w_vals[8];
-          for (int ai = a_lo; ai < a_hi; ++ai) {
-            const int tok = act_toks[ai];
-            const int o0 = wv_off[tok];
-            const int o1 = wv_off[tok + 1];
-            const int cnt = o1 - o0;
-            const uint8_t prev_seen = tok_seen[tok];
-            const uint8_t next_seen = static_cast<uint8_t>(prev_seen + cnt);
-            tok_seen[tok] = next_seen;
-            const bool is_first = (prev_seen == 0);
-            const bool is_last = (next_seen >= tok_tot[tok]);
-            float* acc_row = acc_ptr + size_t(tok) * kHidden;
-            uint16_t* out_row = dst_acc + size_t(tok) * kHidden;
-
-            if (cnt <= 8) {
-              for (int k = 0; k < cnt; ++k) {
-                r_ptrs[k] = src_base + size_t(wv_slots[o0 + k]) * kHidden;
-                w_vals[k] = wv_w[o0 + k];
-              }
-#if defined(__aarch64__)
-              for (int h = 0; h < kHidden; h += 16) {
-                float32x4_t a0, a1, a2, a3;
-                int k = 0;
-                if (is_first) {
-                  const uint16_t* r0 = r_ptrs[0] + h;
-                  const float32x4_t vw0 = vdupq_n_f32(w_vals[0]);
-                  uint16x8_t b0 = vld1q_u16(r0);
-                  uint16x8_t b1 = vld1q_u16(r0 + 8);
-                  a0 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b0), 16)), vw0);
-                  a1 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b0), 16)), vw0);
-                  a2 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b1), 16)), vw0);
-                  a3 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b1), 16)), vw0);
-                  k = 1;
-                } else {
-                  const float* ap = acc_row + h;
-                  a0 = vld1q_f32(ap);
-                  a1 = vld1q_f32(ap + 4);
-                  a2 = vld1q_f32(ap + 8);
-                  a3 = vld1q_f32(ap + 12);
-                }
-                for (; k < cnt; ++k) {
-                  const uint16_t* rk = r_ptrs[k] + h;
-                  const float32x4_t vwk = vdupq_n_f32(w_vals[k]);
-                  uint16x8_t b0 = vld1q_u16(rk);
-                  uint16x8_t b1 = vld1q_u16(rk + 8);
-                  a0 = vmlaq_f32(a0, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b0), 16)), vwk);
-                  a1 = vmlaq_f32(a1, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b0), 16)), vwk);
-                  a2 = vmlaq_f32(a2, vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b1), 16)), vwk);
-                  a3 = vmlaq_f32(a3, vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(b1), 16)), vwk);
-                }
-                if (is_last) {
-                  uint16_t* op = out_row + h;
-                  vst1q_u16(op, vcombine_u16(cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a0),
-                                             cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a1)));
-                  vst1q_u16(op + 8, vcombine_u16(cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a2),
-                                                 cv84x6::q4cpu::f32x4_to_bf16x4_tpu(a3)));
-                } else {
-                  float* ap = acc_row + h;
-                  vst1q_f32(ap, a0);
-                  vst1q_f32(ap + 4, a1);
-                  vst1q_f32(ap + 8, a2);
-                  vst1q_f32(ap + 12, a3);
-                }
-              }
-#else
-              for (int h = 0; h < kHidden; ++h) {
-                float acc = is_first ? (bf16_to_f32(r_ptrs[0][h]) * w_vals[0]) : acc_row[h];
-                for (int k = is_first ? 1 : 0; k < cnt; ++k) {
-                  acc += bf16_to_f32(r_ptrs[k][h]) * w_vals[k];
-                }
-                if (is_last) out_row[h] = f32_to_bf16(acc);
-                else acc_row[h] = acc;
-              }
-#endif
-            } else {
-              for (int h = 0; h < kHidden; ++h) {
-                float acc = is_first ? 0.0f : acc_row[h];
-                for (int k_idx = o0; k_idx < o1; ++k_idx) {
-                  acc += bf16_to_f32(src_base[size_t(wv_slots[k_idx]) * kHidden + h]) * wv_w[k_idx];
-                }
-                if (is_last) out_row[h] = f32_to_bf16(acc);
-                else acc_row[h] = acc;
-              }
-            }
-          }
-        };
-
-        if (n_act >= 32 && cpu_nt > 1) {
-          pool.run_n(cpu_nt, [&](int tid, int nt) {
-            reduce_slice((n_act * tid) / nt, (n_act * (tid + 1)) / nt);
-          });
-        } else {
-          reduce_slice(0, n_act);
-        }
-        return true;
+        return routing.reduce<kHidden>(wv, vL,
+            static_cast<const uint16_t*>(pf_exp_y_vaddr[bank]), acc_ptr, dst_acc, pool, cpu_nt);
       };
 
-      bool in_flight = false;
-      struct LaunchGuard {
-        MoeLaunchWorker* w;
-        bool* flag;
-        ~LaunchGuard() {
-          if (w && flag && *flag) {
-            w->wait();
-            *flag = false;
-          }
-        }
-      } guard{&moe_launcher, &in_flight};
-
-      auto submit_wave = [&](size_t wi, int bank) -> bool {
-        if (moe_async_launch && moe_launcher.started) {
-          const Wave* wp = &waves[wi];
-          moe_launcher.submit([&, wp, bank]() -> bool {
-            if (!launch_wave_only(*wp, bank)) return false;
-            return bm_thread_sync(dev) == BM_SUCCESS;
-          });
-          in_flight = true;
-          return true;
-        }
-        return launch_wave_only(waves[wi], bank);
-      };
-      auto wait_wave = [&]() -> bool {
-        if (moe_async_launch && moe_launcher.started) {
-          if (!in_flight) return true;
-          bool ok = moe_launcher.wait();
-          in_flight = false;
-          return ok;
-        }
+      auto fence = [&](bool offloaded) {
+        // Even a partial submission may have left a gather in flight.
+        if (offloaded || failed || hw_fault) return plan_.sync(dev) == BM_SUCCESS;
         return sync_dev();
       };
-
-      if (!gather_wave(waves[0], 0)) return false;
-      if (!submit_wave(0, 0)) return false;
-      if (waves.size() > 1) {
-        if (!gather_wave(waves[1], 1)) return false;
-      }
-      for (size_t wi = 1; wi < waves.size(); ++wi) {
-        const int cur_bank = int(wi & 1u);
-        const int prev_bank = 1 - cur_bank;
-        if (!wait_wave()) return false;
-        if (!submit_wave(wi, cur_bank)) return false;
-        if (!reduce_wave(waves[wi - 1], prev_bank)) return false;
-        if (wi + 1 < waves.size()) {
-          if (!gather_wave(waves[wi + 1], prev_bank)) return false;
-        }
-      }
-      if (!wait_wave()) return false;
-      if (!reduce_wave(waves.back(), int((waves.size() - 1) & 1u))) return false;
-      for (int t = 0; t < vL; ++t) {
-        if (pf_moe_tok_total[size_t(t)] == 0) {
-          std::memset(dst_acc + size_t(t) * kHidden, 0, kHidden * 2u);
-        }
-      }
-      cpu_dsb_sy();
+      if (!run_waves(lid, vL, waves, hit_tok, submit, reduce_wave, fence)) return false;
     }
 
     // Weight-free residual add: res_out = res_shared + pf_moe_acc_buf
@@ -2424,8 +1614,11 @@ struct MiniCPMV47Engine {
     }
 
     // 2) Weight-free 3D Schur-Apply GDN strictly over [0..vL) (zero padding rows enter GDN!)
+    // Keep rec_buf[lin_idx] permanently inside contiguous rec_stage_buf[s] for cb_segment.
     {
       const auto* gnet = pf_gdn_net;
+      bm_device_mem_t cur_rec = rec_buf[lin_idx];
+      bm_device_mem_t nxt_rec = pf_rec_tmp;
       int gdn_queued = 0;
       for (int off = 0; off < vL;) {
         const int g_st = pick_pf_gdn_stage_le(vL - off);
@@ -2433,7 +1626,8 @@ struct MiniCPMV47Engine {
         const int gL = pf_gdn_lens[size_t(g_st)];
         const auto& gst = gnet->stages[g_st];
         const int gC = gst.input_shapes[6].dims[0];
-        const GdnMaskSet& gms = (gC == 4) ? pf_gdn_c4 : (gC == 16 ? pf_gdn_c16 : pf_gdn_c64);
+        const GdnMaskSet& gms = (gC == 4) ? pf_gdn_c4
+                                : (gC == 16 ? pf_gdn_c16 : (gC == 32 ? pf_gdn_c32 : pf_gdn_c64));
         bm_tensor_t gins[10] = {
             make_t(view_mem(pf_gdn_q_buf, size_t(off) * 16 * 128 * 2, size_t(gL) * 16 * 128 * 2),
                    gnet->input_dtypes[0], gst.input_shapes[0]),
@@ -2445,7 +1639,7 @@ struct MiniCPMV47Engine {
                    gnet->input_dtypes[3], gst.input_shapes[3]),
             make_t(view_mem(pf_gdn_beta_buf, size_t(off) * 32 * 2, size_t(gL) * 32 * 2),
                    gnet->input_dtypes[4], gst.input_shapes[4]),
-            make_t(rec_buf[lin_idx], gnet->input_dtypes[5], gst.input_shapes[5]),
+            make_t(cur_rec, gnet->input_dtypes[5], gst.input_shapes[5]),
             make_t(gms.tril_t, gnet->input_dtypes[6], gst.input_shapes[6]),
             make_t(gms.tril_inc, gnet->input_dtypes[7], gst.input_shapes[7]),
             make_t(gms.block_masks, gnet->input_dtypes[8], gst.input_shapes[8]),
@@ -2454,16 +1648,28 @@ struct MiniCPMV47Engine {
         bm_tensor_t gouts[2] = {
             make_t(view_mem(pf_gdn_core_buf, size_t(off) * 32 * 128 * 2, size_t(gL) * 32 * 128 * 2),
                    gnet->output_dtypes[0], gst.output_shapes[0]),
-            make_t(pf_rec_tmp, gnet->output_dtypes[1], gst.output_shapes[1]),
+            make_t(nxt_rec, gnet->output_dtypes[1], gst.output_shapes[1]),
         };
         if (!launch(gnet, gins, gouts)) return false;
-        std::swap(rec_buf[lin_idx], pf_rec_tmp);
-        std::swap(rec_vaddr[lin_idx], pf_rec_tmp_vaddr);
+        std::swap(cur_rec, nxt_rec);
         off += gL;
         ++gdn_queued;
         if (off < vL && (gdn_queued & 7) == 0) {
           if (!sync_dev()) return false;
         }
+      }
+      if (gdn_queued & 1) {
+        if (!sync_dev()) return false;
+        const int stage_s = lin_idx / kLinearPerStage;
+        const int stage_j = lin_idx % kLinearPerStage;
+        const size_t one_rec = size_t(kRecElems) * 2u;
+        if (bm_memcpy_d2d_byte(dev, rec_stage_buf[stage_s], size_t(stage_j) * one_rec,
+                               pf_rec_tmp, 0, one_rec) != BM_SUCCESS) {
+          hw_fault = true;
+          failed = true;
+          return false;
+        }
+        if (!sync_dev()) return false;
       }
     }
 
@@ -2559,7 +1765,22 @@ struct MiniCPMV47Engine {
       }
     }
 
-    // 2) Tiled static causal FAttention over contiguous hk_buf[s][0..mk) / hv_buf[s][0..mk)
+    // 2) Fast path: M-tiled causal FA (`minicpmv47_pf_fa_causal`, zero mask transfer)
+    const int causal_st = (!is_padded && pf_fa_causal_net) ? pick_pf_fa_causal_stage(L, total_kv) : -1;
+    if (causal_st >= 0) {
+      if (!ensure_kv_capacity_and_zero(total_kv)) return false;
+      const auto* cnet = pf_fa_causal_net;
+      const auto& cst = cnet->stages[causal_st];
+      bm_tensor_t cins[3] = {
+          make_t(view_mem(pf_q_buf, 0, size_t(L) * kQDim * 2u), cnet->input_dtypes[0], cst.input_shapes[0]),
+          make_t(view_mem(hk_buf[s], 0, size_t(total_kv) * kKvRowBytes), cnet->input_dtypes[1], cst.input_shapes[1]),
+          make_t(view_mem(hv_buf[s], 0, size_t(total_kv) * kKvRowBytes), cnet->input_dtypes[2], cst.input_shapes[2]),
+      };
+      bm_tensor_t cout0 = make_t(view_mem(pf_fa_out_buf, 0, size_t(L) * kQDim * 2u),
+                                 cnet->output_dtypes[0], cst.output_shapes[0]);
+      if (!launch(cnet, cins, &cout0)) return false;
+    } else {
+    // 2b) Tiled static causal FAttention over contiguous hk_buf[s][0..mk) / hv_buf[s][0..mk)
     const auto* fa_net = pf_fa_net;
     const bool mask_is_f32 = (fa_net->input_dtypes[3] == BM_FLOAT32);
     const size_t mask_elem = mask_is_f32 ? 4u : 2u;
@@ -2573,7 +1794,7 @@ struct MiniCPMV47Engine {
       int slice_valid;
     };
     std::vector<FaSlice> fa_slices;
-    fa_slices.reserve(16);
+    fa_slices.reserve(32);
     int max_mk_used = 0;
     for (int off = 0; off < vL;) {
       const int rem = vL - off;
@@ -2588,44 +1809,22 @@ struct MiniCPMV47Engine {
     }
     if (!ensure_kv_capacity_and_zero(max_mk_used)) return false;
 
-    auto fill_causal_mask = [&](void* dst_vaddr, int off, int mq, int mk, int slice_valid) {
+    auto update_mask_slot = [&](int slot, void* dst_vaddr, int off, int mq, int mk, int slice_valid) -> bool {
       if (mask_is_f32) {
-        std::vector<float> neg_row(size_t(mk), -1.0e9f);
-        float* mp = static_cast<float*>(dst_vaddr);
-        for (int r = 0; r < mq; ++r) {
-          const int lim = (r < slice_valid) ? (pos + off + r) : 0;
-          const int n_zero = std::min(mk, std::max(0, lim + 1));
-          float* row = mp + size_t(r) * mk;
-          if (n_zero > 0) std::memset(row, 0, size_t(n_zero) * 4u);
-          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 4u);
-        }
-      } else {
-        std::vector<uint16_t> neg_row(size_t(mk), bf_neg);
-        uint16_t* mp = static_cast<uint16_t*>(dst_vaddr);
-        for (int r = 0; r < mq; ++r) {
-          const int lim = (r < slice_valid) ? (pos + off + r) : 0;
-          const int n_zero = std::min(mk, std::max(0, lim + 1));
-          uint16_t* row = mp + size_t(r) * mk;
-          if (n_zero > 0) std::memset(row, 0, size_t(n_zero) * 2u);
-          if (n_zero < mk) std::memcpy(row + n_zero, neg_row.data(), size_t(mk - n_zero) * 2u);
-        }
+        return pf_fa_mask_state[slot].update(static_cast<float*>(dst_vaddr), mq, mk, pos + off, slice_valid, -1.0e9f);
       }
+      return pf_fa_mask_state[slot].update(static_cast<uint16_t*>(dst_vaddr), mq, mk, pos + off, slice_valid, bf_neg);
     };
 
     const bool use_multi_slot = (fa_slices.size() <= size_t(pf_fa_mask_slots) && pf_fa_mask_stride > 0);
     if (use_multi_slot) {
-      const bool cache_hit = (fa_mask_c_pos == pos && fa_mask_c_vL == vL && fa_mask_c_L == L);
-      if (!cache_hit) {
-        uint8_t* base_v = static_cast<uint8_t*>(pf_fa_mask_vaddr);
-        for (size_t si = 0; si < fa_slices.size(); ++si) {
-          const auto& sl = fa_slices[si];
-          fill_causal_mask(base_v + si * pf_fa_mask_stride, sl.off, sl.mq, sl.mk, sl.slice_valid);
-        }
-        cpu_dsb_sy();
-        fa_mask_c_pos = pos;
-        fa_mask_c_vL = vL;
-        fa_mask_c_L = L;
+      bool touched = false;
+      uint8_t* base_v = static_cast<uint8_t*>(pf_fa_mask_vaddr);
+      for (size_t si = 0; si < fa_slices.size(); ++si) {
+        const auto& sl = fa_slices[si];
+        touched |= update_mask_slot(int(si), base_v + si * pf_fa_mask_stride, sl.off, sl.mq, sl.mk, sl.slice_valid);
       }
+      if (touched) cpu_dsb_sy();
       for (size_t si = 0; si < fa_slices.size(); ++si) {
         const auto& sl = fa_slices[si];
         const auto& fa_s = fa_net->stages[sl.fa_st];
@@ -2645,13 +1844,11 @@ struct MiniCPMV47Engine {
         if (!launch(fa_net, fa_ins, &fa_out)) return false;
       }
     } else {
-      fa_mask_c_pos = -1;
       for (size_t si = 0; si < fa_slices.size(); ++si) {
         const auto& sl = fa_slices[si];
         const auto& fa_s = fa_net->stages[sl.fa_st];
         if (si > 0 && !sync_dev()) return false;
-        fill_causal_mask(pf_fa_mask_vaddr, sl.off, sl.mq, sl.mk, sl.slice_valid);
-        cpu_dsb_sy();
+        if (update_mask_slot(0, pf_fa_mask_vaddr, sl.off, sl.mq, sl.mk, sl.slice_valid)) cpu_dsb_sy();
         const size_t mask_bytes = size_t(sl.mq) * sl.mk * mask_elem;
         bm_tensor_t fa_ins[4] = {
             make_t(view_mem(pf_q_buf, size_t(sl.off) * kQDim * 2u, size_t(sl.mq) * kQDim * 2u),
@@ -2667,6 +1864,7 @@ struct MiniCPMV47Engine {
                                     fa_net->output_dtypes[0], fa_s.output_shapes[0]);
         if (!launch(fa_net, fa_ins, &fa_out)) return false;
       }
+    }
     }
 
     // 3) Post-FA mid + MoE + residual add
@@ -2872,7 +2070,7 @@ struct MiniCPMV47Engine {
     return true;
   }
 
-  // --- Static Multi-Bucket 4-Core ViT Forward (`16x` / `4x`) ---
+  // --- Static Multi-Bucket ViT Forward (`16x` / `4x`) ---
   bool run_vit(int mode, int valid_patches,
                const float* pixels_f32, const int32_t* pos_ids,
                const int32_t* reorder_index, const int32_t* window_index,
@@ -3010,121 +2208,7 @@ struct MiniCPMV47Engine {
     return true;
   }
 
-  // --- Host-RAM Prefix-Cache Snapshot / Restore ---
-  size_t snapshot_bytes() const {
-    const size_t conv_b = size_t(kNumLinear) * kConvDim * kConvK * 2u;
-    const size_t rec_b = size_t(kNumLinear) * kRecElems * 2u;
-    const size_t kv_b = size_t(kNumStages) * 2u * size_t(length) * kKvRowBytes;
-    return sizeof(SnapshotHeader) + conv_b + rec_b + kv_b;
-  }
 
-  bool save_snapshot(uint8_t* dst, size_t max_bytes, size_t* out_bytes) {
-    if (failed || !dst) return false;
-    const size_t need = snapshot_bytes();
-    if (max_bytes < need) return false;
-    SnapshotHeader hdr{};
-    hdr.magic = kSnapMagic;
-    hdr.version = kSnapVersion;
-    hdr.length = length;
-    hdr.max_pos = max_pos;
-    hdr.conv_bank = 0;
-    hdr.num_linear = kNumLinear;
-    hdr.num_stages = kNumStages;
-    std::memcpy(dst, &hdr, sizeof(hdr));
-    size_t off = sizeof(hdr);
-
-    const size_t one_stage_conv = size_t(kLinearPerStage) * kConvDim * kConvK * 2u;
-    for (int s = 0; s < kNumStages; ++s) {
-      if (bm_memcpy_d2s_partial(dev, dst + off, conv_stage_buf[conv_bank][s],
-                                static_cast<unsigned int>(one_stage_conv)) != BM_SUCCESS) {
-        return false;
-      }
-      off += one_stage_conv;
-    }
-    const size_t one_rec = size_t(kRecElems) * 2u;
-    for (int i = 0; i < kNumLinear; ++i) {
-      if (!read_cached(rec_buf[i], rec_vaddr[i], dst + off, one_rec)) return false;
-      off += one_rec;
-    }
-    if (length > 0) {
-      const size_t kv_b = size_t(length) * kKvRowBytes;
-      for (int s = 0; s < kNumStages; ++s) {
-        if (bm_memcpy_d2s_partial(dev, dst + off, view_mem(hk_buf[s], 0, kv_b),
-                                  static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
-          return false;
-        }
-        off += kv_b;
-        if (bm_memcpy_d2s_partial(dev, dst + off, view_mem(hv_buf[s], 0, kv_b),
-                                  static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
-          return false;
-        }
-        off += kv_b;
-      }
-    }
-    if (out_bytes) *out_bytes = off;
-    return true;
-  }
-
-  bool restore_snapshot(const uint8_t* src, size_t bytes) {
-    if (failed || !src || bytes < sizeof(SnapshotHeader)) return false;
-    SnapshotHeader hdr{};
-    std::memcpy(&hdr, src, sizeof(hdr));
-    if (hdr.magic != kSnapMagic || hdr.version != kSnapVersion ||
-        hdr.num_linear != kNumLinear || hdr.num_stages != kNumStages ||
-        hdr.length < 0 || hdr.length > capacity) {
-      return false;
-    }
-    const size_t one_stage_conv = size_t(kLinearPerStage) * kConvDim * kConvK * 2u;
-    const size_t one_rec = size_t(kRecElems) * 2u;
-    const size_t kv_b = size_t(hdr.length) * kKvRowBytes;
-    const size_t expected =
-        sizeof(SnapshotHeader) + size_t(kNumStages) * one_stage_conv +
-        size_t(kNumLinear) * one_rec + size_t(kNumStages) * 2u * kv_b;
-    if (bytes != expected) return false;
-
-    dec_mask_cached_win = 0;
-    dec_mask_cached_pos = -1;
-    fa_mask_c_pos = -1;
-
-    // Ensure KV capacity + zero tail for NaN immunity before loading restored rows
-    int need_kv = std::max(hdr.length, initial_kv_cap());
-    const int dec_st = pick_decode_stage(0, hdr.length + 1);
-    if (dec_st >= 0) need_kv = std::max(need_kv, stage_wins[0][size_t(dec_st)]);
-    length = 0;  // avoid copying old KV during grow
-    if (!ensure_kv_capacity_and_zero(need_kv)) return false;
-
-    size_t off = sizeof(hdr);
-    for (int s = 0; s < kNumStages; ++s) {
-      if (bm_memcpy_s2d_partial(dev, conv_stage_buf[0][s], const_cast<uint8_t*>(src + off),
-                                static_cast<unsigned int>(one_stage_conv)) != BM_SUCCESS) {
-        return false;
-      }
-      off += one_stage_conv;
-    }
-    for (int i = 0; i < kNumLinear; ++i) {
-      std::memcpy(rec_vaddr[i], src + off, one_rec);
-      if (!flush_cached(rec_buf[i], one_rec)) return false;
-      off += one_rec;
-    }
-    if (hdr.length > 0) {
-      for (int s = 0; s < kNumStages; ++s) {
-        if (bm_memcpy_s2d_partial(dev, view_mem(hk_buf[s], 0, kv_b), const_cast<uint8_t*>(src + off),
-                                  static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
-          return false;
-        }
-        off += kv_b;
-        if (bm_memcpy_s2d_partial(dev, view_mem(hv_buf[s], 0, kv_b), const_cast<uint8_t*>(src + off),
-                                  static_cast<unsigned int>(kv_b)) != BM_SUCCESS) {
-          return false;
-        }
-        off += kv_b;
-      }
-    }
-    conv_bank = 0;
-    length = hdr.length;
-    max_pos = hdr.max_pos;
-    return true;
-  }
 };
 
 }  // namespace
@@ -3132,6 +2216,11 @@ struct MiniCPMV47Engine {
 extern "C" {
 
 void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity) {
+  return cv_mc47_open_with_cores(bmodel_path, dev_id, eos_id, capacity, nullptr, 0, 0);
+}
+
+void* cv_mc47_open_with_cores(const char* bmodel_path, int dev_id, int eos_id,
+                              int capacity, const int* ids, int count, int declared) {
   if (!bmodel_path || !bmodel_path[0]) return nullptr;
   if (capacity < 64 || capacity > kMaxCapacity) return nullptr;
 
@@ -3141,23 +2230,20 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
   e->capacity = capacity;
   e->mrope.init(10000000.0, 11, 11, 10);
 
-  if (bm_dev_request(&e->dev, dev_id) != BM_SUCCESS) return nullptr;
+  e->dev = cv84x6::open_device(dev_id, e->plan_, {ids, count, declared});
+  if (!e->dev) {
+    return nullptr;
+  }
   e->rt = bmrt_create(e->dev);
   if (!e->rt) return nullptr;
   bmrt_set_flags(e->rt, BM_RUNTIME_SHARE_MEM);
   if (!bmrt_load_bmodel(e->rt, bmodel_path)) return nullptr;
 
   std::unordered_set<std::string> net_names;
-  {
-    const int num_nets = bmrt_get_network_number(e->rt);
-    const char** raw = nullptr;
-    bmrt_get_network_names(e->rt, &raw);
-    if (raw) {
-      for (int i = 0; i < num_nets; ++i) {
-        if (raw[i]) net_names.emplace(raw[i]);
-      }
-      std::free(raw);
-    }
+  if (!e->plan_.inspect(e->rt, [&](const char* name, const bm_net_info_t*) {
+        net_names.emplace(name);
+      }, cv84x6::LaunchPlan::Legacy::Vision)) {
+    return nullptr;
   }
   auto req_net = [&](const std::string& name) -> const bm_net_info_t* {
     const bm_net_info_t* n = net_names.count(name) ? bmrt_get_network_info(e->rt, name.c_str()) : nullptr;
@@ -3184,10 +2270,7 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       !e->lm_head_net || e->lm_head_net->stage_num < 1) {
     return nullptr;
   }
-  if (!cv84x6::valid_lm_head(e->lm_head_net, 1, kHidden, 0, true)) return nullptr;
-  e->lm_chunk = e->lm_head_net->stages[0].output_shapes[0].dims[1];
-  if (e->lm_chunk > kLmChunk || e->vocab_size > kLmChunks * e->lm_chunk) return nullptr;
-  e->use_lm_argmax = (e->lm_head_net->output_num >= kLmChunks + 2);
+  if (!e->setup_lm(kHidden, e->vocab_size, kPaddedVocab)) return nullptr;
 
   for (int s = 0; s < kNumStages - 1; ++s) {
     e->shift_stage_net[s] = req_net("minicpmv47_shift_stage_" + std::to_string(s));
@@ -3205,13 +2288,19 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
   }
   if (e->max_stage_win < 64) return nullptr;
 
-  // 3) Batched static 4-core Prefill networks
+  // 3) Batched static Prefill networks
   e->pf_gdn_net = opt_net("minicpmv47_pf_gdn");
   e->pf_res_add_net = opt_net("minicpmv47_pf_res_add");
   e->pf_fa_net = opt_net("minicpmv47_pf_fa");
+  e->pf_fa_causal_net = opt_net("minicpmv47_pf_fa_causal");
   e->pf_expert_mlp_net = opt_net("minicpmv47_pf_expert_mlp");
   e->pf_expert_mlp_2x_net = opt_net("minicpmv47_pf_expert_mlp_2x");
   e->pf_expert_mlp_4x_net = opt_net("minicpmv47_pf_expert_mlp_4x");
+  e->pf_experts[1] = e->pf_expert_mlp_net;
+  e->pf_experts[2] = e->pf_expert_mlp_2x_net;
+  e->pf_experts[4] = e->pf_expert_mlp_4x_net;
+  e->pf_experts[8] = opt_net("minicpmv47_pf_expert_mlp_8x");
+  e->pf_experts[12] = opt_net("minicpmv47_pf_expert_mlp_12x");
   e->pf_row_gather_net = opt_net("minicpmv47_pf_row_gather");
 
   bool pf_ok = (e->pf_gdn_net && e->pf_res_add_net && e->pf_fa_net && e->pf_expert_mlp_net);
@@ -3230,10 +2319,20 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
     for (int st = 0; st < e->pf_gdn_net->stage_num; ++st) {
       e->pf_gdn_lens.push_back(e->pf_gdn_net->stages[st].input_shapes[0].dims[1]);
     }
+    if (e->pf_fa_causal_net) {
+      for (int st = 0; st < e->pf_fa_causal_net->stage_num; ++st) {
+        const int mq = e->pf_fa_causal_net->stages[st].input_shapes[0].dims[1];
+        const int mk = e->pf_fa_causal_net->stages[st].input_shapes[1].dims[1];
+        e->pf_fa_causal_map[{mq, mk}] = st;
+      }
+    }
     for (int st = 0; st < e->pf_fa_net->stage_num; ++st) {
       const int mq = e->pf_fa_net->stages[st].input_shapes[0].dims[1];
       const int mk = e->pf_fa_net->stages[st].input_shapes[1].dims[1];
       e->pf_fa_configs.push_back({mq, mk});
+      const bool is_pow2_win = (mk == 256 || mk == 1024 || mk == 2048 || mk == 4096 ||
+                                mk == 8192 || mk == 16384 || mk == 32768 || mk == 65536 || mk == 131072);
+      e->pf_fa_stages.push_back(cv84x6::mc47::PrefillFaStage{mq, mk, is_pow2_win});
       e->pf_fa_max_mq = std::max(e->pf_fa_max_mq, mq);
       e->pf_fa_max_mk = std::max(e->pf_fa_max_mk, mk);
     }
@@ -3241,6 +2340,7 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       if (sh.num_dims >= 3) return sh.dims[1];
       return (mult > 0) ? (sh.dims[0] / mult) : sh.dims[0];
     };
+    e->exp_mlp_direct_coeff = (e->pf_expert_mlp_net->input_num == 3);
     e->exp_mlp_packed_scales = (e->pf_expert_mlp_net->input_num == 5);
     for (int st = 0; st < e->pf_expert_mlp_net->stage_num; ++st) {
       const int M = extract_exp_M(e->pf_expert_mlp_net->stages[st].input_shapes[0], 1);
@@ -3267,6 +2367,29 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
         if (R > 0) e->pf_row_gather_lens.push_back(R);
       }
       std::sort(e->pf_row_gather_lens.begin(), e->pf_row_gather_lens.end());
+      if (e->exp_mlp_direct_coeff && !e->pf_row_gather_lens.empty()) {
+        e->exp_bank_rows = std::max(e->exp_bank_rows, std::min(8192, e->pf_row_gather_lens.back()));
+      }
+    }
+    if (e->exp_mlp_direct_coeff) {
+      for (int w : {1, 2, 4, 8, 12}) {
+        const auto* enet = e->pf_experts[w];
+        if (!enet) continue;
+        if (enet->input_num != 1 + 2 * w || enet->output_num != 1) {
+          pf_ok = false;
+          break;
+        }
+        auto& sizes = e->pf_exp_stages[size_t(w)];
+        for (int st = 0; st < enet->stage_num; ++st) {
+          const int M = extract_exp_M(enet->stages[st].input_shapes[0], w);
+          if (M <= 0 || M > e->exp_bank_rows / w || (!sizes.empty() && M <= sizes.back())) {
+            pf_ok = false;
+            break;
+          }
+          sizes.push_back(M);
+        }
+      }
+      if (pf_ok) e->expert_index.build(e->pf_exp_stages);
     }
 
     // Resolve zero-copy unsplit mi=512 expert coeff_mem addresses from shift nets
@@ -3298,6 +2421,15 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       for (size_t j = 0; j < need; ++j) {
         auto& d = e->layer_exp_coeff[lids[j]];
         d.gw = gw[j]; d.gs = gs[j]; d.uw = uw[j]; d.us = us[j]; d.dw = dw[j]; d.ds = ds[j];
+        if (e->exp_mlp_direct_coeff) {
+          constexpr uint64_t MiB = 1024ull * 1024ull;
+          if (d.gs != d.ds + 4 * MiB || d.uw != d.ds + 8 * MiB ||
+              d.dw != d.ds + 137 * MiB || d.gw != d.ds + 266 * MiB || d.us != d.ds + 395 * MiB) {
+            std::fprintf(stderr, "[mc47] %s layer %d unexpected direct-coeff offsets\n",
+                         net_name.c_str(), lids[j]);
+            return false;
+          }
+        }
       }
       return true;
     };
@@ -3309,7 +2441,7 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       }
     }
     if (pf_ok && !resolve_coeff_group("minicpmv47_shift_tail", {39})) pf_ok = false;
-    e->has_batched_pf = pf_ok && e->exp_mlp_packed_scales;
+    e->has_batched_pf = pf_ok && (e->exp_mlp_packed_scales || e->exp_mlp_direct_coeff);
   }
 
   // 4) Vision networks (`minicpmv47_vit_16x`, `minicpmv47_vit_4x`)
@@ -3342,11 +2474,13 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
   ok &= e->alloc_mapped(&e->dec_sin_buf, &e->dec_sin_vaddr, kRopeDim * 2u, /*cached=*/false);
   ok &= e->alloc_mapped(&e->dec_mask_buf, &e->dec_mask_vaddr, size_t(e->max_stage_win) * 2u, /*cached=*/false);
 
-  for (int i = 0; i < kLmChunks; ++i) {
-    ok &= e->alloc(&e->lm_out_buf[i], size_t(e->lm_chunk) * (opt_net("minicpmv47_cb_fa") ? 8u : 2u));
+  const size_t lm_rows_cap = opt_net("minicpmv47_cb_lm_b8") ? 8u
+                              : (opt_net("minicpmv47_cb_fa") ? 4u : 1u);
+  for (int i = 0; i < e->shards; ++i) {
+    ok &= e->alloc(&e->lm_out_buf[i], size_t(e->lm_chunk) * 2u * lm_rows_cap);
   }
-  ok &= e->alloc_mapped(&e->lm_am_val_dev, &e->lm_am_val_vaddr, kLmChunks * 16u, /*cached=*/true);
-  ok &= e->alloc_mapped(&e->lm_am_idx_dev, &e->lm_am_idx_vaddr, kLmChunks * 16u, /*cached=*/true);
+  ok &= e->alloc_mapped(&e->lm_am_val_dev, &e->lm_am_val_vaddr, e->winner_bytes(lm_rows_cap), /*cached=*/true);
+  ok &= e->alloc_mapped(&e->lm_am_idx_dev, &e->lm_am_idx_vaddr, e->winner_bytes(lm_rows_cap), /*cached=*/true);
 
   if (ok && e->has_batched_pf) {
     const size_t maxL = size_t(e->pf_max_len);
@@ -3420,6 +2554,7 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       const int gC = e->pf_gdn_net->stages[st].input_shapes[6].dims[0];
       if (gC == 4 && e->pf_gdn_c4.C == 0) ok &= upload_gdn_masks(4, e->pf_gdn_c4);
       else if (gC == 16 && e->pf_gdn_c16.C == 0) ok &= upload_gdn_masks(16, e->pf_gdn_c16);
+      else if (gC == 32 && e->pf_gdn_c32.C == 0) ok &= upload_gdn_masks(32, e->pf_gdn_c32);
       else if (gC == 64 && e->pf_gdn_c64.C == 0) ok &= upload_gdn_masks(64, e->pf_gdn_c64);
     }
 
@@ -3429,7 +2564,7 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
       max_fa_mask_bytes = std::max(max_fa_mask_bytes, size_t(cfg.first) * size_t(cfg.second) * fa_mask_elem);
     }
     e->pf_fa_mask_stride = align_4k(max_fa_mask_bytes);
-    e->pf_fa_mask_slots = 4;
+    e->pf_fa_mask_slots = e->pf_fa_causal_net ? 2 : 4;
     ok &= e->alloc_mapped(&e->pf_fa_mask_buf, &e->pf_fa_mask_vaddr,
                           e->pf_fa_mask_stride * size_t(e->pf_fa_mask_slots), /*cached=*/false);
 
@@ -3514,7 +2649,13 @@ void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity
 void cv_mc47_close(void* handle) { delete static_cast<MiniCPMV47Engine*>(handle); }
 
 bool cv_mc47_supports_batch(void* handle) {
-  return handle && static_cast<MiniCPMV47Engine*>(handle)->batch_fa;
+  return handle && static_cast<MiniCPMV47Engine*>(handle)->batch_fa &&
+         static_cast<MiniCPMV47Engine*>(handle)->max_batch >= 2;
+}
+
+int cv_mc47_max_batch(void* handle) {
+  auto* e = static_cast<MiniCPMV47Engine*>(handle);
+  return e ? e->max_batch : 0;
 }
 
 bool cv_mc47_step_batch(void* handle, const int32_t* ids, const int32_t* tokens, int n, int32_t* next) {

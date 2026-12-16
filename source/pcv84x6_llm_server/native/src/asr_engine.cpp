@@ -1,5 +1,6 @@
 // Qwen3-ASR static graphs from Qwen3AsrFused4Core.py. All IO_TAG addresses
 // belong to this engine. In particular, BMRT stage input_mems are not buffers.
+#include "cv84x6_device.h"
 #include "asr_engine.h"
 
 #include <algorithm>
@@ -22,7 +23,6 @@ using Net = const bm_net_info_t*;
 constexpr int kLayers = 28;
 constexpr int kGroups = (kLayers + 2) / 3;
 constexpr int kVocab = 151936;
-constexpr int kShard = kVocab / 4;
 constexpr int kChunk = 13;
 constexpr int kSamples = 128 * 100;
 constexpr int kKvBytes = 8 * 128 * 2;
@@ -40,7 +40,7 @@ bool matches(const bm_shape_t& s, Shape dims) {
 
 bool signature(Net n, int inputs, int outputs, int stages, bm_data_type_t in = BM_BFLOAT16,
                bool argmax = false) {
-  if (!n || !n->name || n->is_dynamic || n->core_num != 4 || n->addr_mode != ADDR_MODE_IO_TAG ||
+  if (!n || !n->name || n->is_dynamic || !supported_cores(n->core_num) || n->addr_mode != ADDR_MODE_IO_TAG ||
       !n->stages || n->input_num != inputs || n->output_num != outputs || n->stage_num != stages ||
       !n->input_dtypes || !n->output_dtypes)
     return false;
@@ -48,8 +48,8 @@ bool signature(Net n, int inputs, int outputs, int stages, bm_data_type_t in = B
     if (n->input_dtypes[i] != in) return false;
   for (int i = 0; i < outputs; ++i) {
     auto type = BM_BFLOAT16;
-    if (argmax && i == 4) type = BM_FLOAT32;
-    if (argmax && i == 5) type = BM_INT32;
+    if (argmax && i == n->core_num) type = BM_FLOAT32;
+    if (argmax && i == n->core_num + 1) type = BM_INT32;
     if (n->output_dtypes[i] != type) return false;
   }
   for (int i = 0; i < stages; ++i)
@@ -101,6 +101,7 @@ struct Call {
 }  // namespace
 
 struct AsrEngine::Impl {
+  LaunchPlan plan_;
   std::mutex mu;
   std::string error;
   bm_handle_t dev = nullptr;
@@ -110,7 +111,8 @@ struct AsrEngine::Impl {
   int hidden = 0, channels = 0, vocab = 0, end = -1;
   int length = 0, chunks = 0, offset = 0;
   bool ready = false, fault = false;
-  Mem logits[4]{}, mel{}, encoded{}, features{}, mask{}, ids{}, scores{}, indices{}, cosine{},
+  int shards = 0, shard_width = 0;
+  Mem logits[kMaxCores]{}, mel{}, encoded{}, features{}, mask{}, ids{}, scores{}, indices{}, cosine{},
       sine{}, kv{};
   Mem states[2]{}, table{};
   int last_token = 0;
@@ -119,7 +121,7 @@ struct AsrEngine::Impl {
   std::array<int32_t, kPrompt> prompt{};
 
   ~Impl() {
-    if (dev) bm_thread_sync(dev);
+    if (dev) plan_.sync(dev);
     for (auto m : owned) bm_free_device(dev, m);
     if (rt) {
       try {
@@ -127,7 +129,6 @@ struct AsrEngine::Impl {
       } catch (...) { /* BMRT may throw shrinking shared memory. */
       }
     }
-    if (dev) bm_dev_free(dev);
   }
 
   bool fail(const std::string& message) {
@@ -138,10 +139,10 @@ struct AsrEngine::Impl {
     fault = true;
     return fail(message);
   }
-  bool sync() { return bm_thread_sync(dev) == BM_SUCCESS || hardware("ASR sync failed"); }
+  bool sync() { return plan_.sync(dev) == BM_SUCCESS || hardware("ASR sync failed"); }
   bool run(Call& c) {
     if (c.ni != c.net->input_num || c.no != c.net->output_num ||
-        !bmrt_launch_tensor_ex(rt, c.net->name, c.in, c.ni, c.out, c.no, true, false))
+        !plan_.launch(rt, c.net->name, c.in, c.ni, c.out, c.no, true, false))
       return hardware(std::string("ASR launch failed: ") + c.net->name);
     return true;
   }
@@ -182,20 +183,22 @@ struct AsrEngine::Impl {
     audio = bmrt_get_network_info(rt, "asr_audio");
     embed = bmrt_get_network_info(rt, "asr_embed");
     head = bmrt_get_network_info(rt, "asr_lm");
+    shards = plan_.cores();
+    shard_width = kVocab / shards;
     if (!signature(conv, 1, 1, 1, BM_FLOAT32) || !signature(audio, 2, 1, 5) ||
-        !signature(embed, 1, 1, 1, BM_INT32) || !signature(head, 1, 6, 1, BM_BFLOAT16, true))
-      return fail("expected Qwen3-ASR four-core static IO_TAG graphs");
+        !signature(embed, 1, 1, 1, BM_INT32) || !signature(head, 1, shards + 2, 1, BM_BFLOAT16, true))
+      return fail("expected Qwen3-ASR static IO_TAG graphs");
     hidden = head->stages[0].input_shapes[0].dims[2];
     if (hidden != 1024 && hidden != 2048) return fail("unsupported ASR hidden size");
     channels = hidden == 1024 ? 896 : 1024;
     if (!matches(head->stages[0].input_shapes[0], {1, 1, hidden}) ||
-        !matches(head->stages[0].output_shapes[4], {1, 4}) ||
-        !matches(head->stages[0].output_shapes[5], {1, 4}) ||
+        !matches(head->stages[0].output_shapes[shards], {1, shards}) ||
+        !matches(head->stages[0].output_shapes[shards + 1], {1, shards}) ||
         !matches(conv->stages[0].input_shapes[0], {kTile, 1, 128, 100}) ||
         !matches(conv->stages[0].output_shapes[0], {1, kTile * kChunk, channels}))
       return fail("incompatible ASR head or convolution");
-    for (int i = 0; i < 4; ++i)
-      if (!matches(head->stages[0].output_shapes[i], {1, kShard}))
+    for (int i = 0; i < shards; ++i)
+      if (!matches(head->stages[0].output_shapes[i], {1, shard_width}))
         return fail("incompatible ASR vocabulary projection");
     if (!matches(embed->stages[0].input_shapes[0], {1, kPrompt}) ||
         !matches(embed->stages[0].output_shapes[0], {1, kPrompt, hidden}))
@@ -232,15 +235,14 @@ struct AsrEngine::Impl {
         !alloc(features, padded * kChunk * channels * 2) ||
         !alloc(encoded, kAudioRows * hidden * 2) || !alloc(states[0], kPrompt * hidden * 2) ||
         !alloc(states[1], kPrompt * hidden * 2) || !alloc(mask, kPrompt * kPrompt * 2) ||
-        !alloc(ids, kPrompt * 4) || !alloc(scores, 16) || !alloc(indices, 16) ||
+        !alloc(ids, kPrompt * 4) || !alloc(scores, 4 * shards) || !alloc(indices, 4 * shards) ||
         !alloc(cosine, kCapacity * 256) || !alloc(sine, kCapacity * 256) ||
         !alloc(kv, 2 * kLayers * kCapacity * kKvBytes))
       return false;
-    // Each logit slab is 75,968 bytes, not an integral number of pages.
     // Use independent, page-aligned IO buffers and default BMRT scratch.
     // Packed outputs with shared scratch hung this graph on CV84X6.
-    for (auto& buf : logits)
-      if (!alloc(buf, kShard * 2)) return false;
+    for (int i = 0; i < shards; ++i)
+      if (!alloc(logits[i], shard_width * 2)) return false;
     // Positions are identical in all M-RoPE planes for one unpadded prompt.
     std::vector<uint16_t> c(kCapacity * 128), s(c.size());
     for (int i = 0; i < 64; ++i) {
@@ -374,26 +376,26 @@ struct AsrEngine::Impl {
     }
     Call lm(head, 0);
     lm.input(slice(states[kGroups % 2], (n - 1) * hidden * 2, hidden * 2));
-    // The four vocabulary slabs stay in ION. Local indices fit the TPU
+    // The vocabulary slabs stay in ION. Local indices fit the TPU
     // reduction and a strict comparison preserves the first index on ties.
-    for (int i = 0; i < 4; ++i) lm.output(logits[i]);
+    for (int i = 0; i < shards; ++i) lm.output(logits[i]);
     lm.output(scores);
     lm.output(indices);
     if (!run(lm) || !sync()) return -1;
     struct Candidates {
-      float scores[4];
-      int32_t indices[4];
+      float scores[kMaxCores];
+      int32_t indices[kMaxCores];
     } top;
     if (bm_memcpy_d2s(dev, top.scores, scores) != BM_SUCCESS ||
         bm_memcpy_d2s(dev, top.indices, indices) != BM_SUCCESS)
       return hardware("cannot read ASR argmax"), -1;
     int winner = 0;
-    for (int i = 0; i < 4; ++i) {
-      if (!std::isfinite(top.scores[i]) || top.indices[i] < 0 || top.indices[i] >= kShard)
+    for (int i = 0; i < shards; ++i) {
+      if (!std::isfinite(top.scores[i]) || top.indices[i] < 0 || top.indices[i] >= shard_width)
         return hardware("invalid ASR argmax candidate"), -1;
       if (top.scores[i] > top.scores[winner]) winner = i;
     }
-    const int result = winner * kShard + top.indices[winner];
+    const int result = winner * shard_width + top.indices[winner];
     if (!valid(result)) return hardware("invalid ASR argmax result"), -1;
     last_token = result;
     length = pos + n;
@@ -407,15 +409,21 @@ AsrEngine::AsrEngine() : impl_(new Impl()) {}
 AsrEngine::~AsrEngine() { delete impl_; }
 
 bool AsrEngine::load(const std::string& model_path, int dev_id) {
+  return load_with_cores(model_path, dev_id, {});
+}
+
+bool AsrEngine::load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores) {
   auto& e = *impl_;
   std::lock_guard<std::mutex> lock(e.mu);
-  if (e.dev || bm_dev_request(&e.dev, dev_id) != BM_SUCCESS)
-    return e.fail("ASR device unavailable or already open");
+  if (e.dev) return e.fail("ASR device already open");
+  e.dev = cv84x6::open_device(dev_id, e.plan_, cores);
+  if (!e.dev) return e.fail("cannot open ASR device with requested core_list");
   e.rt = bmrt_create(e.dev);
   if (!e.rt) return e.fail("ASR runtime creation failed");
   // Use BMRT's default scratch allocator. Weight sharing is encoded
   // directly in the combined model and needs no runtime flags.
   if (!bmrt_load_bmodel(e.rt, model_path.c_str())) return e.fail("ASR bmodel load failed");
+  if (!e.plan_.inspect(e.rt)) return e.fail("inconsistent ASR core count");
   if (!e.discover() || !e.buffers()) return false;
   e.ready = true;
   return true;

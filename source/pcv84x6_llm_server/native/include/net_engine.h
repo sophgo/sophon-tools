@@ -23,6 +23,8 @@
 
 #pragma once
 
+#include "cv84x6_cores.h"
+
 #include <cstdint>
 #include <string>
 
@@ -39,6 +41,7 @@ class NetEngine {
   // is in last_error() and names the graph count when that is what is wrong,
   // because "this file has 94 graphs" is a different mistake from "corrupt".
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
 
   int num_inputs() const;
   int num_outputs() const;
@@ -93,4 +96,6 @@ int cv_fused_embed(void* handle, const int32_t* const* tokens, const int* length
 int cv_fused_decide(void* handle, const int32_t* ids, int n, const int32_t* positions,
                     const uint8_t* visible, const CvFusedImage* images, int image_count,
                     uint16_t* rows, const char** error);
+// Exact erf-based float32 GELU for Valen CPU decision/grounding heads.
+void cv_valen_gelu_f32(float* dst, const float* src, int n);
 }

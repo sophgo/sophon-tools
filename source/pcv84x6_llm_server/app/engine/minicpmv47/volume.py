@@ -1,4 +1,4 @@
-"""Ctypes wrapper for the native 4-core static fused MiniCPM-V-4.7 fast engine (cv_mc47_*)."""
+"""Ctypes wrapper for the native static fused MiniCPM-V-4.7 fast engine (cv_mc47_*)."""
 from __future__ import annotations
 
 import ctypes as C
@@ -8,13 +8,16 @@ import threading
 
 import numpy as np
 
+from ..fused_volume import FusedVolume
 from .layout import external_weight_files, minicpmv47_external_memory_plan
 
 logger = logging.getLogger(__name__)
 
 
-class MiniCPMV47Volume:
-    def __init__(self, path: str | Path, library: str | Path, dev_id: int, config: dict, manifest: dict):
+class MiniCPMV47Volume(FusedVolume):
+    prefix = "cv_mc47_"
+
+    def __init__(self, path: str | Path, library: str | Path, dev_id: int, config: dict, manifest: dict, *, core_list=None):
         self.config = config
         self.text = config["text_config"]
         self.capacity = int(manifest["capacity"])
@@ -89,7 +92,7 @@ class MiniCPMV47Volume:
 
         self._tok1 = C.c_int32(0)
         self._next1 = C.c_int(0)
-        self.handle = c.cv_mc47_open(bytes(model_path), int(dev_id), self.eos_id, self.capacity)
+        self._open(model_path, dev_id, manifest, core_list)
         if not self.handle:
             raise RuntimeError(f"BMRuntime could not load MiniCPM-V-4.7 model {path} on device {dev_id}")
         try:
@@ -103,12 +106,20 @@ class MiniCPMV47Volume:
             self.linear_state_bytes = int(c.cv_mc47_linear_state_bytes(self.handle))
             self.supports_multi_slot = True
             self.supports_batch = False
+            self.max_batch = 1
             if "minicpmv47_cb_fa" in self.networks:
                 c.cv_mc47_supports_batch.argtypes = [ptr]
                 c.cv_mc47_supports_batch.restype = C.c_bool
                 c.cv_mc47_step_batch.argtypes = [ptr, i32p, i32p, i32, i32p]
                 c.cv_mc47_step_batch.restype = C.c_bool
                 self.supports_batch = bool(c.cv_mc47_supports_batch(self.handle))
+                if self.supports_batch:
+                    if hasattr(c, "cv_mc47_max_batch"):
+                        c.cv_mc47_max_batch.argtypes = [ptr]
+                        c.cv_mc47_max_batch.restype = i32
+                        self.max_batch = max(1, int(c.cv_mc47_max_batch(self.handle)))
+                    else:
+                        self.max_batch = 4
         except BaseException:
             self.close()
             raise
@@ -127,7 +138,7 @@ class MiniCPMV47Volume:
 
     def step_batch(self, slots, tokens):
         n = len(slots)
-        if not self.supports_batch or not 2 <= n <= 4 or len(tokens) != n or len(set(slots)) != n:
+        if not self.supports_batch or not 1 <= n <= self.max_batch or len(tokens) != n or len(set(slots)) != n:
             raise ValueError("Invalid decode batch")
         array = C.c_int32 * n
         result = array()

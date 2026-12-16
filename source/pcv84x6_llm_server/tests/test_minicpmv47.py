@@ -462,3 +462,78 @@ def test_batch_inventory_and_memory():
     assert backend.kv_peak_rows(8192) == 29184
     assert backend.kv_peak_rows(65536) == 115200
     assert backend.kv_peak_rows(65537) == 229632
+
+
+def test_upgraded_b8_manifest_inventory_and_batch_limit(tmp_path):
+    """Upgraded B=2..8 manifest expands expected_networks, kv_peak_rows, and batch_limit."""
+    bmodel = _make_volume_dir(tmp_path)
+    mf = {
+        "model": bmodel.name,
+        "arch": "minicpmv4_7",
+        "indexer": "minicpmv47-fused4",
+        "capacity": 131072,
+        "vocab_size": 248144,
+        "padded_vocab_size": 248320,
+        "network_count": 265,
+        "windows": [64, 256, 1024, 2304, 4352, 8448, 12544, 16640,
+                    24832, 33024, 49408, 65792, 98560, 131072],
+        "prefill_lens": [4, 16, 64, 256, 512, 1024, 2048],
+        "gdn_lens": [4, 16, 64, 256, 512, 1024, 2048],
+        "decode_batches": [2, 3, 4, 5, 6, 7, 8],
+        "cb_segment_batches": [2, 3, 4, 5, 6, 7, 8],
+        "cb_fa_batches": [2, 3, 4, 5, 6, 7, 8],
+        "fa_causal_configs": [[4, 4], [16, 16], [64, 64], [256, 256],
+                              [512, 512], [1024, 1024], [2048, 2048],
+                              [2048, 4096], [2048, 8192], [2048, 16384]],
+        "expert_mlp_8x_lens": [1, 2, 4, 8, 12] + list(range(16, 257, 16)),
+        "expert_mlp_12x_lens": [1, 2, 4, 8, 12] + list(range(16, 257, 16)),
+        "batched_prefill": True,
+        "embed_file": "embed_w8.bin",
+        "vit_buckets": [256, 512, 768, 1024, 1280],
+        "vit_modes": ["16x", "4x"],
+    }
+    (bmodel.parent / "model-manifest.json").write_text(json.dumps(mf))
+    loaded = volume_manifest(bmodel)
+    assert loaded is not None
+    nets = expected_networks(_make_minicpmv47_config(), loaded)
+    assert "minicpmv47_pf_fa_causal" in nets
+    assert "minicpmv47_pf_expert_mlp_8x" in nets
+    assert "minicpmv47_pf_expert_mlp_12x" in nets
+    assert "minicpmv47_cb_fa_b8" in nets
+    assert "minicpmv47_cb_lm_b8" in nets
+    assert "minicpmv47_cb_segment_0_b8" in nets
+    assert "minicpmv47_cb_segment_9_b8" in nets
+    assert "minicpmv47_cb_L39_b8" in nets
+
+    # Legacy manifest reports batch_limit 4; upgraded B=2..8 manifest reports 8.
+    (info,) = discover_models(tmp_path)
+    assert info.batch_limit == 8
+
+    legacy_mf = dict(mf, decode_batches=[2, 4])
+    legacy_mf.pop("cb_segment_batches")
+    legacy_mf.pop("cb_fa_batches")
+    (bmodel.parent / "model-manifest.json").write_text(json.dumps(legacy_mf))
+    (legacy_info,) = discover_models(tmp_path)
+    assert legacy_info.batch_limit == 4
+
+    # Backend must expose max_decode_batch (consumed by scheduler.py & worker._concurrency_limit).
+    from app.engine import worker as worker_mod
+
+    class _StubVol:
+        def __init__(self, supports_batch: bool, max_batch: int):
+            self.supports_batch = supports_batch
+            self.max_batch = max_batch
+
+    be_334 = MiniCPMV47Backend.__new__(MiniCPMV47Backend)
+    be_334.volume = _StubVol(True, 8)
+    assert be_334.max_decode_batch == 8
+    assert worker_mod._concurrency_limit(be_334) == 8
+
+    be_204 = MiniCPMV47Backend.__new__(MiniCPMV47Backend)
+    be_204.volume = _StubVol(True, 4)
+    assert be_204.max_decode_batch == 4
+    assert worker_mod._concurrency_limit(be_204) == 4
+
+    be_nobatch = MiniCPMV47Backend.__new__(MiniCPMV47Backend)
+    be_nobatch.volume = _StubVol(False, 1)
+    assert be_nobatch.max_decode_batch == 1

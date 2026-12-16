@@ -22,6 +22,7 @@
 #include "bmruntime_interface.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +33,12 @@
 #include <vector>
 
 namespace fake_bm {
+
+inline int device_releases = 0;
+inline bool reject_affinity = false;
+inline std::vector<std::pair<int, int>> affinity;
+inline std::vector<int> sync_cores;
+inline std::vector<std::vector<int>> core_lists;
 
 // ---- observation -----------------------------------------------------------
 struct Launch {
@@ -153,8 +160,9 @@ inline std::map<unsigned long long, size_t> active_allocs; // device_addr -> all
 inline int mmap_cached_calls = 0;
 inline int mmap_nocache_calls = 0;
 inline int unmap_calls = 0;
-inline int flush_partial_calls = 0;
-inline int invalidate_partial_calls = 0;
+// QSA workers update these statistics in parallel. They do not publish data.
+inline std::atomic<int> flush_partial_calls{0};
+inline std::atomic<int> invalidate_partial_calls{0};
 inline int s2d_partial_calls = 0;
 inline int d2s_partial_calls = 0;
 inline int free_while_mapped_errors = 0;
@@ -291,6 +299,10 @@ inline void commit_pending() {
 }
 
 inline void reset() {
+  affinity.clear();
+  sync_cores.clear();
+  core_lists.clear();
+  reject_affinity = false;
   launches.clear();
   sync_points.clear();
   syncs = 0;
@@ -410,6 +422,7 @@ inline bool copied_onto_itself() {
 
 // ---- fake graph metadata ---------------------------------------------------
 struct FakeNet {
+  FakeNet() { info.core_num = 4; }
   std::string name;
   std::vector<bm_device_mem_t> in, out;
   std::vector<bm_shape_t> in_shape, out_shape;

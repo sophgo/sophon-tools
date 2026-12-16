@@ -164,6 +164,10 @@ class ModelOut(BaseModel):
     hidden_size: int = Field(description="hidden size，用于推算 embedding 维度")
     supports_sampling: bool = Field(
         description="bmodel 的 lm_head 是否支持采样；false 表示只能返回 argmax")
+    num_core: Literal[1, 2, 4] | None = Field(
+        default=None, description="BModel 的逻辑核数，清单未声明且无法推断时为 null")
+    core_list: list[int] | None = Field(
+        default=None, description="当前 worker 请求绑定的物理核，未指定时为 null", examples=[[2, 3]])
     loaded: bool = Field(description="是否已加载并可以服务请求")
     port: int | None = Field(default=None, description="worker 的 RPC 端口（未加载时为 null）")
     pid: int | None = Field(default=None, description="worker 进程号（未加载时为 null）")
@@ -336,9 +340,9 @@ class SettingsOut(BaseModel):
     """Every server-side setting, plus the bounds the console renders fields with."""
 
     model_config = _DOC
-    max_concurrent_per_model: int = Field(description="每个模型同时处理的请求数上限（1-4，按模型能力限制）",
+    max_concurrent_per_model: int = Field(description="每个模型同时处理的请求数上限（1-8，按模型能力限制）",
                                           examples=[2])
-    max_concurrency_limit: int = Field(description="上面这个字段的硬上限", examples=[3])
+    max_concurrency_limit: int = Field(description="上面这个字段的硬上限", examples=[8])
     prefix_cache_entries: int = Field(description="前缀缓存条目上限")
     prefix_cache_ttl_min: int = Field(description="未被使用的前缀缓存保留分钟数")
     max_queue: int = Field(description="排队请求上限；超出的直接 429")
@@ -359,8 +363,8 @@ class SettingsBody(BaseModel):
     """``POST /api/settings`` -- every field optional, out-of-range values clamped."""
 
     model_config = _DOC
-    max_concurrent_per_model: int | None = Field(default=None, ge=1, le=4,
-                                                 description="1-4，超出会被夹到边界")
+    max_concurrent_per_model: int | None = Field(default=None, ge=1, le=8,
+                                                 description="1-8，超出会被夹到边界")
     prefix_cache_entries: int | None = Field(default=None, ge=1, le=256)
     prefix_cache_max_mb: int | None = Field(
         default=None, ge=0, le=16384, deprecated=True,

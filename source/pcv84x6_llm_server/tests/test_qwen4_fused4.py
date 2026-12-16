@@ -184,13 +184,13 @@ def test_qwen4_128k_catalog_entry_required_files_and_discover(tmp_path):
     assert QWEN4_128K_PREFIX == "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
     assert QWEN4_128K_ARTIFACTS[0] == (
         "qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
-        19_834_540_032,
-        "c4511f52ec6cfd01e07035689f50f8a0",
+        19_937_890_304,
+        "09498079850db49469e2a54b51b890f4",
     )
     assert QWEN4_128K_ARTIFACTS[4] == (
         "model-manifest.json",
-        2_904,
-        "6c492e83d4932cfad5a57cf38ae237be",
+        4_582,
+        "82ced3a5ee7ba0e2e2fe0b4ef99143db",
     )
     assert len(entry["files"]) == 10
     assert entry["required_files"] == list(REQUIRED_FILES[QWEN4_128K_ID])
@@ -392,8 +392,17 @@ def test_qwen4_cpu_ple_51_net_inventory_and_memory_plan(tmp_path, monkeypatch):
     assert info.has_config is True
     assert info.qwen4_volume is True
 
-    # Default host mode: ION static estimate excludes ple_w4.bin + embed_w8.bin
-    monkeypatch.delenv("CV_Q4F_PLE_MEM", raising=False)
+    # The default W4 plan reserves the row cache plus the legacy W8 embedding.
+    for key in ("CV_Q4F_PLE_MEM", "CV_Q4F_PLE_CACHE_MB", "CV_Q4F_PLE_CACHE_VPP"):
+        monkeypatch.delenv(key, raising=False)
+    default = qwen4_external_memory_plan(bmodel)
+    assert default["mode"] == "emmc_direct"
+    assert default["host_bytes"] == 1024 + (256 << 20)
+    assert default["ion_extra_bytes"] == 0
+    assert estimate_static_bytes(info) == 4096
+
+    # Explicit host mode: ION static estimate excludes ple_w4.bin + embed_w8.bin
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "host")
     plan_host = qwen4_external_memory_plan(bmodel)
     assert plan_host["mode"] == "host"
     assert plan_host["host_bytes"] == 3072
@@ -413,13 +422,12 @@ def test_qwen4_cpu_ple_51_net_inventory_and_memory_plan(tmp_path, monkeypatch):
     assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=16 << 30) == "host"
     assert effective_ple_mem_mode(manifest, model_dir, avail_host_bytes=1 << 30) == "ion"
 
-    # eMMC INT4 direct mode: default 2048 MiB row cache + embed_w8.bin in Host RAM, 0 extra ION
+    # Explicit direct mode without a size uses the same budget.
     monkeypatch.setenv("CV_Q4F_PLE_MEM", "emmc_direct")
-    monkeypatch.delenv("CV_Q4F_PLE_CACHE_MB", raising=False)
-    plan_direct_def = qwen4_external_memory_plan(bmodel)
-    assert plan_direct_def["mode"] == "emmc_direct"
-    assert plan_direct_def["host_bytes"] == 1024 + 2048 * 1024 * 1024
-    assert plan_direct_def["ion_extra_bytes"] == 0
+    assert qwen4_external_memory_plan(bmodel) == default
+    for value in ("", " ", "invalid"):
+        monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", value)
+        assert qwen4_external_memory_plan(bmodel) == default
 
     monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", "1024")
     plan_direct_1g = qwen4_external_memory_plan(bmodel)
@@ -1162,3 +1170,122 @@ async def test_fused4_continuous_burst_context_limit_stop_and_concurrency():
     finally:
         await sched4.stop()
         be4._executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("networks", [169, 257])
+def test_direct_cache_vpp_budget(tmp_path, monkeypatch, networks):
+    from app.engine.qwen4.layout import qwen4_external_memory_plan
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/config.json").write_text(json.dumps(_sample_config()))
+    model = tmp_path / "qwen4.bmodel"
+    manifest = {
+        "indexer": "tpu-qsa-fused4", "model": model.name, "capacity": 131072,
+        "tile": 1, "grid": [16, 16], "logits_slab": 62080, "network_count": networks,
+        "ple_layout": "cpu_w4", "ple_file": "ple_w4.bin",
+        "embed_layout": "cpu_bf16", "embed_file": "embed_bf16.bin",
+    }
+    (tmp_path / "model-manifest.json").write_text(json.dumps(manifest))
+    (tmp_path / "ple_w4.bin").write_bytes(b"P" * 2048)
+    (tmp_path / "embed_bf16.bin").write_bytes(b"E" * 1024)
+    for key in ("CV_Q4F_PLE_MEM", "CV_Q4F_PLE_CACHE_MB", "CV_Q4F_PLE_CACHE_VPP"):
+        monkeypatch.delenv(key, raising=False)
+    default = qwen4_external_memory_plan(model)
+    assert default["mode"] == "emmc_direct"
+    assert default["host_bytes"] == 256 << 20 and default["ion_extra_bytes"] == 0
+
+    monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", "2048")
+    host = qwen4_external_memory_plan(model)
+    assert host["host_bytes"] == 2 << 30 and host["ion_extra_bytes"] == 0
+    monkeypatch.setenv("CV_Q4F_PLE_CACHE_VPP", "1")
+    vpp = qwen4_external_memory_plan(model)
+    assert (130 << 20) < vpp["host_bytes"] < (131 << 20)
+    assert vpp["ion_extra_bytes"] % 4096 == 0
+    assert 0 <= vpp["ion_extra_bytes"] + vpp["host_bytes"] - (2 << 30) < 4096
+    monkeypatch.setenv("CV_Q4F_PLE_CACHE_MB", "2049")
+    with pytest.raises(ValueError, match="2048"):
+        qwen4_external_memory_plan(model)
+    monkeypatch.setenv("CV_Q4F_PLE_MEM", "emmc_mmap")
+    assert qwen4_external_memory_plan(model)["ion_extra_bytes"] == 0
+
+
+def test_qwen4_static_shift_batch_inventory():
+    from app.engine.qwen4.layout import batch_networks, decode_batches
+
+    opts = {"ple_layout": "cpu_w4", "embed_layout": "cpu_bf16", "rope_layout": "cpu",
+                "shift_stage": True, "batched_prefill": True}
+    base = fused4_networks(_sample_config(), **opts)
+    assert len(base | batch_networks(decode_batches({"decode_batches": [1, 2, 4]}))) == 169
+    assert "qsa_select" in base
+    assert "qwen4_cb_shift_head_b3" not in batch_networks()
+    assert not batch_networks(decode_batches({}))
+    assert not batch_networks(decode_batches({"decode_batches": [1]}))
+
+    direct = fused4_networks(_sample_config(), **opts, expert_mlp_direct_views=True,
+                             qsa_select_layout="group_index_v1")
+    assert base - direct == {"qsa_select"}
+    assert direct - base == {"qwen4_pf_expert_mlp_8x", "qwen4_pf_expert_mlp_12x"}
+    manifest = {"indexer": "tpu-qsa-fused4", "shift_stage": True, "decode_batches": list(range(1, 9))}
+    wide = direct | batch_networks(decode_batches(manifest))
+    assert len(wide) == 234
+    joined = fused4_networks(_sample_config(), **opts, expert_mlp_direct_views=True,
+                             qsa_select_layout="group_index_v1", qsa_query_fused=True)
+    assert joined - direct == {f"qwen4_qsa_query_{i}" for i in range(3, 40, 4)}
+    assert len(joined | batch_networks(decode_batches(manifest))) == 244
+    windows = fused4_networks(_sample_config(), **opts, expert_mlp_direct_views=True,
+                              qsa_select_layout="group_index_v1", qsa_query_fused=True, qsa_window_fused=True)
+    assert windows - joined == {"qwen4_qsa_fa", "qwen4_qsa_shift_tail",
+                                *(f"qwen4_qsa_shift_stage_{s}" for s in range(9))}
+    assert len(windows | batch_networks(decode_batches(manifest))) == 255
+    paired = fused4_networks(_sample_config(), **opts, expert_mlp_direct_views=True,
+                             qsa_select_layout="group_index_v1", qsa_query_fused=True,
+                             qsa_window_fused=True, paired_decode_fa=True)
+    assert paired - windows == {"qwen4_pair_fa"}
+    assert len(paired | batch_networks(decode_batches(manifest))) == 256
+    sparse = fused4_networks(_sample_config(), **opts, expert_mlp_direct_views=True,
+                             qsa_select_layout="group_index_v1", qsa_query_fused=True, qsa_window_fused=True,
+                             paired_decode_fa=True, paired_qsa_fa=True)
+    assert sparse - paired == {"qwen4_pair_qsa_fa"}
+    assert len(sparse | batch_networks(decode_batches(manifest))) == 257
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), **opts, paired_qsa_fa=True)
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), paired_decode_fa=True)
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), **opts, qsa_window_fused=True)
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), **opts, qsa_query_fused=True)
+    for b in range(2, 9):
+        assert f"qwen4_cb_lm_head_b{b}" in wide
+        assert (f"qwen4_cb_scatter_b{b}" in wide) == (b > 4)
+    for bad in ([1, 2], [2, 4], [True, 2, 4], [1, 2, 4, 5], [1, 2, 3, 4, 4],
+                list(range(1, 10)), [1, 2, 3, 4.0], "124"):
+        with pytest.raises(ValueError):
+            decode_batches({**manifest, "decode_batches": bad})
+    with pytest.raises(ValueError):
+        decode_batches({**manifest, "shift_stage": False})
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), qsa_select_layout="group_index_v1")
+    with pytest.raises(ValueError):
+        fused4_networks(_sample_config(), **opts, qsa_select_layout="unsupported")
+
+
+@pytest.mark.parametrize("widths,limit", [
+    (None, 4), ([1, 2, 4], 4), ([1, 2, 3, 4], 4), ([1, 2, 4, 8], 4), (list(range(1, 9)), 8),
+])
+def test_only_declared_qwen4_widths_raise_discovery_limit(tmp_path, widths, limit):
+    from app.core.models import discover_models
+
+    folder = tmp_path / "custom-qwen4"
+    (folder / "config").mkdir(parents=True)
+    (folder / "config/config.json").write_text(json.dumps(_sample_config()))
+    (folder / "config/tiktoken.model").write_bytes(b"stub")
+    (folder / "custom.bmodel").write_bytes(b"stub")
+    manifest = {"model": "custom.bmodel", "capacity": 131072, "tile": 1, "grid": [16, 16],
+                    "logits_slab": 62080, "indexer": "tpu-qsa-fused4", "shift_stage": True,
+                    "network_count": 244 if limit == 8 else 169}
+    if widths is not None:
+        manifest["decode_batches"] = widths
+    (folder / "model-manifest.json").write_text(json.dumps(manifest))
+    info, = discover_models(tmp_path)
+    assert info.qwen4_volume and info.batch_limit == limit

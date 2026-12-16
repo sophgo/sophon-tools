@@ -293,8 +293,8 @@ def test_catalog_lists_the_release_models(client):
     assert {m["context"] for m in chat} == {131072}
     chat_by_id = {m["id"]: m for m in chat}
     qwen36 = chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]
-    assert qwen36["size_bytes"] == 20_097_392_640
-    assert qwen36["md5"] == "c5faf73d56ddd5a18af2bb30b0eb7a22", "v0.6.74 lossless BF16 lm_head build (MYS-3520)"
+    assert qwen36["size_bytes"] == 20_339_834_880
+    assert qwen36["md5"] == "93415366af1cad0832fe13aa2878d42b", "v0.6.75 lossless 540-net BF16 lm_head build (MYS-3524)"
     for m in chat:
         assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
         assert "installed" in m and m["prefix_cache"] is True
@@ -462,14 +462,14 @@ def test_settings_are_clamped_persisted_and_applied_live(client, tmp_path):
         "prefix_cache_ttl_min": 30, "max_queue": 4, "prefill_exact_tail": 5000})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["settings"]["max_concurrent_per_model"] == 4   # hard cap
+    assert body["settings"]["max_concurrent_per_model"] == 8   # hard cap
     assert body["settings"]["prefill_exact_tail"] == 1024       # clamped
     applied = body["applied"]["test-model"]
     assert applied["max_concurrent"] == 3 and applied["max_queue"] == 4
     assert applied["exact_tail"] == 1024
     assert applied["cache_ttl_s"] == 1800
     st = client.get("/api/settings").json()
-    assert st["prefix_cache_ttl_min"] == 30 and st["max_concurrency_limit"] == 4
+    assert st["prefix_cache_ttl_min"] == 30 and st["max_concurrency_limit"] == 8
     # The service-wide cache ceiling was deleted (MYS-2785) and is no longer
     # reported. The POST above sent 512 anyway and got a 200: a console built
     # before v0.6.34 posts the whole form, and a 422 would break every save.

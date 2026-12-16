@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
+from ..engine.cores import CoreList, check_core_list, worker_cores
+from ..engine.volumes import inspect_volume, volume_cores
 from . import huihui_memory, procs
 from .downloader import (
     HUIHUI_ARTIFACTS,
@@ -317,6 +319,9 @@ class ModelInfo:
     qwen35_volume: bool = False
     qwen38_volume: bool = False
     qwen36_volume: bool = False
+    # Preserve the four-session budget ceiling on older volumes even
+    # when the operator enables wider Qwen3.6 batches globally.
+    batch_limit: int = 4
     minicpmv47_volume: bool = False
     # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
     # from the loaded worker, since it depends on the bmodel's lm_head.
@@ -372,6 +377,8 @@ class ModelInfo:
     #: larger than the whole board. None until this process has loaded the model.
     measured_static_bytes: int | None = None
     resident_budget: huihui_memory.ResidentBudget | None = None
+    num_core: int | None = None
+    core_list: tuple[int, ...] | None = None
 
     def public(self, *, idle_unload_at: float | None = None) -> dict:
         """The wire form.
@@ -392,6 +399,8 @@ class ModelInfo:
             "has_config": self.has_config,
             "context_length": self.context_length,
             "supports_vision": self.supports_vision,
+            "num_core": self.num_core,
+            "core_list": list(self.core_list) if self.core_list else None,
             "hidden_size": self.hidden_size,
             # Which vector space an embedding model encodes into. Two builds with
             # the same value may serve one knowledge base; empty for every kind
@@ -632,31 +641,12 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 ocr_names = [p for p in bmodels if kind_of_bmodel(p.name) == "ocr"]
                 if ocr_names:
                     primary = sorted(ocr_names)[0]
-        from ..engine.qwen4.layout import volume_manifest
-        from ..engine.qwen35.layout import volume_manifest as qwen35_volume_manifest
-        from ..engine.qwen36.layout import volume_manifest as qwen36_volume_manifest
-        try:
-            qwen4 = volume_manifest(primary)
-        except (OSError, ValueError, AttributeError):
-            qwen4 = None
-        from ..engine.minicpmv47.layout import volume_manifest as mc47_manifest
-        try:
-            qwen35 = None if qwen4 else qwen35_volume_manifest(primary)
-        except (OSError, ValueError, AttributeError):
-            qwen35 = None
-        try:
-            qwen36 = None if (qwen4 or qwen35) else qwen36_volume_manifest(primary)
-        except (OSError, ValueError, AttributeError):
-            qwen36 = None
-        try:
-            mc47 = None if (qwen4 or qwen35 or qwen36) else mc47_manifest(primary)
-        except (OSError, ValueError, AttributeError):
-            mc47 = None
-        from ..engine.qwen38.layout import volume_manifest as qwen38_volume_manifest
-        try:
-            qwen38 = qwen38_volume_manifest(primary) if not (qwen4 or qwen35 or qwen36 or mc47) else None
-        except (OSError, ValueError, AttributeError):
-            qwen38 = None
+        family, manifest, batch_limit = inspect_volume(primary)
+        qwen4 = manifest if family == "qwen4" else None
+        qwen35 = manifest if family == "qwen35" else None
+        qwen36 = manifest if family == "qwen36" else None
+        qwen38 = manifest if family == "qwen38" else None
+        mc47 = manifest if family == "minicpmv47" else None
         meta = read_bmodel_meta(primary)
         if qwen4:
             from ..engine.qwen4.layout import external_weight_files
@@ -719,6 +709,8 @@ def discover_models(root: Path) -> list[ModelInfo]:
                 qwen38_volume=bool(qwen38),
                 qwen35_volume=bool(qwen35),
                 qwen36_volume=bool(qwen36),
+                batch_limit=batch_limit,
+                num_core=volume_cores(primary, manifest),
                 minicpmv47_volume=bool(mc47),
                 supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(qwen36) or bool(mc47) or bool(qwen38)),
                 context_length=meta["context_length"],
@@ -887,6 +879,7 @@ class ModelManager:
         decode_delay_ms: float = 0.0,
         native_lib: str | None = None,
         data_root: Path | None = None,
+        *, core_list: CoreList = None,
     ) -> None:
         self._huihui_memory = huihui_memory.SerialAllocation()
         self.check_catalog_bundle: Callable[[dict, Path], tuple[list[str], list[str]]] | None = None
@@ -907,6 +900,7 @@ class ModelManager:
             "CV84X6_DEFAULT_CONFIG", BASE / "model-config" / "qwen3_5"))
         self.backend_kind = backend_kind
         self.native_lib = native_lib
+        self.core_list = check_core_list(core_list)
         self.max_loaded = max_loaded
         self.max_concurrent_per_model = max_concurrent_per_model
         self.log_dir = Path(log_dir) if log_dir else Path("logs")
@@ -1113,6 +1107,9 @@ class ModelManager:
                 old.qwen38_volume = new.qwen38_volume
                 old.qwen35_volume = new.qwen35_volume
                 old.qwen36_volume = new.qwen36_volume
+                old.batch_limit = new.batch_limit
+                if not old.loaded and not old.operation:
+                    old.num_core = new.num_core
                 old.minicpmv47_volume = new.minicpmv47_volume
                 old.kind = new.kind
                 old.context_length = new.context_length
@@ -1351,7 +1348,9 @@ class ModelManager:
 
     def live_concurrency(self, info: ModelInfo) -> int:
         """Keep the adopted worker's serial allocation when replaying global settings."""
-        return 1 if self._uses_serial_budget(info) else self.max_concurrent_per_model
+        if self._uses_serial_budget(info):
+            return 1
+        return min(info.batch_limit, self.max_concurrent_per_model)
 
     def _admission_reserve(self, serial: bool) -> int:
         reserve = npu_reserve_bytes()
@@ -1372,7 +1371,7 @@ class ModelManager:
             return mem_limit.round_up(self.static_bytes(info) + huihui_memory.RUNTIME_BYTES)
         static = self.static_bytes(info)
         limit = mem_limit.default_limit_bytes(
-            info, max_concurrent=self.max_concurrent_for_limits, static=static)
+            info, max_concurrent=min(info.batch_limit, self.max_concurrent_for_limits), static=static)
         if not mem_limit.moe_slot_bytes(info):
             return limit
 
@@ -1820,7 +1819,7 @@ class ModelManager:
         manager assuming it matches today's file name.
         """
         config_dir = self.config_dir_for(info)
-        return [
+        cmd = [
             sys.executable, "-m", "app.engine.worker",
             "--model-id", info.model_id,
             "--port", str(port),
@@ -1830,6 +1829,9 @@ class ModelManager:
             str(Path(info.path) / info.bmodel_files[0]) if info.bmodel_files else "",
             "--config-path", str(config_dir),
         ]
+        if info.core_list:
+            cmd += ["--core-list", ",".join(map(str, info.core_list))]
+        return cmd
 
     def _match_survivor(self, info: ModelInfo, found: list[procs.ProcInfo]) -> procs.ProcInfo | None:
         """The one live process that is provably a worker for ``info``, if any.
@@ -1991,6 +1993,13 @@ class ModelManager:
                     self._remember_suspect(info, cand, port)
                     logger.warning("model %s: %s", info.model_id, info.conflict)
                     continue
+                try:
+                    info.core_list = worker_cores(cand.argv, info.num_core)
+                except ValueError as exc:
+                    info.conflict = f"pid {cand.pid} 的 core_list 与模型不兼容，无法接管 ({exc})"
+                    info.pid = cand.pid
+                    self._remember_suspect(info, cand, port)
+                    continue
                 self._register_adopted(info, cand, port)
             finally:
                 self._end(info)
@@ -2090,7 +2099,7 @@ class ModelManager:
         info.operation = None
         info.operation_since = None
 
-    async def load(self, model_id: str) -> ModelInfo:
+    async def load(self, model_id: str, *, core_list: CoreList = None) -> ModelInfo:
         """Load ``model_id``, or join the load already in flight for it.
 
         The operation field is published *before* the worker is spawned, so a
@@ -2107,7 +2116,14 @@ class ModelManager:
         info = self._models.get(model_id)
         if info is None:
             raise KeyError(f"model {model_id!r} not found on disk")
+        requested = check_core_list(core_list, info.num_core)
+
+        def check_existing() -> None:
+            if requested is not None and requested != info.core_list:
+                raise ModelBusy("模型已加载或正在加载，变更 core_list 前请先卸载")
+
         if info.loaded and self.still_loaded(info):
+            check_existing()
             # Idempotent: nothing to do, no second worker. The touch is still
             # right -- the caller asked for this model now, and "loaded already"
             # is not a reason to unload it out from under them a minute later.
@@ -2139,7 +2155,13 @@ class ModelManager:
         # same error the first caller saw.
         pending = self._loads.get(model_id)
         if pending is not None and not pending.done():
+            check_existing()
             return await asyncio.shield(pending)
+
+        placement = check_core_list(requested or self.core_list, info.num_core)
+        if placement and self.backend_kind != "native":
+            raise ValueError("core_list requires the native backend")
+        info.core_list = placement
 
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._loads[model_id] = future
@@ -2151,6 +2173,7 @@ class ModelManager:
                 # Re-check under the lock: another request may have finished
                 # (or started) while we waited.
                 if info.loaded and self.still_loaded(info):
+                    check_existing()
                     result = info
                 else:
                     if info.loaded:
@@ -2166,6 +2189,7 @@ class ModelManager:
                             f"已达到同时在线的大语言模型上限（{self.max_loaded} 个），"
                             "请先卸载一个再加载"
                         )
+                    info.core_list = placement
                     result = await self._load_locked(info)
         except BaseException as exc:
             if not future.done():
@@ -2176,6 +2200,8 @@ class ModelManager:
             raise
         finally:
             self._loads.pop(model_id, None)
+            if not info.loaded:
+                info.core_list = None
         if not future.done():
             future.set_result(result)
         return result
@@ -3556,7 +3582,7 @@ class ModelManager:
         # here: they are this run's settings, not part of what makes the process
         # recognisable as this model's worker.
         cmd = self._worker_cmdline(info, port)
-        spawn_concurrency = self.max_concurrent_per_model
+        spawn_concurrency = min(info.batch_limit, self.max_concurrent_per_model)
         cmd += [
             "--max-concurrent", str(spawn_concurrency),
             "--cache-entries", str(self.cache_entries),
@@ -4011,6 +4037,7 @@ class ModelManager:
         self._workers.pop(info.model_id, None)
         info.resident_budget = None
         info.loaded = False
+        info.core_list = None
         info.adopted = False
         info.pid = None
         info.port = None

@@ -1,8 +1,6 @@
-"""Native 4-core static fused MiniCPM-V-4.7-35B-A3B EngineBackend & multi-slot Session."""
+"""Native static fused MiniCPM-V-4.7-35B-A3B EngineBackend & multi-slot Session."""
 from __future__ import annotations
 
-import asyncio
-import collections
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 from dataclasses import dataclass
@@ -10,13 +8,12 @@ import json
 import os
 from pathlib import Path
 import re
-import threading
-import time
 from typing import Sequence
 
 import numpy as np
 
-from ..base import EngineBackend, Session
+from ..base import EngineBackend
+from ..fused_session import SlotSession, run_native
 from ..prefix_cache import default_max_bytes
 from .layout import expected_networks, volume_manifest
 from .vision import (
@@ -29,23 +26,6 @@ from .vision import (
 from .volume import MiniCPMV47Volume
 
 _IMAGE_MARKER_RE = re.compile(r"<\|vision_start\|><\|image_pad\|><\|vision_end\|>|<\|image_pad\|>")
-
-
-async def _run(fn, *args, executor=None):
-    if executor is not None:
-        loop = asyncio.get_running_loop()
-        job = loop.run_in_executor(executor, fn, *args)
-        try:
-            return await asyncio.shield(job)
-        except asyncio.CancelledError:
-            await job
-            raise
-    job = asyncio.create_task(asyncio.to_thread(fn, *args))
-    try:
-        return await asyncio.shield(job)
-    except asyncio.CancelledError:
-        await job
-        raise
 
 
 class _NativeTokenizer:
@@ -205,6 +185,7 @@ class MiniCPMV47Backend(EngineBackend):
         lib_path: str | Path | None = None,
         dev_id: int = 0,
         downsample_mode: str | None = None,
+        *, core_list=None,
     ) -> None:
         model = Path(model_path)
         manifest = volume_manifest(model)
@@ -232,7 +213,7 @@ class MiniCPMV47Backend(EngineBackend):
         lib = lib_path or os.getenv("CV84X6_LLM_LIB") or (
             Path(__file__).resolve().parents[3] / "lib/libcv84x6_llm.so"
         )
-        self.volume = MiniCPMV47Volume(model, lib, dev_id, self.config, manifest)
+        self.volume = MiniCPMV47Volume(model, lib, dev_id, self.config, manifest, core_list=core_list)
         try:
             exp_nets = expected_networks(self.config, manifest)
             if exp_nets != self.volume.networks or len(exp_nets) != manifest["network_count"]:
@@ -271,6 +252,10 @@ class MiniCPMV47Backend(EngineBackend):
     def supports_batch(self) -> bool:
         return getattr(self.volume, "supports_batch", False)
 
+    @property
+    def max_decode_batch(self) -> int:
+        return int(getattr(self.volume, "max_batch", 4)) if self.supports_batch else 1
+
     def kv_peak_rows(self, tokens: int) -> int:
         return self.request_peak_rows(tokens, tokens)
 
@@ -307,7 +292,7 @@ class MiniCPMV47Backend(EngineBackend):
         if not all(s.owner is self and s.batch_ready for s in sessions):
             raise ValueError("Sessions must be ready on this backend")
         tokens = [s.pending for s in sessions]
-        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+        result = await run_native(self.volume.step_batch, [s._slot_id for s in sessions],
                             tokens, executor=self._executor)
         for s, pending, nxt in zip(sessions, tokens, result):
             s.consumed_tokens.append(pending)
@@ -408,32 +393,11 @@ class MiniCPMV47Backend(EngineBackend):
                     self._executor = None
 
 
-class MiniCPMV47Session(Session):
-    """Multi-slot zero-copy ION session with max-ahead=1 NPU decode burst overlap."""
+class MiniCPMV47Session(SlotSession):
+    """SigLIP image runs and MiniCPM tokenizer on the shared slot pipeline."""
 
-    def __init__(self, owner: MiniCPMV47Backend) -> None:
-        self.owner = owner
-        self.volume = owner.volume
-        self._executor = owner._executor
-        self._closed = False
-        self._slot_id = self.volume.create_session()
-        self.consumed_tokens: list[int] = []
-        self._token_len = 0
-        self._slot_len = 0
-        self.next_id: int | None = None
-        self.pending: int | None = None
-
-        self._burst_lock = threading.Lock()
-        self._burst_cond = threading.Condition(self._burst_lock)
-        self._burst_ready: collections.deque = collections.deque()
-        self._burst_stop = False
-        self._burst_done = True
-        self._burst_fut = None
-        self._burst_event = None
-
-    @property
-    def token_len(self) -> int:
-        return 0 if self._closed else self._token_len
+    family = "MiniCPM-V-4.7"
+    snapshot_type = MiniCPMV47Snapshot
 
     def _append_sync(self, tokens) -> None:
         if isinstance(tokens, MiniCPMV47Prompt) and tokens.images:
@@ -471,191 +435,9 @@ class MiniCPMV47Session(Session):
         self.consumed_tokens.extend(tokens)
         self._slot_len += len(tokens)
 
-    def pause_prefetch(self) -> None:
-        with self._burst_cond:
-            self._burst_stop = True
-            self._burst_cond.notify_all()
-
-    async def _drain_inflight(self, suppress_error: bool = False) -> None:
-        self.pause_prefetch()
-        fut = self._burst_fut
-        if fut is not None:
-            self._burst_fut = None
-            try:
-                await fut
-            except BaseException:
-                if not suppress_error:
-                    raise
-        with self._burst_cond:
-            self._burst_ready.clear()
-            self._burst_done = True
-            self._burst_event = None
-
-    async def drain_prefetch(self) -> None:
-        await self._drain_inflight(suppress_error=True)
-
-    async def feed_prompt(self, tokens) -> None:
-        await self._drain_inflight()
-        await _run(self._append_sync, tokens, executor=self._executor)
-        self._token_len = self._slot_len
-        self.pending = None
-
-    def _burst_worker(
-        self, first_tok, max_steps, stop_ids, context_limit, gen_copy, is_looping_fn, loop, ev
-    ) -> None:
-        def _notify():
-            try:
-                loop.call_soon_threadsafe(ev.set)
-            except RuntimeError:
-                pass
-
-        cur = first_tok
-        produced = 0
-        try:
-            while produced < max_steps:
-                with self._burst_cond:
-                    if self._burst_stop or self._closed:
-                        break
-                t0 = time.monotonic()
-                self._append_sync([cur])
-                dt = time.monotonic() - t0
-                nxt = self.next_id
-                if nxt is None:
-                    raise RuntimeError("MiniCPM-V-4.7 decode requires a nonempty prompt")
-                produced += 1
-                will_end = (
-                    (nxt in stop_ids)
-                    or (produced >= max_steps)
-                    or (self._slot_len >= context_limit)
-                )
-                if not will_end and is_looping_fn is not None:
-                    gen_copy.append(nxt)
-                    if is_looping_fn(gen_copy):
-                        will_end = True
-                with self._burst_cond:
-                    self._burst_ready.append((nxt, dt))
-                    stop_now = will_end or self._burst_stop or self._closed
-                _notify()
-                if stop_now:
-                    break
-                cur = nxt
-                with self._burst_cond:
-                    while len(self._burst_ready) >= 2 and not self._burst_stop and not self._closed:
-                        self._burst_cond.wait()
-                    if self._burst_stop or self._closed:
-                        break
-        except BaseException as exc:
-            with self._burst_cond:
-                self._burst_ready.append((None, exc))
-            _notify()
-        finally:
-            with self._burst_cond:
-                self._burst_done = True
-            _notify()
-
-    def start_prefetch_burst(
-        self,
-        *,
-        max_steps: int,
-        stop_ids=None,
-        context_limit: int = 0,
-        generated_prefix=(),
-        is_looping_fn=None,
-    ) -> bool:
-        if self._closed or self.pending is None or max_steps <= 0:
-            return False
-        if self._burst_fut is not None:
-            if not self._burst_fut.done():
-                return True
-            self._burst_fut = None
-        with self._burst_cond:
-            if self._burst_ready:
-                return True
-            self._burst_stop = False
-            self._burst_done = False
-        first_tok = self.pending
-        stops = self.owner.stops if stop_ids is None else stop_ids
-        ctx_lim = (self.volume.capacity - 1) if context_limit <= 0 else context_limit
-        gen_copy = list(generated_prefix) if is_looping_fn is not None else []
-        loop = asyncio.get_running_loop()
-        ev = asyncio.Event()
-        self._burst_event = ev
-        self._burst_fut = loop.run_in_executor(
-            self._executor,
-            self._burst_worker,
-            first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
-        )
-        return True
-
     @property
     def prefetch_solo_only(self):
         return self.owner.supports_batch
-
-    @property
-    def batch_ready(self) -> bool:
-        # Drain a paused burst before consuming its last token in a batch.
-        return (not self._closed and self.pending is not None and
-                self._burst_fut is None and not self._burst_ready)
-
-    async def step_timed(self) -> tuple[int, float, bool]:
-        while self._burst_fut is not None or self._burst_ready:
-            with self._burst_cond:
-                if self._burst_ready:
-                    tok, payload = self._burst_ready.popleft()
-                    self._burst_cond.notify_all()
-                    has_item = True
-                    done_now = False
-                elif self._burst_done:
-                    has_item = False
-                    done_now = True
-                else:
-                    has_item = False
-                    done_now = False
-                    ev = self._burst_event
-                    if ev is not None:
-                        ev.clear()
-            if has_item:
-                if tok is None:
-                    await self._drain_inflight(suppress_error=True)
-                    raise payload
-                self._token_len += 1
-                self.pending = tok
-                return tok, payload, False
-            if done_now:
-                fut = self._burst_fut
-                self._burst_fut = None
-                if fut is not None:
-                    try:
-                        await fut
-                    except BaseException:
-                        pass
-                break
-            try:
-                await ev.wait()
-            except asyncio.CancelledError:
-                await self._drain_inflight(suppress_error=True)
-                raise
-
-        if self.pending is not None:
-            t0 = time.monotonic()
-            await _run(self._append_sync, [self.pending], executor=self._executor)
-            dt = time.monotonic() - t0
-            if self.next_id is None:
-                raise RuntimeError("MiniCPM-V-4.7 decode requires a nonempty prompt")
-            self._token_len = self._slot_len
-            self.pending = self.next_id
-            return self.next_id, dt, False
-        if self.next_id is None:
-            raise RuntimeError("MiniCPM-V-4.7 decode requires a nonempty prompt")
-        self.pending = self.next_id
-        return self.next_id, 0.0, True
-
-    async def step(self) -> int:
-        tok, _, _ = await self.step_timed()
-        return tok
-
-    def is_stop_token(self, token: int) -> bool:
-        return token in self.owner.stops
 
     def decode_bytes(self, tokens: Sequence[int]) -> bytes:
         filtered = [int(t) for t in tokens if t not in self.owner.stops]
@@ -665,29 +447,3 @@ class MiniCPMV47Session(Session):
 
     def decode(self, tokens: Sequence[int]) -> str:
         return self.decode_bytes(tokens).decode("utf-8", errors="replace")
-
-    async def snapshot(self, token_len: int) -> MiniCPMV47Snapshot:
-        await self._drain_inflight()
-        self._token_len = self._slot_len
-        if self.next_id is None or token_len != self._slot_len:
-            raise ValueError("MiniCPM-V-4.7 snapshots require the exact consumed prefix")
-        blob, size = await _run(
-            self.volume.snapshot_slot, self._slot_id, self.owner.host_cache_cap, executor=self._executor
-        )
-        return MiniCPMV47Snapshot(tuple(self.consumed_tokens), self.next_id, blob, size)
-
-    async def restore(self, snap: MiniCPMV47Snapshot) -> None:
-        await self._drain_inflight()
-        await _run(self.volume.restore_slot, self._slot_id, snap.state, executor=self._executor)
-        self.consumed_tokens = list(snap.tokens)
-        self._slot_len = len(snap.tokens)
-        self._token_len = len(snap.tokens)
-        self.next_id, self.pending = snap.next_id, None
-
-    async def close(self) -> None:
-        if self._closed:
-            return
-        await self._drain_inflight(suppress_error=True)
-        self._closed = True
-        self._token_len = 0
-        self.volume.destroy_session(self._slot_id)

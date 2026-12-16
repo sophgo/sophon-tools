@@ -19,6 +19,7 @@
 // are not: a variable-length input runs the dynamic launch path, which sets the
 // sequence dimensions from the real token count.
 
+#include "cv84x6_device.h"
 #include "aux_engine.h"
 #include "embed_engine.h"
 
@@ -43,6 +44,7 @@ constexpr int kNpuHeapMask = 3;
 }  // namespace
 
 struct EmbedEngine::Impl {
+  LaunchPlan plan_;
   bm_handle_t handle = nullptr;
   void* bmrt = nullptr;
   std::mutex mu;  // one NPU: launches are serialised
@@ -85,7 +87,7 @@ struct EmbedEngine::Impl {
                               net->output_dtypes[i],
                               net->stages[0].output_shapes[i]);
     }
-    if (!bmrt_launch_tensor_ex(bmrt, net->name, in.data(), net->input_num,
+    if (!plan_.launch(bmrt, net->name, in.data(), net->input_num,
                                out.data(), net->output_num, true, false)) {
       return fail(std::string("launch failed: ") + net->name);
     }
@@ -116,7 +118,7 @@ struct EmbedEngine::Impl {
       in[2].shape.dims[2] = real_len;
       in[2].shape.dims[3] = real_len;
     }
-    if (!bmrt_launch_tensor_ex(bmrt, net->name, in.data(), net->input_num,
+    if (!plan_.launch(bmrt, net->name, in.data(), net->input_num,
                                out.data(), net->output_num, true, false)) {
       return fail(std::string("dynamic launch failed: ") + net->name);
     }
@@ -133,7 +135,6 @@ EmbedEngine::~EmbedEngine() {
     bm_free_device(impl_->handle, impl_->dev_buffer);
   }
   if (impl_->bmrt) bmrt_destroy(impl_->bmrt);
-  if (impl_->handle) bm_dev_free(impl_->handle);
   delete impl_;
 }
 
@@ -142,22 +143,27 @@ int EmbedEngine::hidden_size() const { return impl_->hidden_size; }
 std::string EmbedEngine::last_error() const { return impl_->last_error; }
 
 bool EmbedEngine::load(const std::string& model_path, int dev_id) {
+  return load_with_cores(model_path, dev_id, {});
+}
+
+bool EmbedEngine::load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores) {
   Impl& e = *impl_;
-  if (bm_dev_request(&e.handle, dev_id) != BM_SUCCESS) {
-    return e.fail("bm_dev_request failed");
-  }
+  e.handle = cv84x6::open_device(dev_id, e.plan_, cores);
+  if (!e.handle)
+    return e.fail("cannot open device with requested core_list");
   e.bmrt = bmrt_create(e.handle);
   if (!e.bmrt) return e.fail("bmrt_create failed");
   bmrt_set_flags(e.bmrt, BM_RUNTIME_SHARE_MEM);
   if (!bmrt_load_bmodel(e.bmrt, model_path.c_str())) {
     return e.fail("bmrt_load_bmodel failed (wrong chip or corrupt file?)");
   }
+  if (!e.plan_.inspect(e.bmrt)) return e.fail("inconsistent BModel core count");
 
   for (int i = 0; i < bmrt_get_network_number(e.bmrt); ++i) {
     const char* name = bmrt_get_network_name(e.bmrt, i);
     if (name && std::strcmp(name, "embed_tokens") == 0) {
       try {
-        e.fused = std::make_unique<aux::FusedEmbed>(e.handle, e.bmrt);
+        e.fused = std::make_unique<aux::FusedEmbed>(e.handle, e.bmrt, e.plan_);
         e.seq_len = 2048;
         e.hidden_size = 1024;
         return true;
@@ -317,7 +323,7 @@ bool EmbedEngine::forward(const int32_t* tokens, int n, int dim, float* out) {
     }
     out_mem = block->stages[0].output_mems[0];
   }
-  if (bm_thread_sync(e.handle) != BM_SUCCESS) return e.fail("bm_thread_sync failed");
+  if (e.plan_.sync(e.handle) != BM_SUCCESS) return e.fail("bm_thread_sync failed");
 
   // Last-token pooling. Every row is copied because the output memory may be
   // bf16/fp16 with no strided read available on the device; the reference does

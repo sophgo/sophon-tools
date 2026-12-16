@@ -490,3 +490,36 @@ def test_native_ion_estimate_includes_external_table(tmp_path, monkeypatch):
     baseline = estimate_static_bytes(info)
     monkeypatch.setenv("CV_Q35F_EMBED_MEM", "ion")
     assert estimate_static_bytes(info) == baseline + 8192
+
+
+def test_upgraded_190net_layout_and_batch_limit_8(tmp_path: Path) -> None:
+    from app.engine.qwen35.layout import decode_batches
+
+    bmodel = _populate_volume(tmp_path, dir_name="qwen3.5-4b-128k-opt", with_embed=False)
+    (bmodel.parent / "embed_bf16.bin").write_bytes(bytes(4096))
+    windows = [
+        64, 256, 512, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 33024,
+        49408, 65792, 98560, 131072,
+    ]
+    man = dict(
+        json.loads((bmodel.parent / "model-manifest.json").read_text()),
+        embed_layout="cpu_bf16",
+        embed_file="embed_bf16.bin",
+        windows=windows,
+        kv_page_rows=2048,
+        decode_batches=list(range(2, 9)),
+        cb_fa_batches=list(range(2, 9)),
+        cb_segment_batches=list(range(2, 9)),
+        network_count=190,
+    )
+    (bmodel.parent / "model-manifest.json").write_text(json.dumps(man))
+    cfg = json.loads((bmodel.parent / "config/config.json").read_text())
+    nets = fused4_networks(cfg, man)
+    assert len(nets) == 190
+    assert "qwen35_kv_pack" in nets and "qwen35_kv_unpack" in nets
+    assert "qwen35_cb_fa_b8" in nets and "qwen35_cb_segment_7_b8" in nets and "qwen35_cb_pre_7_b8" in nets
+    assert decode_batches(man) == tuple(range(2, 9))
+
+    info, = discover_models(tmp_path)
+    assert info.qwen35_volume is True
+    assert info.batch_limit == 8

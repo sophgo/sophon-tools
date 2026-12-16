@@ -17,6 +17,7 @@ from typing import AsyncIterator
 
 import numpy as np
 
+from .cores import CoreList, core_kwargs, open_aux
 from .aux_backend import (
     MAX_AUDIO_SECONDS,
     MIN_AUDIO_SECONDS,
@@ -150,13 +151,13 @@ class _FireRedLib:
 class FireRedAsr2NativeEngine:
     """Thin thread-safe ctypes handle over ``cv84x6::FireRedAsr2Engine``."""
 
-    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0) -> None:
+    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0, *, core_list: CoreList = None) -> None:
         self._lib = _FireRedLib(lib_path)
         self._lock = threading.Lock()
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_firered_asr2_create(
-            model_path.encode("utf-8"), int(dev_id), ctypes.byref(err)
-        )
+        handle = open_aux(
+            self._lib.lib, "cv_firered_asr2_create", core_list,
+            model_path.encode("utf-8"), int(dev_id), ctypes.byref(err))
         if not handle:
             raise AuxNativeError(self._lib.error(err))
         self._handle = handle
@@ -365,6 +366,7 @@ class FireRedAsr2Backend(AsrStreaming):
         dev_id: int = 0,
         max_queue: int = 16,
         *,
+        core_list: CoreList = None,
         beam_size: int | None = None,
         softmax_smoothing: float | None = None,
         length_penalty: float | None = None,
@@ -377,7 +379,7 @@ class FireRedAsr2Backend(AsrStreaming):
         self._cmvn = KaldiCmvn.from_file(cmvn_path)
         self._dict = FireRedDict.from_file(dict_path)
         self._engine = FireRedAsr2NativeEngine(
-            model_path, lib_path or _default_lib_path(), dev_id
+            model_path, lib_path or _default_lib_path(), dev_id, **core_kwargs(core_list)
         )
         try:
             self._gate = _Serialised(max_queue)

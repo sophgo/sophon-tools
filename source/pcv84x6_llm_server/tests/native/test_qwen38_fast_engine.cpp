@@ -1153,6 +1153,38 @@ void test_speculative_prefix() {
   CHECK(choose_kv_target(4352, 131072, {8448, 4352}) == 8448, "next decode row");
   CHECK(choose_kv_target(4352, 4352, {8448, 4352}) == 4352, "at capacity");
   CHECK(choose_kv_target(4353, 4352, {8448, 4352}) < 0, "reject overflow");
+
+  const std::vector<int> wins = {
+      64, 256, 1024, 2304, 4352, 8448, 12544, 16640,
+      24832, 33024, 49408, 65792, 98560, 131072};
+  CHECK(kv_prefix_pages(8448, wins, 2048) == 0, "no packed pages at 8448");
+  CHECK(kv_prefix_pages(12544, wins, 2048) == 4, "4 packed pages at 12544");
+  CHECK(kv_prefix_pages(16640, wins, 2048) == 6, "6 packed pages at 16640");
+  CHECK(kv_prefix_pages(65792, wins, 2048) == 24, "24 packed pages at 65792");
+  CHECK(kv_prefix_pages(131072, wins, 2048) == 48, "48 packed pages at 131072");
+
+  const std::vector<int> b8 = {2, 3, 4, 5, 6, 7, 8};
+  CHECK(pick_cb_batch(3, b8) == 3, "exact width b=3");
+  CHECK(pick_cb_batch(8, b8) == 8, "exact width b=8");
+  CHECK(pick_cb_batch(9, b8) == -1, "reject width > 8");
+  CHECK(pick_cb_batch(3, {2, 4}) == 4, "legacy width pads 3 -> 4");
+
+  std::unordered_map<int, std::vector<int>> mqs = {
+      {20480, {256}},
+      {24832, {256, 64, 16, 1}},
+      {36864, {128}},
+      {49408, {128, 64, 16, 1}},
+  };
+  int out_mk = 0, out_mq = 0;
+  CHECK(pick_pf_fa_tile(18432, 2048, 24832, mqs, out_mk, out_mq) &&
+            out_mk == 20480 && out_mq == 256,
+        "interpolated K-window 20480 selected for 18K+2K");
+  CHECK(pick_pf_fa_tile(34816, 2048, 49408, mqs, out_mk, out_mq) &&
+            out_mk == 36864 && out_mq == 128,
+        "interpolated K-window 36864 selected for 34K+2K");
+  CHECK(pick_pf_fa_tile(34816, 4, 49408, mqs, out_mk, out_mq) &&
+            out_mk == 49408 && out_mq == 1,
+        "short continuation falls back to q=1 canonical window");
 }
 
 int main() {

@@ -1,7 +1,7 @@
 # 管理 API 文档
 
 本文件由 `tools/gen_admin_api_doc.py` 从服务的 OpenAPI 文档生成（当前服务版本
-`0.6.74`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
+`0.6.75`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
 两者是否一致。手写的几节（本节的约定、错误码、分页与时间格式、`/v1` 的文档）写在生成
 脚本里，其余全部来自 `app/api/*.py` 的注解与 `app/api/admin_schemas.py` 的模型。
 
@@ -437,9 +437,24 @@ curl -s -X DELETE http://<板子>:8000/api/models/{model_id} \
 
 **加载一个模型**
 
-加载完成才返回（`loaded: true`），35B 需几十秒。重复调用是幂等的：已加载时直接返回当前状态。设备内存不足、静态占用超过本模型上限、或已有无法确认归属的同名进程时返回 409，`code` 分别是 `device_memory_insufficient` / `model_mem_limit_exceeded` / `model_conflict`。
+加载完成才返回（`loaded: true`），35B 需几十秒。可选的 `core_list` 仅适用于 native 后端。省略时，已有 worker 保持原绑定，新 worker 使用服务默认值。未配置默认值时由 BMRT 调度。编号、顺序或已知核数不符返回 422。已加载或加载中指定不同的核列表返回 409，需先卸载。设备内存不足、静态占用超过本模型上限、或已有无法确认归属的同名进程时返回 409，`code` 分别是 `device_memory_insufficient` / `model_mem_limit_exceeded` / `model_conflict`。
 
 路径参数：`model_id`
+
+请求体 `application/json`：
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `core_list` | int[] | 可选 | 连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。 |
+
+```json
+{
+  "core_list": [
+    2,
+    3
+  ]
+}
+```
 
 响应 `200 application/json`：
 
@@ -452,7 +467,9 @@ curl -s -X DELETE http://<板子>:8000/api/models/{model_id} \
 
 ```bash
 curl -s -X POST http://<板子>:8000/api/models/{model_id}/load \
-  -H "Authorization: Bearer $CV84X6_KEY"
+  -H "Authorization: Bearer $CV84X6_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"core_list": [2, 3]}'
 ```
 
 #### `GET /api/models/{model_id}/log`
@@ -695,7 +712,7 @@ curl -s -X POST http://<板子>:8000/api/models/{model_id}/update \
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-4，按模型能力限制） |
+| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-8，按模型能力限制） |
 | `max_concurrency_limit` | int | 必填 | 上面这个字段的硬上限 |
 | `prefix_cache_entries` | int | 必填 | 前缀缓存条目上限 |
 | `prefix_cache_ttl_min` | int | 必填 | 未被使用的前缀缓存保留分钟数 |
@@ -2527,6 +2544,12 @@ The one error shape of the management API (MYS-2676).
 |---|---|---|---|
 | `keys` | object[] | 必填 | 全部 key，含已吊销的 |
 
+#### `LoadOptions`
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `core_list` | int[] | 可选 | 连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。 |
+
 #### `LogLineOut`
 
 | 字段 | 类型 | | 说明 |
@@ -2597,6 +2620,8 @@ One model on disk, with its live state and its memory accounting.
 | `supports_vision` | bool | 必填 | 是否接受图片输入 |
 | `hidden_size` | int | 必填 | hidden size，用于推算 embedding 维度 |
 | `supports_sampling` | bool | 必填 | bmodel 的 lm_head 是否支持采样；false 表示只能返回 argmax |
+| `num_core` | `1` \| `2` \| `4` | 可选 | BModel 的逻辑核数，清单未声明且无法推断时为 null |
+| `core_list` | int[] | 可选 | 当前 worker 请求绑定的物理核，未指定时为 null |
 | `loaded` | bool | 必填 | 是否已加载并可以服务请求 |
 | `port` | int | 可选 | worker 的 RPC 端口（未加载时为 null） |
 | `pid` | int | 可选 | worker 进程号（未加载时为 null） |
@@ -2873,7 +2898,7 @@ Every server-side setting, plus the bounds the console renders fields with.
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-4，按模型能力限制） |
+| `max_concurrent_per_model` | int | 必填 | 每个模型同时处理的请求数上限（1-8，按模型能力限制） |
 | `max_concurrency_limit` | int | 必填 | 上面这个字段的硬上限 |
 | `prefix_cache_entries` | int | 必填 | 前缀缓存条目上限 |
 | `prefix_cache_ttl_min` | int | 必填 | 未被使用的前缀缓存保留分钟数 |

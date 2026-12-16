@@ -402,6 +402,8 @@ int main(int argc, char** argv) {
   test_a_failed_install_keeps_the_matrix_that_was_already_pending();
   test_the_error_text_a_caller_holds_is_not_the_engines_buffer();
 
+  for (auto* n : fake_bm::nets) delete n;
+  fake_bm::nets.clear();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

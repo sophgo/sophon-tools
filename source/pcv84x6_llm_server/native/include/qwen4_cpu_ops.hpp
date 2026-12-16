@@ -307,7 +307,8 @@ class PleRowCache {
 
   struct Partition {
     std::vector<SetMeta> meta;
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> owned;
+    uint8_t* rows = nullptr;
     size_t num_sets = 0;
     uint32_t row_stride = 0;
     std::atomic<uint64_t> used_rows{0};
@@ -316,14 +317,15 @@ class PleRowCache {
     void clear() {
       meta.clear();
       meta.shrink_to_fit();
-      data.clear();
-      data.shrink_to_fit();
+      rows = nullptr;
+      owned.clear();
+      owned.shrink_to_fit();
       num_sets = 0;
       row_stride = 0;
       used_rows.store(0, std::memory_order_relaxed);
     }
 
-    void init(uint64_t budget_bytes, uint32_t stride) {
+    void init(uint64_t budget_bytes, uint32_t stride, uint8_t* storage) {
       clear();
       if (budget_bytes == 0 || stride == 0) return;
       const uint64_t set_bytes = sizeof(SetMeta) + uint64_t(kWays) * stride;
@@ -332,7 +334,8 @@ class PleRowCache {
       row_stride = stride;
       num_sets = static_cast<size_t>(nsets);
       meta.assign(num_sets, SetMeta{});
-      data.resize(num_sets * kWays * row_stride);
+      if (!storage) owned.resize(num_sets * kWays * row_stride);
+      rows = storage ? storage : owned.data();
       used_rows.store(0, std::memory_order_relaxed);
     }
 
@@ -354,7 +357,7 @@ class PleRowCache {
         const uint32_t t = sm.tags[w];
         if ((t & (kTagValid | kTagKeyMask)) == want) {
           sm.tags[w] = t | kTagRef;
-          std::memcpy(dst_row, data.data() + (s * kWays + w) * row_stride, row_stride);
+          std::memcpy(dst_row, rows + (s * kWays + w) * row_stride, row_stride);
           return true;
         }
       }
@@ -394,7 +397,7 @@ class PleRowCache {
         if ((t & kTagValid) == 0u || (t & kTagRef) == 0u) {
           if ((t & kTagValid) == 0u) used_rows.fetch_add(1, std::memory_order_relaxed);
           sm.tags[h] = want | ref_bit;
-          std::memcpy(data.data() + (s * kWays + h) * row_stride, src_row, row_stride);
+          std::memcpy(rows + (s * kWays + h) * row_stride, src_row, row_stride);
           sm.hand = static_cast<uint8_t>((h + 1u) & (kWays - 1u));
           return;
         }
@@ -402,20 +405,30 @@ class PleRowCache {
         h = (h + 1u) & (kWays - 1u);
       }
       sm.tags[h] = want | ref_bit;
-      std::memcpy(data.data() + (s * kWays + h) * row_stride, src_row, row_stride);
+      std::memcpy(rows + (s * kWays + h) * row_stride, src_row, row_stride);
       sm.hand = static_cast<uint8_t>((h + 1u) & (kWays - 1u));
     }
 
     uint64_t capacity_rows() const { return uint64_t(num_sets) * kWays; }
     uint64_t memory_bytes() const {
-      return uint64_t(meta.size()) * sizeof(SetMeta) + uint64_t(data.size());
+      return uint64_t(meta.size()) * sizeof(SetMeta) + capacity_rows() * row_stride;
     }
   };
 
-  void init(uint64_t budget_bytes, uint32_t row_stride,
-            uint32_t bigram_boundary = 0, int bigram_pct = 60) {
+  // Partitioning rounds each set count down. A single contiguous payload
+  // of this size therefore covers both the split and unsplit configurations.
+  static uint64_t payload_bound(uint64_t budget_bytes, uint32_t stride) {
+    const uint64_t data_bytes = uint64_t(kWays) * stride;
+    return (budget_bytes / (sizeof(SetMeta) + data_bytes)) * data_bytes;
+  }
+
+  // Optional non-owning CPU mapping. Only rows with a valid tag may be read.
+  bool init(uint64_t budget_bytes, uint32_t row_stride,
+            uint32_t bigram_boundary = 0, int bigram_pct = 60,
+            uint8_t* storage = nullptr, uint64_t storage_bytes = 0) {
     clear();
-    if (budget_bytes == 0 || row_stride == 0) return;
+    if (budget_bytes == 0 || row_stride == 0) return true;
+    if (storage && storage_bytes < payload_bound(budget_bytes, row_stride)) return false;
     row_stride_ = row_stride;
     bigram_boundary_ = bigram_boundary;
     if (bigram_boundary > 0 && bigram_pct > 0 && bigram_pct < 100) {
@@ -424,13 +437,15 @@ class PleRowCache {
       const uint64_t set_bytes = sizeof(SetMeta) + uint64_t(kWays) * row_stride;
       if (bi_budget >= set_bytes && tri_budget >= set_bytes) {
         dual_partition_ = true;
-        bigram_part_.init(bi_budget, row_stride);
-        trigram_part_.init(tri_budget, row_stride);
-        return;
+        bigram_part_.init(bi_budget, row_stride, storage);
+        if (storage) storage += bigram_part_.capacity_rows() * row_stride;
+        trigram_part_.init(tri_budget, row_stride, storage);
+        return true;
       }
     }
     dual_partition_ = false;
-    bigram_part_.init(budget_bytes, row_stride);
+    bigram_part_.init(budget_bytes, row_stride, storage);
+    return true;
   }
 
   void clear() {
@@ -532,7 +547,7 @@ class PleRowCache {
           const bool is_ref = ((t & kTagRef) != 0u);
           if (ref_only != is_ref) continue;
           const uint32_t key = t & kTagKeyMask;
-          const uint8_t* row_p = part.data.data() + (s * kWays + w) * row_stride_;
+          const uint8_t* row_p = part.rows + (s * kWays + w) * row_stride_;
           const size_t pos = out_buf.size();
           out_buf.resize(pos + record_bytes);
           std::memcpy(out_buf.data() + pos, &key, 4);

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "cv84x6_cores.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -39,6 +41,7 @@ class Engine {
   Engine& operator=(const Engine&) = delete;
 
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
 
   // All shapes come from the bmodel graphs, never from config.json.
   int num_layers() const;

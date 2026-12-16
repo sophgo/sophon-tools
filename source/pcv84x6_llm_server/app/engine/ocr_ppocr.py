@@ -43,6 +43,7 @@ from typing import Sequence
 
 from .aux_backend import AuxRequestError, _Serialised
 from .aux_native import AuxNativeError, NetEngine
+from .cores import CoreList, check_core_list, core_kwargs, open_aux
 
 logger = logging.getLogger(__name__)
 
@@ -413,13 +414,15 @@ def det_input(bgr, cfg: OcrConfig):
     if (resize_h, resize_w) != (h, w):
         bgr = cv2.resize(bgr, (resize_w, resize_h), interpolation=cv2.INTER_LINEAR)
 
-    img = bgr.astype(np.float32) / 255.0
-    img = (img - np.array(cfg.det_mean, dtype=np.float32)) / np.array(
-        cfg.det_std, dtype=np.float32)
-    img = np.transpose(img, (2, 0, 1))
+    # Fuse (x / 255 - mean) / std into x * scale + offset to avoid redundant full-frame copies.
+    inv_std = np.array([1.0 / (255.0 * s) for s in cfg.det_std], dtype=np.float32)
+    bias = np.array([-m / s for m, s in zip(cfg.det_mean, cfg.det_std)], dtype=np.float32)
+    img = bgr.astype(np.float32)
+    img *= inv_std
+    img += bias
 
     padded = np.zeros((3, side, side), dtype=np.float32)
-    padded[:, :resize_h, :resize_w] = img
+    padded[:, :resize_h, :resize_w] = np.transpose(img, (2, 0, 1))
     return padded[None, ...], (h, w, resize_h, resize_w)
 
 
@@ -578,7 +581,17 @@ def crop_quad(bgr, box):
     h = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
     if w < 2 or h < 2:
         return None
+    img_h, img_w = bgr.shape[:2]
+    x0 = max(0, int(np.floor(pts[:, 0].min())) - 2)
+    y0 = max(0, int(np.floor(pts[:, 1].min())) - 2)
+    x1 = min(img_w, int(np.ceil(pts[:, 0].max())) + 3)
+    y1 = min(img_h, int(np.ceil(pts[:, 1].max())) + 3)
     dst = np.array([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]], dtype=np.float32)
+    if x1 - x0 >= 2 and y1 - y0 >= 2 and (x0 > 0 or y0 > 0 or x1 < img_w or y1 < img_h):
+        sub = np.ascontiguousarray(bgr[y0:y1, x0:x1])
+        shifted = pts - np.array([x0, y0], dtype=np.float32)
+        matrix = cv2.getPerspectiveTransform(shifted, dst)
+        return cv2.warpPerspective(sub, matrix, (w, h))
     matrix = cv2.getPerspectiveTransform(pts, dst)
     return cv2.warpPerspective(bgr, matrix, (w, h))
 
@@ -602,21 +615,26 @@ def rec_width_for(crop_h: int, crop_w: int, cfg: OcrConfig) -> int:
     return cfg.rec_tiers[-1][1]
 
 
-def rec_input(crop, width: int, cfg: OcrConfig):
-    """PaddleOCR's rec resize (height 48, keep aspect) + normalise + right pad."""
+def _rec_fill(dst, crop, width: int, cfg: OcrConfig) -> None:
+    """Fill a preallocated ``[3, H, width]`` float32 slot in-place."""
     import cv2
     import numpy as np
 
     height = cfg.rec_height
     h, w = crop.shape[:2]
     resized_w = max(1, min(int(height * w / float(h)), width))
-    img = cv2.resize(crop, (resized_w, height))
-    img = img.astype(np.float32)
-    img = np.transpose(img, (2, 0, 1))
+    img = cv2.resize(crop, (resized_w, height)).astype(np.float32)
     img -= cfg.rec_mean
     img *= cfg.rec_scale
-    padded = np.zeros((3, height, width), dtype=np.float32)
-    padded[:, :, :resized_w] = img
+    dst[:, :, :resized_w] = np.transpose(img, (2, 0, 1))
+
+
+def rec_input(crop, width: int, cfg: OcrConfig):
+    """PaddleOCR's rec resize (height 48, keep aspect) + normalise + right pad."""
+    import numpy as np
+
+    padded = np.zeros((3, cfg.rec_height, width), dtype=np.float32)
+    _rec_fill(padded, crop, width, cfg)
     return padded[None, ...]
 
 
@@ -703,7 +721,7 @@ def reading_order(boxes: Sequence[Sequence[Sequence[float]]]) -> list[int]:
 class MultiRec:
     """One set of TPU weights shared by 12 static CTC stages."""
 
-    def __init__(self, model_path, lib_path, device):
+    def __init__(self, model_path, lib_path, device, *, core_list: CoreList = None):
         import ctypes as c
 
         self.lib = lib = c.CDLL(lib_path)
@@ -715,7 +733,9 @@ class MultiRec:
         lib.cv_ocr_rec_run.argtypes = [ptr, integer, integer, ptr, ptr, ptr, c.POINTER(string)]
         lib.cv_ocr_rec_run.restype = integer
         err = string()
-        self.handle = lib.cv_ocr_rec_open(os.fsencode(model_path), device, c.byref(err))
+        self.handle = open_aux(
+            lib, "cv_ocr_rec_open", core_list,
+            os.fsencode(model_path), device, c.byref(err))
         if not self.handle:
             raise AuxNativeError(err.value.decode())
 
@@ -726,6 +746,7 @@ class MultiRec:
 
     def run(self, x):
         import ctypes as c
+
         import numpy as np
 
         x = np.ascontiguousarray(x, dtype=np.float32)
@@ -741,10 +762,20 @@ class MultiRec:
         return ids, conf
 
 
-def rec_batches(count: int):
-    """Yield (static capacity, valid rows), keeping singletons unpadded."""
+def rec_batches(count: int, width: int | None = None):
+    """Yield (static capacity, valid rows), keeping singletons unpadded.
+
+    Empirically on CV84X6 EVB, the w=1600 recognition graph suffers an LMEM
+    tiling inversion above batch 4 (b=4: 8.58 ms/line vs b=8: 10.79 ms/line,
+    b=16: 11.07 ms/line). Cap w>=1600 at batch 4 while preserving b=1..16
+    for narrower widths and callers that omit ``width``.
+    """
+    cap16 = width is None or width < 1600
     while count:
-        size = 16 if count >= 13 else 8 if count >= 7 else 4 if count >= 2 else 1
+        if cap16:
+            size = 16 if count >= 13 else 8 if count >= 7 else 4 if count >= 2 else 1
+        else:
+            size = 4 if count >= 2 else 1
         used = min(count, size)
         yield size, used
         count -= used
@@ -795,16 +826,18 @@ class OcrBackend:
 
     kind = "ocr"
     supports_vision = False
+    _core_list: CoreList = None
 
     def __init__(self, model_path: str, config_dir: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 max_queue: int = 16) -> None:
+                 max_queue: int = 16, *, core_list: CoreList = None) -> None:
         from .aux_backend import _default_lib_path
 
         self._model_id = model_id
         self._config_dir = str(config_dir)
         self._model_path = str(model_path)
         self._lib_path = lib_path or _default_lib_path()
+        self._core_list = check_core_list(core_list)
         self._dev_id = dev_id
         self._gate = _Serialised(max_queue)
         self._lock = threading.Lock()
@@ -822,7 +855,7 @@ class OcrBackend:
         self._pyclipper = ensure_pyclipper()
         self._cfg = load_config(config_dir)
 
-        self._det = NetEngine(model_path, self._lib_path, dev_id)
+        self._det = NetEngine(model_path, self._lib_path, dev_id, **core_kwargs(self._core_list))
         try:
             self._check_det_graph()
             self._rec: dict[int, NetEngine | MultiRec] = {}
@@ -974,18 +1007,57 @@ class OcrBackend:
             if crop is not None:
                 width = rec_width_for(*crop.shape[:2], self._cfg)
                 buckets.setdefault(width, []).append((i, crop))
+        tasks = []
         for width, items in buckets.items():
             batched = (width, 1) in self._rec_paths
-            plan = rec_batches(len(items)) if batched else ((1, 1) for _ in items)
+            plan = rec_batches(len(items), width=width) if batched else ((1, 1) for _ in items)
             offset = 0
             for batch, valid in plan:
                 group = items[offset:offset+valid]
                 offset += valid
+                tasks.append((width, batched, batch, valid, group))
+
+        def _prep_batch(task):
+            width, batched, batch, valid, group = task
+            if batched:
+                x = np.zeros((batch, 3, self._cfg.rec_height, width), np.float32)
+                for j, (_, crop) in enumerate(group):
+                    _rec_fill(x[j], crop, width, self._cfg)
+                return x
+            return rec_input(group[0][1], width, self._cfg)
+
+        # Overlap CPU preprocessing of batch k+1 with NPU execution of batch k.
+        if len(tasks) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as prep_pool:
+                next_fut = prep_pool.submit(_prep_batch, tasks[0])
+                for idx, task in enumerate(tasks):
+                    width, batched, batch, valid, group = task
+                    x = next_fut.result()
+                    if idx + 1 < len(tasks):
+                        next_fut = prep_pool.submit(_prep_batch, tasks[idx + 1])
+                    engine = self._rec_engine((width, batch) if batched else width)
+                    if batched:
+                        ids, conf = engine.run(x)
+                        if (ids.shape != (batch, width//8) or conf.shape != ids.shape
+                                or not np.isfinite(conf[:valid]).all()
+                                or not ((ids[:valid] >= 0) & (ids[:valid] < len(self._cfg.labels))
+                                        & (ids[:valid] == np.floor(ids[:valid]))).all()):
+                            raise AuxNativeError("Invalid batched CTC output")
+                        decoded = [_decode_ids(ids[j], conf[j], self._cfg.labels) for j in range(valid)]
+                    else:
+                        out = engine.run(x)[0]
+                        decoded = [ctc_decode(out[0], self._cfg.labels)]
+                    for (i, _), (text, score) in zip(group, decoded):
+                        if text:
+                            rows[i] = OcrLine(text, score, tuple((float(px), float(py))
+                                                                for px, py in boxes[i]), width)
+        else:
+            for task in tasks:
+                width, batched, batch, valid, group = task
+                x = _prep_batch(task)
                 engine = self._rec_engine((width, batch) if batched else width)
                 if batched:
-                    x = np.zeros((batch, 3, self._cfg.rec_height, width), np.float32)
-                    for j, (_, crop) in enumerate(group):
-                        x[j] = rec_input(crop, width, self._cfg)[0]
                     ids, conf = engine.run(x)
                     if (ids.shape != (batch, width//8) or conf.shape != ids.shape
                             or not np.isfinite(conf[:valid]).all()
@@ -994,12 +1066,12 @@ class OcrBackend:
                         raise AuxNativeError("Invalid batched CTC output")
                     decoded = [_decode_ids(ids[j], conf[j], self._cfg.labels) for j in range(valid)]
                 else:
-                    out = engine.run(rec_input(group[0][1], width, self._cfg))[0]
+                    out = engine.run(x)[0]
                     decoded = [ctc_decode(out[0], self._cfg.labels)]
                 for (i, _), (text, score) in zip(group, decoded):
                     if text:
-                        rows[i] = OcrLine(text, score, tuple((float(x), float(y))
-                                                            for x, y in boxes[i]), width)
+                        rows[i] = OcrLine(text, score, tuple((float(px), float(py))
+                                                            for px, py in boxes[i]), width)
         return [row for row in rows if row is not None]
 
     # -- layout mode ------------------------------------------------------
@@ -1151,7 +1223,8 @@ class OcrBackend:
                 for stage in ("encoder", "decoder"):
                     if not (model_dir / f"ppdoclayout-v4-{stage}.bmodel").is_file():
                         raise OcrModeUnavailable(f"缺少 PP-DocLayoutV4 {stage}")
-                self._layout = DocLayout(model_dir, self._lib_path, self._dev_id)
+                self._layout = DocLayout(model_dir, self._lib_path, self._dev_id,
+                                         **core_kwargs(self._core_list))
                 self._loaded.append(("layout", self._layout))
                 return self._layout
             if self._layout_cfg is None:
@@ -1165,7 +1238,7 @@ class OcrBackend:
                     "这个模型目录只有旧的四个文件（det + 三档 rec）。"
                     "请在控制台的「模型」页对 PP-OCR 模型点「更新」，"
                     "下载第 5 个文件后再试；lines 模式不受影响")
-            engine = NetEngine(str(path), self._lib_path, self._dev_id)
+            engine = NetEngine(str(path), self._lib_path, self._dev_id, **core_kwargs(self._core_list))
             expected = (1, 3, self._layout_cfg.side, self._layout_cfg.side)
             if engine.num_inputs != 1 or tuple(engine.input_shapes[0]) != expected:
                 engine.close()
@@ -1185,11 +1258,11 @@ class OcrBackend:
                 return engine
             path = self._rec_paths[width]
             if isinstance(width, tuple):
-                engine = MultiRec(str(path), self._lib_path, self._dev_id)
+                engine = MultiRec(str(path), self._lib_path, self._dev_id, **core_kwargs(self._core_list))
                 self._rec[key] = engine
                 self._loaded.append(("rec", engine))
                 return engine
-            engine = NetEngine(str(path), self._lib_path, self._dev_id)
+            engine = NetEngine(str(path), self._lib_path, self._dev_id, **core_kwargs(self._core_list))
             expected = (1, 3, self._cfg.rec_height, width)
             if tuple(engine.input_shapes[0]) != expected:
                 engine.close()

@@ -24,9 +24,10 @@ from pathlib import Path
 
 import pytest
 
-SRC = Path(__file__).resolve().parent.parent          # source/pcv84x6_llm_server
+SRC = Path(__file__).resolve().parent.parent
 DATA = SRC / "tests" / "data"
-REPO = SRC.parent.parent                              # sophon-tools root
+# Support standalone checkouts as well as source/pcv84x6_llm_server.
+REPO = SRC if (SRC / ".git").exists() else SRC.parent.parent
 VERIFY = DATA / "verify_fixtures.py"
 
 # Every fixture the suite reads. Named explicitly so a rename shows up here as
@@ -110,7 +111,7 @@ def test_the_fixture_directory_is_not_gitignored():
     probe = DATA / "qwen3_6_chat_template.jinja"
     if not (REPO / ".git").exists() and not (REPO / ".git").is_file():
         pytest.skip("not a git checkout")
-    done = subprocess.run(["git", "check-ignore", "-v", str(probe)],
+    done = subprocess.run(["git", "check-ignore", "--no-index", "-v", str(probe)],
                           cwd=REPO, capture_output=True, text=True)
     # `git check-ignore` exits 0 when the path IS ignored. A negation rule that
     # re-includes the path still makes check-ignore exit 0, so read the rule:

@@ -105,7 +105,7 @@ def test_official_q38_catalog():
     entry = catalog_entry(model)
     assert entry and entry["vision"] and entry["context"] == 131072
     assert _known_magic_ok("embed_w8.bin", b"EMW8", model)
-    assert len(entry["files"]) == 11
+    assert len(entry["files"]) == 14
     assert {"mtp_norm.bin", "model-manifest.json"} <= set(entry["required_files"])
     for f in entry["files"]:
         assert f["dfss"] == f"open@sophgo.com:/tools/cv84x6_llm_server/{model}/" + f["install_as"]
@@ -141,6 +141,52 @@ def test_q38_batch_switch_is_independent(monkeypatch, value, enabled):
         monkeypatch.setenv("CV84X6_Q38_BATCH", value)
     assert Scheduler(b)._batch is enabled
     assert _concurrency_limit(b) == 4
+    b.volume.max_batch = 8
+    assert _concurrency_limit(b) == 8
     b.volume.supports_batch = False
     assert not Scheduler(b)._batch
     assert _concurrency_limit(b) == 3
+
+
+def test_q38_upgraded_b8_manifest_and_batch_limit(tmp_path):
+    from app.core.models import discover_models
+
+    folder = tmp_path / "upgraded"
+    cfg_dir = folder / "config"
+    cfg_dir.mkdir(parents=True)
+    cfg = dict(model_type="qwen3_5", text_config=dict(
+        hidden_size=5120, num_hidden_layers=64, num_key_value_heads=4,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 16))
+    (cfg_dir / "config.json").write_text(json.dumps(cfg))
+    (cfg_dir / "tokenizer.json").touch()
+    path = folder / "qwen3.8.bmodel"
+    path.touch()
+    (folder / "embed_bf16.bin").touch()
+    (folder / "mtp_norm.bin").touch()
+    wins = [64, 256, 1024, 2304, 4352, 8448, 12544, 16640,
+            24832, 33024, 49408, 65792, 98560, 131072]
+    m = dict(
+        indexer="qwen38-dense-fused4", model=path.name, has_vit=True, num_layers=64,
+        capacity=131072, hidden_size=5120, embed_file="embed_bf16.bin",
+        windows=wins, decode_batches=[2, 3, 4, 5, 6, 7, 8],
+        cb_fa_batches=[2, 3, 4, 5, 6, 7, 8], verify_rec_batches=[2, 3, 4],
+        kv_page_rows=2048, mtp_seed_norm="mtp_norm.bin", fa_causal_configs=[[256, 256]],
+    )
+    nets = fused4_networks(cfg, m)
+    assert len(nets) == 292
+    m["network_count"] = len(nets)
+    (folder / "model-manifest.json").write_text(json.dumps(m))
+    assert volume_manifest(path) == m
+    assert {"qwen38_cb_16_b8", "qwen38_cb_lm_b8", "qwen38_cb_fa_b8",
+            "qwen38_verify_rec_b2", "qwen38_verify_rec_b4",
+            "qwen38_kv_pack", "qwen38_kv_unpack"} <= nets
+    # Ensure Qwen3.5 KV/CB networks do not leak into Qwen3.8 inventory.
+    assert not ({"qwen35_kv_pack", "qwen35_kv_unpack"} & nets)
+    assert not any(n.startswith("qwen35_cb_") for n in nets)
+    # Qwen3.5's 15-window list (with 512) must be rejected by Qwen3.8 KV page validation.
+    q35_wins = [64, 256, 512, 1024, 2304, 4352, 8448, 12544, 16640,
+                24832, 33024, 49408, 65792, 98560, 131072]
+    with pytest.raises(ValueError, match="Invalid Qwen3.8 KV page layout"):
+        fused4_networks(cfg, dict(m, windows=q35_wins))
+    info, = discover_models(tmp_path)
+    assert info.has_config and info.qwen38_volume and info.batch_limit == 8

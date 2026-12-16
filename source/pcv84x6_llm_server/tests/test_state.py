@@ -1,6 +1,5 @@
 import json
 
-import pytest
 
 from app.core.state import StateStore, hash_key
 
@@ -78,22 +77,16 @@ def test_tps_history_is_bounded(tmp_path):
     assert len(s.usage.tps_history) <= 720
 
 
-def test_default_concurrency_is_two_and_cap_stays_three():
-    """A fresh install starts at 2; the hard ceiling is still 3.
-
-    The board's NPU serves one token at a time, so three sessions split ~18
-    tok/s between them and the third mostly makes the other two later. Existing
-    installs that saved 3 keep it -- clamp() must not rewrite a stored value
-    back down to the default.
-    """
+def test_default_concurrency_is_two_and_extended_cap_is_eight():
+    """Existing settings remain valid when an eight-lane volume is installed."""
     from app.core.state import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, Settings
 
     assert Settings().max_concurrent_per_model == 2 == DEFAULT_CONCURRENCY
-    assert MAX_CONCURRENCY == 4
-    # The clamp still allows the whole 1..3 range in both directions.
+    assert MAX_CONCURRENCY == 8
+    assert Settings(max_concurrent_per_model=8).clamp().max_concurrent_per_model == 8
     assert Settings(max_concurrent_per_model=1).clamp().max_concurrent_per_model == 1
     assert Settings(max_concurrent_per_model=3).clamp().max_concurrent_per_model == 3
-    assert Settings(max_concurrent_per_model=9).clamp().max_concurrent_per_model == 4
+    assert Settings(max_concurrent_per_model=9).clamp().max_concurrent_per_model == 8
     assert Settings(max_concurrent_per_model=0).clamp().max_concurrent_per_model == 1
 
 

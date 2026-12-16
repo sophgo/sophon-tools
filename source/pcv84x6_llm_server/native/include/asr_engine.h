@@ -1,9 +1,11 @@
-// Qwen3-ASR on CV84X6, four-core static IO_TAG graphs.
+// Qwen3-ASR on CV84X6, static IO_TAG graphs.
 // Each worker serialises the whole clear/audio/first/next sequence. The
 // audio chunk size is the convolution stride exposed to Python, independent
 // of the larger static encoder buckets.
 
 #pragma once
+
+#include "cv84x6_cores.h"
 
 #include <cstdint>
 #include <string>
@@ -19,6 +21,7 @@ class AsrEngine {
 
   // ``dev_id`` is the NPU index (0 on CV84X6). False on failure; see last_error.
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
 
   int seq_len() const;           // SEQLEN from the decode graphs (KV capacity)
   int max_input_length() const;  // MAX_INPUT_LENGTH: prefill graph capacity

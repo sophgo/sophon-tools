@@ -43,6 +43,22 @@ then
 fi
 
 g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$repo/native/src" -I"$here" \
+  "$here/fake_bm.cpp" "$here/test_cv84x6_launch.cpp" \
+  -o "$out/test_cv84x6_launch" -lpthread
+
+"$out/test_cv84x6_launch"
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$repo/native/include" -I"$repo/native/src" \
+  "$here/test_cv84x6_routing.cpp" -o "$out/test_cv84x6_routing"
+
+"$out/test_cv84x6_routing"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra -I"$repo/native/src" \
+  "$here/test_cv84x6_waves.cpp" -o "$out/test_cv84x6_waves" -lpthread
+"$out/test_cv84x6_waves"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
   -I"$inc" -I"$repo/native/include" -I"$here" \
   "$repo/native/src/llm_engine.cpp" "$here/fake_bm.cpp" "$here/test_decode_submit.cpp" \
   -o "$out/test_decode_submit" -lpthread
@@ -101,6 +117,13 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
   -o "$out/test_qwen4_fast_engine" -lpthread
 
 "$out/test_qwen4_fast_engine"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$here" \
+  "$repo/native/src/asr_engine.cpp" "$here/fake_bm.cpp" "$here/test_asr_engine.cpp" \
+  -o "$out/test_asr_engine" -lpthread
+
+"$out/test_asr_engine"
 
 g++ -std=c++17 -O1 -g -Wall -Wextra \
   -I"$inc" -I"$repo/native/include" -I"$here" \

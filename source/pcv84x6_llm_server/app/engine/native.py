@@ -18,6 +18,7 @@ import os
 from typing import Sequence
 
 from .base import EngineBackend, Session, Token
+from .cores import CoreList, open_aux
 from .kv_pool import UNBOUNDED
 
 _P = ctypes.POINTER
@@ -452,13 +453,14 @@ class NativeBackend(EngineBackend):
 
     def __init__(self, model_path: str, tokenizer_path: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 snapshot_budget: int = UNBOUNDED) -> None:
+                 snapshot_budget: int = UNBOUNDED, *, core_list: CoreList = None) -> None:
         self._model_id = model_id
         self._model_path = model_path
         self._lib = _Lib(lib_path or os.environ.get("CV84X6_LLM_LIB") or os.path.join(
             os.path.dirname(__file__), "..", "..", "lib", "libcv84x6_llm.so"))
         err = ctypes.c_char_p()
-        self._handle = self._lib.lib.llm_engine_load(
+        self._handle = open_aux(
+            self._lib.lib, "llm_engine_load", core_list,
             model_path.encode(), dev_id, ctypes.byref(err))
         if not self._handle:
             raise RuntimeError(self._lib.error())

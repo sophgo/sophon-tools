@@ -14,6 +14,8 @@ import threading
 import time
 import unicodedata
 
+from .cores import CoreList, open_aux
+
 DEFAULT_INSTRUCTION = "Represent the user's input."
 VISION_START, IMAGE_PAD, VISION_END = 151652, 151655, 151653
 
@@ -61,7 +63,7 @@ class PreparedInput:
 
 
 class VLEmbedder:
-    def __init__(self, model: str, config: str, library: str, device: int = 0):
+    def __init__(self, model: str, config: str, library: str, device: int = 0, *, core_list: CoreList = None):
         from tokenizers import Tokenizer
 
         root = Path(config)
@@ -103,7 +105,9 @@ class VLEmbedder:
                                     C.POINTER(C.c_float), C.POINTER(C.c_double), error]
         c.cv_vle_forward.restype = C.c_int
         err = C.c_char_p()
-        self._handle = c.cv_vle_create(str(model).encode(), device, C.byref(err))
+        self._handle = open_aux(
+            c, "cv_vle_create", core_list,
+            str(model).encode(), device, C.byref(err))
         if not self._handle:
             raise RuntimeError(self._error(err))
         try:

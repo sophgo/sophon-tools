@@ -1,10 +1,11 @@
-// Host-side unit tests for 4-core static fused Qwen3.5 Dense (9B / 4B) fast engine.
+// Host-side unit tests for static fused Qwen3.5 Dense (9B / 4B) fast engine.
 #include "bf16_fixture.h"
 #include "../../native/src/cv84x6_embed_table.h"
 #include "fake_bm.h"
 #include "qwen35_fast_engine.h"
 #include "../../native/src/cv84x6_static_vit.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -132,7 +133,7 @@ struct ModelDims {
 
 void populate_qwen35_fused4_nets(FakeNetHolder& h, const ModelDims& d,
                                  const std::vector<int>& windows,
-                                 bool with_vit = true) {
+                                 bool with_vit = true, int shards = 4) {
   const int H = d.hidden;
   const int V = d.vocab;
   const int KVH = d.kv_heads;
@@ -189,12 +190,12 @@ void populate_qwen35_fused4_nets(FakeNetHolder& h, const ModelDims& d,
                 sout, {BM_BFLOAT16});
   }
 
-  // 4. qwen35_lm_head: 1 in, 6 outs (4 logits chunks + [1,4] max_vals F32 + [1,4] max_idxs INT32)
-  const int chunk = V / 4;
-  h.add("qwen35_lm_head",
-        {{1, 1, H}}, {BM_BFLOAT16},
-        {{1, chunk}, {1, chunk}, {1, chunk}, {1, chunk}, {1, 4}, {1, 4}},
-        {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
+  // One BF16 slab per core followed by per-core scores and local indices.
+  std::vector<std::vector<int>> shapes(shards, {1, V / shards});
+  shapes.insert(shapes.end(), 2, {1, shards});
+  std::vector<bm_data_type_t> types(shards, BM_BFLOAT16);
+  types.insert(types.end(), {BM_FLOAT32, BM_INT32});
+  h.add("qwen35_lm_head", {{1, 1, H}}, {BM_BFLOAT16}, shapes, types);
 
   // 5. Prefill per-layer pre/post networks (L = 4, 16, 64, 256, 2048)
   const std::vector<int> pf_lens = {4, 16, 64, 256, 2048};
@@ -482,6 +483,82 @@ void test_table_wire_formats() {
   unlink(path.c_str());
   unlink(manifest.c_str());
   rmdir(dir.c_str());
+}
+
+void test_pinned_dense_decode(int cores) {
+  char folder[] = "/tmp/q35_width_XXXXXX";
+  CHECK(mkdtemp(folder) != nullptr, "temporary volume");
+  ModelDims dims;
+  dims.vocab = 128;
+  const int chunk = dims.vocab / cores;
+  const auto path = write_temp_embed_w8(folder, dims.vocab, dims.hidden);
+  std::vector<int> ids;
+  for (int i = 4 - cores; i < 4; ++i) ids.push_back(i);
+  fake_bm::reset();
+  FakeNetHolder holder;
+  populate_qwen35_fused4_nets(holder, dims, {256, 512}, false, cores);
+  for (auto* net : fake_bm::nets) net->info.core_num = cores;
+  const auto releases = fake_bm::device_releases;
+  auto open = [&] { return cv_q35f_open_with_cores(path.c_str(), 0, 127, 512,
+                                                    ids.data(), cores, cores); };
+  for (auto* net : fake_bm::nets) {
+    if (net->name != "qwen35_shift_head") continue;
+    auto& dim = net->info.stages[0].output_shapes[3].dims[3];
+    const int original = dim;
+    dim = 0;
+    auto* invalid = open();
+    CHECK(!invalid, "invalid attention dimension rejected at load");
+    if (invalid) cv_q35f_close(invalid);
+    dim = original;
+  }
+  bool tie = false;
+  fake_bm::on_launch = [&](const char* name, const bm_tensor_t*, int, bm_tensor_t* out, int n) {
+    if (std::strcmp(name, "qwen35_lm_head")) return;
+    CHECK(n == cores + 2, "one logit slab per core and two ArgMax outputs");
+    if (n != cores + 2) return;
+    auto data = [&](int i) { return fake_bm::host_ptr(out[i].device_mem.u.device.device_addr); };
+    auto* values = static_cast<float*>(data(cores));
+    auto* indices = static_cast<int32_t*>(data(cores + 1));
+    for (int c = 0; c < cores; ++c) {
+      auto* logits = static_cast<uint16_t*>(data(c));
+      std::fill_n(logits, chunk, f32_to_bf16(-1.0f));
+      values[c] = tie ? 10.0f : 10.0f + c;
+      indices[c] = c + 2;
+      logits[c + 2] = f32_to_bf16(values[c]);
+    }
+  };
+  auto* h = open();
+  CHECK(h, "load with physical core list");
+  if (h) {
+    const int32_t token = 1;
+    for (int step = 0; step < 2; ++step) {
+      tie = step == 1;
+      int next = -1;
+      std::vector<float> logits(dims.vocab);
+      CHECK(cv_q35f_append(h, &token, 1, nullptr, 0, nullptr, nullptr, nullptr, &next, logits.data()),
+            "decode one token on the pinned group");
+      CHECK(next == (tie ? 2 : (cores - 1) * chunk + cores + 1), "ArgMax offset and stable tie");
+      CHECK(std::max_element(logits.begin(), logits.end()) - logits.begin() == next,
+            "BF16 slabs concatenate in vocabulary order");
+    }
+    CHECK(!fake_bm::core_lists.empty() &&
+          std::all_of(fake_bm::core_lists.begin(), fake_bm::core_lists.end(),
+                      [&](const auto& actual) { return actual == ids; }), "physical ids on every launch");
+    CHECK(!fake_bm::sync_cores.empty() &&
+          std::all_of(fake_bm::sync_cores.begin(), fake_bm::sync_cores.end(),
+                      [&](int core) { return core == ids.front(); }), "group synchronization");
+    cv_q35f_close(h);
+  }
+  auto* reopened = open();
+  CHECK(reopened, "reload after failed and successful model opens");
+  if (reopened) cv_q35f_close(reopened);
+  CHECK(fake_bm::affinity.size() == 1, "one physical binding per placement");
+  CHECK(fake_bm::device_releases == releases, "BMRT retains the borrowed device across reloads");
+  CHECK(fake_bm::active_allocs.empty(), "no ION after pinned and failed loads");
+  fake_bm::reset();
+  unlink((std::string(folder) + "/embed_w8.bin").c_str());
+  unlink(path.c_str());
+  rmdir(folder);
 }
 
 void test_engine_lifecycle_and_features(const ModelDims& dims, const char* embed_mode, const char* tag) {
@@ -922,12 +999,70 @@ void test_static_multi_bucket_vit(const ModelDims& d, const char* tag) {
   rmdir(dir);
 }
 
+void test_q35_upgrade_helpers_and_segmented_cb() {
+  const std::vector<int> wins = {
+      64, 256, 512, 1024, 2304, 4352, 8448, 12544, 16640, 24832, 33024,
+      49408, 65792, 98560, 131072,
+  };
+  CHECK(packed_kv_pages(64, wins) == 0, "packed_kv_pages(64) == 0");
+  CHECK(packed_kv_pages(4352, wins) == 0, "packed_kv_pages(4352) == 0");
+  CHECK(packed_kv_pages(8448, wins) == 2, "packed_kv_pages(8448) == 2");
+  CHECK(packed_kv_pages(12544, wins) == 4, "packed_kv_pages(12544) == 4");
+  CHECK(packed_kv_pages(65792, wins) == 24, "packed_kv_pages(65792) == 24");
+  CHECK(packed_kv_pages(131072, wins) == 48, "packed_kv_pages(131072) == 48");
+
+  CHECK(select_kv_capacity(64, 5000, wins) == 8448, "select_kv_capacity single-step jump");
+  CHECK(select_kv_capacity(8448, 5000, wins) == 8448, "select_kv_capacity no shrink");
+
+  std::vector<FaMaskStage> stages = {
+      {128, 36864, false}, {128, 65792, true}, {256, 33024, true}, {16, 24832, true},
+      {16, 65792, true}, {64, 98560, true},
+  };
+  CHECK(select_prefill_fa(stages, 128, 128, 35000) == 0, "select_prefill_fa picks dense intermediate mk=36864");
+  CHECK(select_prefill_fa(stages, 16, 16, 65000) == 4, "select_prefill_fa allows safe mq=16 mk=65792");
+  CHECK(select_prefill_fa(stages, 4, 2048, 16662) == 3,
+        "select_prefill_fa pads rem=4 at mk=16662 to mq=16 mk=24832 within max_pf_len");
+  CHECK(select_prefill_fa(stages, 4, 2048, 98560) == 5,
+        "select_prefill_fa pads rem=4 at mk=98560 to mq=64 mk=98560 within max_pf_len");
+
+  // PrefillMask incremental update must match fresh fill bit-for-bit across forward & backward jumps.
+  PrefillMask pm{};
+  const uint16_t neg = f32_to_bf16(-10000.0f);
+  std::vector<uint16_t> buf(4 * 32, 0x1234u);
+  CHECK(pm.update(buf.data(), 4, 32, 8, 4, neg), "PrefillMask initial fill");
+  CHECK(!pm.update(buf.data(), 4, 32, 8, 4, neg), "PrefillMask noop on identical state");
+  CHECK(pm.update(buf.data(), 4, 32, 12, 4, neg), "PrefillMask incremental advance");
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 32; ++c) {
+      uint16_t want = (c <= 12 + r) ? 0u : neg;
+      CHECK(buf[r * 32 + c] == want, "PrefillMask advance matches exact causal mask");
+    }
+  }
+  CHECK(pm.update(buf.data(), 4, 32, 4, 2, neg), "PrefillMask incremental rewind + partial live");
+  for (int r = 0; r < 4; ++r) {
+    int end = (r < 2) ? (4 + r + 1) : 1;
+    for (int c = 0; c < 32; ++c) {
+      uint16_t want = (c < end) ? 0u : neg;
+      CHECK(buf[r * 32 + c] == want, "PrefillMask rewind matches exact causal mask");
+    }
+  }
+
+  // group_batch_windows preserves stable first-seen window grouping.
+  int w_in[6] = {256, 256, 4352, 4352, 4352, 65792};
+  auto gs = group_batch_windows(w_in, 6);
+  CHECK(gs.size() == 3 && gs[0].win == 256 && gs[0].count == 2 &&
+            gs[1].win == 4352 && gs[1].count == 3 && gs[2].win == 65792 && gs[2].count == 1,
+        "group_batch_windows groups contiguous sorted windows");
+}
+
 }  // namespace
 
 int main() {
   test_table_wire_formats();
   test_bf16_and_embed_unpack();
   test_mrope_and_dp_and_gdn_consts();
+  test_q35_upgrade_helpers_and_segmented_cb();
+  for (int width : {1, 2, 4}) test_pinned_dense_decode(width);
 
   ModelDims d4b;
   d4b.hidden = 2560;

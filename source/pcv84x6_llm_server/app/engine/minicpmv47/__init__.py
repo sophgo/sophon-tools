@@ -1,4 +1,4 @@
-"""Native 4-core static fused MiniCPM-V-4.7-35B-A3B multimodal backend."""
+"""Native static fused MiniCPM-V-4.7-35B-A3B multimodal backend."""
 from .layout import (
     expected_networks,
     external_weight_files,

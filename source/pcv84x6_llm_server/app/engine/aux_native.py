@@ -26,6 +26,8 @@ import math
 import threading
 from typing import Sequence
 
+from .cores import CoreList, open_aux
+
 _P = ctypes.POINTER
 _c_int_p = _P(ctypes.c_int)
 _c_float_p = _P(ctypes.c_float)
@@ -154,12 +156,13 @@ class EmbedEngine:
     they do need to keep the object alive while it runs.
     """
 
-    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0) -> None:
+    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0, *, core_list: CoreList = None) -> None:
         self._lib = _Lib(lib_path)
         self._lock = threading.Lock()
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_embed_create(model_path.encode(), dev_id,
-                                               ctypes.byref(err))
+        handle = open_aux(
+            self._lib.lib, "cv_embed_create", core_list,
+            model_path.encode(), dev_id, ctypes.byref(err))
         if not handle:
             raise AuxNativeError(self._lib.error(err))
         self._handle = handle
@@ -208,12 +211,13 @@ class EmbedEngine:
 class RerankEngine:
     """BGE-Reranker-v2-M3: (query, document) in, one raw logit out."""
 
-    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0) -> None:
+    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0, *, core_list: CoreList = None) -> None:
         self._lib = _Lib(lib_path)
         self._lock = threading.Lock()
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_rerank_create(model_path.encode(), dev_id,
-                                                ctypes.byref(err))
+        handle = open_aux(
+            self._lib.lib, "cv_rerank_create", core_list,
+            model_path.encode(), dev_id, ctypes.byref(err))
         if not handle:
             raise AuxNativeError(self._lib.error(err))
         self._handle = handle
@@ -270,12 +274,13 @@ class NetEngine:
     object alive while it runs.
     """
 
-    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0) -> None:
+    def __init__(self, model_path: str, lib_path: str, dev_id: int = 0, *, core_list: CoreList = None) -> None:
         self._lib = _NetLib(lib_path)
         self._lock = threading.Lock()
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_net_create(model_path.encode(), dev_id,
-                                             ctypes.byref(err))
+        handle = open_aux(
+            self._lib.lib, "cv_net_create", core_list,
+            model_path.encode(), dev_id, ctypes.byref(err))
         if not handle:
             raise AuxNativeError(self._lib.error(err))
         self._handle = handle
@@ -415,12 +420,13 @@ class AsrEngine:
     """
 
     def __init__(self, model_path: str, lib_path: str, dev_id: int = 0,
-                 vocab_size: int = 0, im_end_id: int = -1) -> None:
+                 vocab_size: int = 0, im_end_id: int = -1, *, core_list: CoreList = None) -> None:
         self._lib = _Lib(lib_path)
         self._lock = threading.Lock()
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_asr_create(model_path.encode(), dev_id,
-                                             ctypes.byref(err))
+        handle = open_aux(
+            self._lib.lib, "cv_asr_create", core_list,
+            model_path.encode(), dev_id, ctypes.byref(err))
         if not handle:
             raise AuxNativeError(self._lib.error(err))
         self._handle = handle

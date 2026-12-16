@@ -144,8 +144,10 @@ DOCS: dict[tuple[str, str], dict] = {
         errors=(400, 404, 409, 503)),
     ("POST", "/api/models/{model_id}/load"): _entry(
         "models", "加载一个模型",
-        "加载完成才返回（`loaded: true`），35B 需几十秒。重复调用是幂等的：已加载时直接"
-        "返回当前状态。设备内存不足、静态占用超过本模型上限、或已有无法确认归属的同名进程时"
+        "加载完成才返回（`loaded: true`），35B 需几十秒。可选的 `core_list` 仅适用于 native 后端。"
+        "省略时，已有 worker 保持原绑定，新 worker 使用服务默认值。未配置默认值时由 BMRT 调度。"
+        "编号、顺序或已知核数不符返回 422。已加载或加载中指定不同的核列表返回 409，需先卸载。"
+        "设备内存不足、静态占用超过本模型上限、或已有无法确认归属的同名进程时"
         "返回 409，`code` 分别是 `device_memory_insufficient` / `model_mem_limit_exceeded` / "
         "`model_conflict`。",
         response=s.ModelActionOut,

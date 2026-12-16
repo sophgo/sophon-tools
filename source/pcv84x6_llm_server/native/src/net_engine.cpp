@@ -7,6 +7,7 @@
 // change here). What differs is that no name is looked up: a one-graph bmodel
 // has exactly one network and its name is whatever the compiler chose.
 
+#include "cv84x6_device.h"
 #include "net_engine.h"
 #include "embed_engine.h"
 #include <algorithm>
@@ -80,6 +81,7 @@ inline void write_element(void* base, long long i, float v, bm_data_type_t dtype
 }  // namespace
 
 struct NetEngine::Impl {
+  LaunchPlan plan_;
   bm_handle_t handle = nullptr;
   void* bmrt = nullptr;
   std::mutex mu;  // one NPU: launches are serialised
@@ -181,7 +183,7 @@ NetEngine::~NetEngine() {
       // Not fatal if this fails: the launch may already have been abandoned by
       // the driver, and the free below still has to happen. It is reported
       // because a sync that fails here is what a wedged TPU looks like.
-      if (bm_thread_sync(impl_->handle) != BM_SUCCESS) {
+      if (impl_->plan_.sync(impl_->handle) != BM_SUCCESS) {
         std::fprintf(stderr,
                      "[net] bm_thread_sync failed on teardown; freeing anyway\n");
       }
@@ -216,7 +218,6 @@ NetEngine::~NetEngine() {
     }
     impl_->bmrt = nullptr;
   }
-  if (impl_->handle) bm_dev_free(impl_->handle);
   delete impl_;
 }
 
@@ -270,16 +271,21 @@ int NetEngine::output_dtype(int index) const {
 }
 
 bool NetEngine::load(const std::string& model_path, int dev_id) {
+  return load_with_cores(model_path, dev_id, {});
+}
+
+bool NetEngine::load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores) {
   Impl& e = *impl_;
-  if (bm_dev_request(&e.handle, dev_id) != BM_SUCCESS) {
-    return e.fail("bm_dev_request failed");
-  }
+  e.handle = cv84x6::open_device(dev_id, e.plan_, cores);
+  if (!e.handle)
+    return e.fail("cannot open device with requested core_list");
   e.bmrt = bmrt_create(e.handle);
   if (!e.bmrt) return e.fail("bmrt_create failed");
   bmrt_set_flags(e.bmrt, BM_RUNTIME_SHARE_MEM);
   if (!bmrt_load_bmodel(e.bmrt, model_path.c_str())) {
     return e.fail("bmrt_load_bmodel failed (wrong chip or corrupt file?): " + model_path);
   }
+  if (!e.plan_.inspect(e.bmrt)) return e.fail("inconsistent BModel core count");
 
   const int count = bmrt_get_network_number(e.bmrt);
   if (count < 1) return e.fail("bmodel contains no graph");
@@ -413,11 +419,11 @@ bool NetEngine::run(int stage, const float* const* in, float* const* out) {
     }
   }
 
-  if (!bmrt_launch_tensor_ex(e.bmrt, e.net->name, tin.data(), e.net->input_num,
+  if (!e.plan_.launch(e.bmrt, e.net->name, tin.data(), e.net->input_num,
                              tout.data(), e.net->output_num, true, false)) {
     return e.fail(std::string("launch failed: ") + e.net->name);
   }
-  if (bm_thread_sync(e.handle) != BM_SUCCESS) return e.fail("bm_thread_sync failed");
+  if (e.plan_.sync(e.handle) != BM_SUCCESS) return e.fail("bm_thread_sync failed");
 
   for (int i = 0; i < e.net->output_num; i++) {
     if (!out || !out[i]) {
@@ -491,7 +497,7 @@ struct Graph {
   const bm_net_info_t* net;
   int stage;
 
-  void launch(void* rt, std::initializer_list<bm_device_mem_t> inputs,
+  void launch(const LaunchPlan& plan_, void* rt, std::initializer_list<bm_device_mem_t> inputs,
               bm_device_mem_t output) const {
     bm_tensor_t in[10]{}, out{};
     const auto& st = net->stages[stage];
@@ -499,7 +505,7 @@ struct Graph {
     for (int i = 0; i < net->input_num; ++i)
       bmrt_tensor_with_device(&in[i], inputs.begin()[i], net->input_dtypes[i], st.input_shapes[i]);
     bmrt_tensor_with_device(&out, output, net->output_dtypes[0], st.output_shapes[0]);
-    device(bmrt_launch_tensor_ex(rt, net->name, in, net->input_num, &out, 1, true, false),
+    device(plan_.launch(rt, net->name, in, net->input_num, &out, 1, true, false),
            "fused graph launch failed");
   }
 };
@@ -550,6 +556,7 @@ struct Buffer {
 using Key = std::pair<int, int>;
 
 struct Pipeline {
+  LaunchPlan plan_;
   bm_handle_t handle;
   void* rt;
   Graph lookup;
@@ -558,11 +565,18 @@ struct Pipeline {
   std::vector<int32_t> input;
   std::vector<uint16_t> cos_table, sin_table;
 
-  Pipeline(bm_handle_t h, void* runtime, bool valen)
-      : handle(h), rt(runtime),
+  bm_data_type_t valen_mask_dt = BM_FLOAT32;
+
+  Pipeline(bm_handle_t h, void* runtime, bool valen, const LaunchPlan& plan)
+      : plan_(plan), handle(h), rt(runtime),
         lookup(resolve(rt, valen ? "valen_tokens" : "embed_tokens", {{BM_INT32, {1, kLimit}}},
                        {BM_BFLOAT16, {1, kLimit, kHidden}})),
         input(kLimit), cos_table(kLimit * 128), sin_table(kLimit * 128) {
+    if (valen) {
+      const auto* g0 = bmrt_get_network_info(rt, "valen_group_0");
+      if (g0 && g0->input_num == 10 && g0->input_dtypes[7] == BM_BFLOAT16)
+        valen_mask_dt = BM_BFLOAT16;
+    }
     for (int b : {1, 4, 8}) {
       if (valen && b > 1) continue;
       for (int n = valen ? 64 : 32; n <= (b == 1 ? kLimit : 128); n *= 2) {
@@ -572,8 +586,8 @@ struct Pipeline {
         std::vector<Spec> in{x, rope, rope, visibility};
         if (valen)
           in = {x, {BM_BFLOAT16, {1, 4, 6144}}, {BM_BFLOAT16, {1, 16, 128, 128}},
-                rope, rope, visibility, {BM_BFLOAT16, {32, 32}}, {BM_FLOAT32, {1, 1, 32, 32}},
-                {BM_BFLOAT16, {4, 1, 32, 32}}, {BM_FLOAT32, {1, 1, 32, 32}}};
+                rope, rope, visibility, {BM_BFLOAT16, {32, 32}}, {valen_mask_dt, {1, 1, 32, 32}},
+                {BM_BFLOAT16, {4, 1, 32, 32}}, {valen_mask_dt, {1, 1, 32, 32}}};
         const std::string prefix = valen ? "valen_group_" : "embed_b" + std::to_string(b) + "_";
         for (int i = 0; i < (valen ? 6 : 4); ++i)
           stages[{b,n}].push_back(resolve(rt, prefix + std::to_string(i), in, x));
@@ -594,16 +608,16 @@ struct Pipeline {
       }
     }
   }
-  ~Pipeline() { bm_thread_sync(handle); }
+  ~Pipeline() { plan_.sync(handle); }
 
   void gather() {
     ids.put(input);
-    lookup.launch(rt, {ids.mem}, hidden[0].mem);
+    lookup.launch(plan_, rt, {ids.mem}, hidden[0].mem);
     // A graph group reuses both the BMRT workspace and hardware message
     // slots. Retire it before launching another group on the same cores.
     sync();
   }
-  void sync() { device(bm_thread_sync(handle) == BM_SUCCESS, "fused graph sync failed"); }
+  void sync() { device(plan_.sync(handle) == BM_SUCCESS, "fused graph sync failed"); }
 };
 }  // namespace
 
@@ -636,7 +650,7 @@ int rope_axis(int i) { return i % 3; }
 
 struct FusedEmbed::Impl : Pipeline {
   Key cached{};
-  Impl(bm_handle_t h, void* rt) : Pipeline(h, rt, false) {}
+  Impl(bm_handle_t h, void* rt, const LaunchPlan& plan) : Pipeline(h, rt, false, plan) {}
 
   void prepare(int b, int n) {
     if (cached == Key{b,n}) return;
@@ -655,37 +669,91 @@ struct FusedEmbed::Impl : Pipeline {
   }
 };
 
-FusedEmbed::FusedEmbed(bm_handle_t h, void* rt) : impl_(new Impl(h, rt)) {}
+FusedEmbed::FusedEmbed(bm_handle_t h, void* rt) : FusedEmbed(h, rt, LaunchPlan{}) {}
+FusedEmbed::FusedEmbed(bm_handle_t h, void* rt, const LaunchPlan& plan) : impl_(new Impl(h, rt, plan)) {}
 FusedEmbed::~FusedEmbed() = default;
+
+// Cost-optimal batching for Qwen3-Embedding-0.6B with padded tail packing.
+// Measured per-group EVB costs (ms, 4 groups total):
+//   n=32:  b1=2.72, b4=4.67, b8=7.18  -> b=2,3,4 use cap=4; b=5..8 use cap=8
+//   n=64:  b1=3.36, b4=7.23, b8=11.65 -> b=3,4 use cap=4; b=5..8 use cap=8
+//   n=128: b1=4.66, b4=11.79, b8=17.68 -> b=3,4 use cap=4; b=5..8 use cap=8
+// Padded slots receive valid token 0 and are isolated by per-row causal masks.
+struct PaddedBatch {
+  int capacity;
+  int length;
+  std::vector<int> indices;
+};
+
+static std::vector<PaddedBatch> plan_embed_padded(const std::vector<int>& lengths) {
+  std::map<int, std::vector<int>> groups;
+  for (size_t i = 0; i < lengths.size(); ++i) groups[bucket(lengths[i], 32)].push_back(static_cast<int>(i));
+  auto stage_cost = [](int n, int cap) -> double {
+    if (n == 32) return cap == 1 ? 2.72 : cap == 4 ? 4.67 : 7.18;
+    if (n == 64) return cap == 1 ? 3.36 : cap == 4 ? 7.23 : 11.65;
+    if (n == 128) return cap == 1 ? 4.66 : cap == 4 ? 11.79 : 17.68;
+    return 100.0;
+  };
+  std::vector<PaddedBatch> result;
+  for (const auto& [length, rows] : groups) {
+    if (length > 128) {
+      for (int idx : rows) result.push_back({1, length, {idx}});
+      continue;
+    }
+    const int m = static_cast<int>(rows.size());
+    std::vector<double> dp(m + 1, 1e18);
+    std::vector<int> prev(m + 1, -1), choice(m + 1, 1);
+    dp[0] = 0.0;
+    for (int i = 0; i < m; ++i) {
+      for (int cap : {1, 4, 8}) {
+        const int take = std::min(cap, m - i);
+        const double cand = dp[i] + stage_cost(length, cap);
+        if (cand + 1e-9 < dp[i + take]) {
+          dp[i + take] = cand;
+          prev[i + take] = i;
+          choice[i + take] = cap;
+        }
+      }
+    }
+    std::vector<std::pair<int, int>> segs;
+    for (int cur = m; cur > 0; cur = prev[cur]) segs.push_back({prev[cur], choice[cur]});
+    std::reverse(segs.begin(), segs.end());
+    for (auto [start, cap] : segs) {
+      const int take = std::min(cap, m - start);
+      result.push_back({cap, length, {rows.begin() + start, rows.begin() + start + take}});
+    }
+  }
+  return result;
+}
 
 void FusedEmbed::forward(const int32_t* const* tokens, const int* lengths, int count,
                          int dim, float* output) {
   auto& p = *impl_;
   require(tokens && lengths && output && count > 0 && count <= 65536 &&
           dim > 0 && dim <= kHidden, "invalid embedding batch");
-  auto plan = plan_batches({lengths, lengths+count});
+  auto plan = plan_embed_padded({lengths, lengths+count});
   for (int i = 0; i < count; ++i) {
     require(tokens[i], "null token row");
     for (int j = 0; j < lengths[i]; ++j)
       require(tokens[i][j] >= 0 && tokens[i][j] < 151669, "token outside embedding vocabulary");
   }
   for (const auto& batch : plan) {
-    int n = batch.length, b = batch.indices.size();
-    p.prepare(b, n);
+    const int n = batch.length, cap = batch.capacity, valid = static_cast<int>(batch.indices.size());
+    p.prepare(cap, n);
     std::fill(p.input.begin(), p.input.end(), 0);
-    for (int i = 0; i < b; ++i) {
+    for (int i = 0; i < valid; ++i) {
       int row = batch.indices[i];
       std::copy_n(tokens[row], lengths[row], p.input.begin()+i*n);
     }
     p.gather();
     int src = 0;
-    for (const Graph& g : p.stages.at({b,n})) {
-      g.launch(p.rt, {p.hidden[src].mem, p.cos_mem.mem, p.sin_mem.mem, p.mask.mem},
+    for (const Graph& g : p.stages.at({cap, n})) {
+      g.launch(p.plan_, p.rt, {p.hidden[src].mem, p.cos_mem.mem, p.sin_mem.mem, p.mask.mem},
                p.hidden[src^1].mem);
       p.sync();
       src ^= 1;
     }
-    for (int i = 0; i < b; ++i) {
+    for (int i = 0; i < valid; ++i) {
       int row = batch.indices[i];
       auto last = p.hidden[src].slice((i*n+lengths[row]-1)*kHidden*2, dim*2);
       uint16_t data[kHidden];
@@ -702,7 +770,7 @@ struct Valen : Pipeline {
   Buffer pixels, positions, indices, weights, padding;
   std::map<int, Graph> vision;
 
-  Valen(bm_handle_t h, void* runtime) : Pipeline(h, runtime, true) {
+  Valen(bm_handle_t h, void* runtime, const LaunchPlan& plan) : Pipeline(h, runtime, true, plan) {
     for (int n : {256, 512, 1024, 1536, 2304}) {
       vision.emplace(n, resolve(rt, "vit", {{BM_FLOAT32, {n, 1536}}, {BM_INT32, {n, 2}},
                                             {BM_INT32, {n, 4}}, {BM_FLOAT32, {n, 4, 1}},
@@ -730,9 +798,19 @@ struct Valen : Pipeline {
       }
     }
     init(tri, upper);
-    init(lower, l);
     init(blocks, schur);
-    init(eye, identity);
+    if (valen_mask_dt == BM_BFLOAT16) {
+      std::vector<uint16_t> l16(1024), id16(1024);
+      for (int i = 0; i < 1024; ++i) {
+        l16[i] = bf16(l[i]);
+        id16[i] = bf16(identity[i]);
+      }
+      init(lower, l16);
+      init(eye, id16);
+    } else {
+      init(lower, l);
+      init(eye, identity);
+    }
     pixels.allocate(h, 2304 * 1536 * 4);
     positions.allocate(h, 2304 * 2 * 4);
     indices.allocate(h, 2304 * 4 * 4);
@@ -764,7 +842,7 @@ struct Valen : Pipeline {
       for (int i = 0; i < n; ++i)
         std::fill(pad.begin()+i*n+im.patches, pad.begin()+(i+1)*n, -10000.0f);
     padding.put(pad);
-    it->second.launch(rt, {pixels.mem, positions.mem, indices.mem, weights.mem, padding.mem},
+    it->second.launch(plan_, rt, {pixels.mem, positions.mem, indices.mem, weights.mem, padding.mem},
                       hidden[1].mem);
     sync();
     // Never write the padded ViT output across following text or the next image.
@@ -812,7 +890,7 @@ struct Valen : Pipeline {
     for (int i = 0; i < count; ++i) image(images[i]);
     int src = 0;
     for (const Graph& g : stages.at({1,length})) {
-      g.launch(rt, {hidden[src].mem, conv.mem, rec.mem, cos_mem.mem, sin_mem.mem,
+      g.launch(plan_, rt, {hidden[src].mem, conv.mem, rec.mem, cos_mem.mem, sin_mem.mem,
                     mask.mem, tri.mem, lower.mem, blocks.mem, eye.mem}, hidden[src^1].mem);
       sync();
       src ^= 1;
@@ -823,20 +901,20 @@ struct Valen : Pipeline {
 };
 
 struct Session {
+  LaunchPlan plan_;
   bm_handle_t h = nullptr;
   void* rt = nullptr;
   bool fault = false;
   std::unique_ptr<FusedEmbed> embed;
   std::unique_ptr<Valen> valen;
   ~Session() {
-    if (h) bm_thread_sync(h);
+    if (h) plan_.sync(h);
     embed.reset();
     valen.reset();
     if (rt) {
       try { bmrt_destroy(rt); }
       catch (...) { std::fprintf(stderr, "fused BMRT teardown failed\n"); }
     }
-    if (h) bm_dev_free(h);
   }
 };
 
@@ -868,18 +946,21 @@ int invoke(void* handle, const char** error, Fn fn) {
 }  // namespace
 }  // namespace cv84x6::aux
 
-extern "C" void* cv_fused_open(const char* path, int dev_id, int valen, const char** error) {
+extern "C" void* cv_fused_open_with_cores(const char* path, int dev_id, int valen, const char** error,
+                                          const int* ids, int count, int declared) {
   using namespace cv84x6::aux;
   try {
     require(path && *path, "missing model path");
     auto session = std::make_unique<Session>();
-    device(bm_dev_request(&session->h, dev_id) == BM_SUCCESS, "cannot open device");
+    session->h = cv84x6::open_device(dev_id, session->plan_, {ids, count, declared});
+    device(session->h, "cannot open device with requested fused core_list");
     session->rt = bmrt_create(session->h);
     device(session->rt, "cannot create BMRT");
     bmrt_set_flags(session->rt, BM_RUNTIME_SHARE_MEM);
     device(bmrt_load_bmodel(session->rt, path), "cannot load fused model");
-    if (valen) session->valen = std::make_unique<Valen>(session->h, session->rt);
-    else session->embed = std::make_unique<FusedEmbed>(session->h, session->rt);
+    device(session->plan_.inspect(session->rt), "inconsistent fused core count");
+    if (valen) session->valen = std::make_unique<Valen>(session->h, session->rt, session->plan_);
+    else session->embed = std::make_unique<FusedEmbed>(session->h, session->rt, session->plan_);
     return session.release();
   } catch (const std::exception& ex) {
     set_message(error, ex.what());
@@ -887,6 +968,10 @@ extern "C" void* cv_fused_open(const char* path, int dev_id, int valen, const ch
     set_message(error, "fused load failed");
   }
   return nullptr;
+}
+
+extern "C" void* cv_fused_open(const char* path, int dev_id, int valen, const char** error) {
+  return cv_fused_open_with_cores(path, dev_id, valen, error, nullptr, 0, 0);
 }
 
 extern "C" void cv_fused_close(void* handle) {
@@ -914,4 +999,13 @@ extern "C" int cv_fused_decide(void* handle, const int32_t* ids, int n, const in
     require(session.valen != nullptr, "expected Valen model");
     session.valen->decide(ids, n, pos, visible, images, count, rows);
   });
+}
+
+extern "C" void cv_valen_gelu_f32(float* dst, const float* src, int n) {
+  if (!dst || !src || n <= 0) return;
+  constexpr double kInvSqrt2 = 0.707106781186547524400844362104849039;
+  for (int i = 0; i < n; ++i) {
+    const double x = static_cast<double>(src[i]);
+    dst[i] = static_cast<float>(0.5 * x * (1.0 + std::erf(x * kInvSqrt2)));
+  }
 }

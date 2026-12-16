@@ -1,9 +1,9 @@
 // Native CV84X6 engine for FireRedASR2-AED (Conformer Encoder + Transformer Decoder).
 //
 // Zero torch / sail / pybind11 dependency: talks directly to libbmrt + libbmlib
-// with CV84X6 ION mmap zero-copy I/O, multi-bucket static 4-core Conformer Encoder,
+// with CV84X6 ION mmap zero-copy I/O, multi-bucket static Conformer Encoder,
 // one-shot Cross-Attention K/V precomputation resident in ION, and a fused static
-// 4-core Transformer Decoder with static Self-Attention KV cache and TPU ArgMax.
+// Transformer Decoder with static Self-Attention KV cache and TPU ArgMax.
 //
 // Expected combined BModel networks (each with N static stages matching the
 // audio duration buckets, sharing 100% of weights across stages):
@@ -32,6 +32,8 @@
 //                           new_v [L_dec, H, 1, d_k])
 
 #pragma once
+
+#include "cv84x6_cores.h"
 
 #include <cstdint>
 #include <string>
@@ -70,6 +72,7 @@ class FireRedAsr2Engine {
   FireRedAsr2Engine& operator=(const FireRedAsr2Engine&) = delete;
 
   bool load(const std::string& model_path, int dev_id);
+  bool load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores);
   void close();
 
   bool loaded() const;

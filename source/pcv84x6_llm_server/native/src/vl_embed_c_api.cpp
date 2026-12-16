@@ -11,13 +11,18 @@ void error(const char** out, const std::string& message) {
 }
 
 extern "C" {
-void* cv_vle_create(const char* path, int dev, const char** err) {
+void* cv_vle_create_with_cores(const char* path, int dev, const char** err,
+                               const int* ids, int count, int declared) {
   try {
     if (!path) { error(err, "null model path"); return nullptr; }
     auto engine = std::make_unique<cv84x6::VlEmbedEngine>();
-    if (!engine->load(path, dev)) { error(err, engine->last_error()); return nullptr; }
+    if (!engine->load_with_cores(path, dev, {ids, count, declared})) { error(err, engine->last_error()); return nullptr; }
     return engine.release();
   } catch (const std::exception& e) { error(err, e.what()); return nullptr; }
+}
+
+void* cv_vle_create(const char* path, int dev, const char** err) {
+  return cv_vle_create_with_cores(path, dev, err, nullptr, 0, 0);
 }
 void cv_vle_destroy(void* h) { delete static_cast<cv84x6::VlEmbedEngine*>(h); }
 int cv_vle_fault(void* h) {

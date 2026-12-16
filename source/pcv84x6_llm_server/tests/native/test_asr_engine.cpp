@@ -36,8 +36,8 @@ struct Net {
     if (name == "asr_embed") n.in_dt[0] = BM_INT32;
     if (name == "asr_conv") n.in_dt[0] = BM_FLOAT32;
     if (name == "asr_lm") {
-      n.out_dt[4] = BM_FLOAT32;
-      n.out_dt[5] = BM_INT32;
+      n.out_dt[n.out_dt.size() - 2] = BM_FLOAT32;
+      n.out_dt.back() = BM_INT32;
     }
     n.name = name;
     n.info.name = n.name.c_str();
@@ -58,7 +58,7 @@ struct Model {
   int32_t indices[4] = {2, 3, 4, 37752};
   std::deque<Net> graphs;
   Net& create() { return graphs.emplace_back(); }
-  Model() {
+  explicit Model(int cores = 4) {
     reset();
     poison_alloc_u16 = 0x7fc0;
     defer_device_writes = true;
@@ -78,17 +78,19 @@ struct Model {
     coeff_infos["asr_embed"] = {c};
     embed.bind("asr_embed");
     auto& lm = create();
-    Shapes top(4, shape2(1, 37984));
-    top.insert(top.end(), 2, shape2(1, 4));
+    Shapes top(cores, shape2(1, 151936 / cores));
+    top.insert(top.end(), 2, shape2(1, cores));
     lm.add({shape3(1, 1, 1024)}, top);
-    on_launch = [this](const char* graph, const bm_tensor_t*, int, bm_tensor_t* out, int) {
+    on_launch = [this, cores](const char* graph, const bm_tensor_t*, int, bm_tensor_t* out, int count) {
       if (std::string(graph) != "asr_lm") return;
-      assert(out[4].device_mem.size == 16 && out[5].device_mem.size == 16);
-      for (int i = 0; i < 6; ++i) assert((out[i].device_mem.u.device.device_addr & 4095) == 0);
-      assert(device_write(out[4].device_mem.u.device.device_addr,
-                          reinterpret_cast<const unsigned char*>(values), sizeof(values)));
-      assert(device_write(out[5].device_mem.u.device.device_addr,
-                          reinterpret_cast<const unsigned char*>(indices), sizeof(indices)));
+      const size_t bytes = size_t(cores) * 4;
+      assert(count == cores + 2);
+      assert(out[cores].device_mem.size == bytes && out[cores + 1].device_mem.size == bytes);
+      for (int i = 0; i < count; ++i) assert((out[i].device_mem.u.device.device_addr & 4095) == 0);
+      assert(device_write(out[cores].device_mem.u.device.device_addr,
+                          reinterpret_cast<const unsigned char*>(values), bytes));
+      assert(device_write(out[cores + 1].device_mem.u.device.device_addr,
+                          reinterpret_cast<const unsigned char*>(indices), bytes));
     };
     lm.bind("asr_lm");
     for (int g = 0; g < 10; ++g) {
@@ -108,6 +110,7 @@ struct Model {
         group.bind(std::string(decode ? "asr_dec" : "asr_pf") + std::to_string(g));
       }
     }
+    for (auto& graph : graphs) graph.storage.info.core_num = cores;
   }
   ~Model() {
     on_launch = nullptr;
@@ -170,6 +173,25 @@ void run() {
   fail_launch = true;
   assert(e.forward_next() < 0);
   assert(e.forward_next() < 0);
+}
+
+void test_placement() {
+  for (auto ids : {std::vector<int>{3}, std::vector<int>{2, 3}, std::vector<int>{0, 1, 2, 3}}) {
+    const int size = int(ids.size());
+    Model model(size);
+    cv84x6::AsrEngine e;
+    assert(e.load_with_cores("pinned", 0, {ids.data(), size, size}));
+    assert(affinity.size() == 1 && affinity.front() == std::make_pair(ids.front(), size));
+    int32_t prompt = 1;
+    e.set_vocab(151936, 151645);
+    int expected = (size - 1) * (151936 / size) + model.indices[size - 1];
+    assert(e.forward_first(&prompt, 1) == expected);
+    assert(e.forward_next() == expected);
+    assert(!core_lists.empty() && core_lists.size() == launches.size());
+    for (const auto& used : core_lists) assert(used == ids);
+    assert(!sync_cores.empty());
+    for (int id : sync_cores) assert(id == ids.front());
+  }
 }
 
 void reject_malformed() {
@@ -244,6 +266,7 @@ void reject_bad_candidates() {
 }  // namespace
 
 int main() {
+  test_placement();
   run();
   reject_malformed();
   reject_bad_models();

@@ -3,6 +3,7 @@
 // language blocks 0, 1 and 2, exactly as in the official Qwen3-VL model.
 // WeMM uses Qwen3.5's 24-layer hybrid encoder and no DeepStack. Its recurrent
 // state starts from zero on every input; only the final token is pooled.
+#include "cv84x6_device.h"
 #include "vl_embed_engine.h"
 #include "vl_embed_engine_omni.h"
 #include "aux_common.h"
@@ -29,6 +30,7 @@ constexpr int kHidden = 2048;
 }  // namespace
 
 struct VlEmbedEngine::Impl {
+  LaunchPlan plan_;
   bm_handle_t handle = nullptr;
   void* rt = nullptr;
   const bm_net_info_t *embed = nullptr, *vit = nullptr, *add = nullptr;
@@ -57,7 +59,7 @@ struct VlEmbedEngine::Impl {
   ~Impl() {
     // A failed sync can leave a launch outstanding. Drain before releasing
     // its buffers, including on a partially failed load/forward.
-    if (handle) bm_thread_sync(handle);
+    if (handle) plan_.sync(handle);
     omni.reset();
     for (auto mem : owned) bm_free_device(handle, mem);
     if (rt) {
@@ -105,7 +107,7 @@ struct VlEmbedEngine::Impl {
   // fatal path as a failed launch: `fault` latches and no further work is
   // submitted until the model is reloaded.
   bool sync(const char* what) {
-    if (bm_thread_sync(handle) != BM_SUCCESS)
+    if (plan_.sync(handle) != BM_SUCCESS)
       return fail(std::string("device sync failed after ") + what, true);
     return true;
   }
@@ -142,7 +144,7 @@ struct VlEmbedEngine::Impl {
     for (int i = 0; i < net->output_num; ++i)
       bmrt_tensor_with_device(&out[i], net->stages[0].output_mems[i],
                               net->output_dtypes[i], net->stages[0].output_shapes[i]);
-    if (!bmrt_launch_tensor_ex(rt, net->name, in.data(), net->input_num,
+    if (!plan_.launch(rt, net->name, in.data(), net->input_num,
                                out.data(), net->output_num, true, false))
       return fail(std::string("launch failed: ") + net->name, true);
     if (!sync(net->name)) return false;
@@ -162,9 +164,14 @@ bool VlEmbedEngine::faulted() const { return impl_->fault.load(); }
 std::string VlEmbedEngine::last_error() const { return impl_->error; }
 
 bool VlEmbedEngine::load(const std::string& path, int device) {
+  return load_with_cores(path, device, {});
+}
+
+bool VlEmbedEngine::load_with_cores(const std::string& path, int device, CoreOptions cores) {
   auto& e = *impl_;
   if (e.rt) return e.fail("engine already loaded");
-  e.handle = retrieval::worker_handle(device);
+  if (!e.plan_.configure(cores)) return e.fail("invalid visual embedding core_list");
+  e.handle = resident_handle(device, e.plan_);
   if (!e.handle) return e.fail("bm_dev_request failed");
   e.rt = bmrt_create(e.handle);
   if (!e.rt) return e.fail("bmrt_create failed");
@@ -172,6 +179,8 @@ bool VlEmbedEngine::load(const std::string& path, int device) {
   if (e.trace) std::fprintf(stderr, "[vl-embed] load bmodel\n");
   if (!bmrt_load_bmodel(e.rt, path.c_str())) return e.fail("bmodel loading failed");
   if (e.trace) std::fprintf(stderr, "[vl-embed] bmodel loaded\n");
+  if (!e.plan_.inspect(e.rt, cv84x6::LaunchPlan::Legacy::Vision))
+    return e.fail("inconsistent visual embedding core count");
   const char** raw_names = nullptr;
   const int network_count = bmrt_get_network_number(e.rt);
   bmrt_get_network_names(e.rt, &raw_names);
@@ -187,7 +196,7 @@ bool VlEmbedEngine::load(const std::string& path, int device) {
     int width = group->stages[0].input_shapes[0].dims[2];
     if (width != 1024 && width != 2048) return e.fail("unsupported Omni hidden size");
     try {
-      e.omni = std::make_unique<retrieval::Omni>(e.handle, e.rt, path, width,
+      e.omni = std::make_unique<retrieval::Omni>(e.plan_, e.handle, e.rt, path, width,
                                                    group->input_dtypes[0]);
     } catch (const std::exception& ex) { return e.fail(ex.what()); }
     e.wemm = true;

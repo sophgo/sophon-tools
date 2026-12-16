@@ -278,19 +278,11 @@ void test_rec_state_output_still_copied() {
     if (n->name.rfind("block_cache_", 0) != 0 || n->out.size() != 2) continue;
     if (n->in.size() < 3) continue;  // FA layer
     bm_device_mem_t rec = fake_bm::mem(fake_bm::alloc_addr(2 * 16 * 16), 2 * 16 * 16);
-    bm_device_mem_t* grown = new bm_device_mem_t[3];
-    grown[0] = n->out[0];
-    grown[1] = n->out[1];
-    grown[2] = rec;
     n->out.push_back(rec);
-    bm_shape_t* shapes = new bm_shape_t[3];
-    shapes[0] = n->out_shape[0];
-    shapes[1] = n->out_shape[1];
-    shapes[2] = fake_bm::shape4(1, 1, 16, 16);
-    n->out_shape.push_back(shapes[2]);
+    n->out_shape.push_back(fake_bm::shape4(1, 1, 16, 16));
     n->out_dt.push_back(BM_BFLOAT16);
-    n->stage.output_mems = grown;
-    n->stage.output_shapes = shapes;
+    n->stage.output_mems = n->out.data();
+    n->stage.output_shapes = n->out_shape.data();
     n->info.output_num = 3;
     n->info.output_dtypes = n->out_dt.data();
   }
@@ -1630,6 +1622,7 @@ void test_a_restore_still_clears_state_a_session_holds() {
 
   fake_bm::memsets.clear();
   check(s->restore(snap), "the snapshot restores");
+  f.eng.free_snapshot(snap);
   check(fake_bm::memsets_of(a.fa_k) > 0,
         "a restore clears FA K regardless of any override flag (" +
             std::to_string(fake_bm::memsets_of(a.fa_k)) + " clears)");
@@ -1679,6 +1672,8 @@ int main(int argc, char** argv) {
   test_the_fa_clear_follows_the_override_not_the_session();
   test_a_restore_still_clears_state_a_session_holds();
 
+  for (auto* n : fake_bm::nets) delete n;
+  fake_bm::nets.clear();
   std::printf("%d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

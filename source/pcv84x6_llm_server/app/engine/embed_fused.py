@@ -5,6 +5,7 @@ import math
 import os
 import struct
 
+from .cores import CoreList, core_kwargs, open_aux
 from .aux_native import AuxNativeError
 
 
@@ -40,7 +41,7 @@ def check(message):
 class FusedSession:
     """Owned by the worker's serial gate. No concurrent calls on one session."""
 
-    def __init__(self, lib, model_path, dev_id, valen):
+    def __init__(self, lib, model_path, dev_id, valen, *, core_list: CoreList = None):
         self.lib = lib
         lib.cv_fused_open.argtypes = [c.c_char_p, c.c_int, c.c_int, ERROR]
         lib.cv_fused_open.restype = c.c_void_p
@@ -49,7 +50,9 @@ class FusedSession:
         lib.cv_fused_fault.argtypes = [c.c_void_p]
         lib.cv_fused_fault.restype = c.c_int
         error = c.c_char_p()
-        self.handle = lib.cv_fused_open(os.fsencode(model_path), dev_id, int(valen), c.byref(error))
+        self.handle = open_aux(
+            lib, "cv_fused_open", core_list,
+            os.fsencode(model_path), dev_id, int(valen), c.byref(error))
         if not self.handle:
             check(error)
 
@@ -67,12 +70,12 @@ class BatchEngine(FusedSession):
     seq_len = 2048
     hidden_size = 1024
 
-    def __init__(self, model_path, lib_path, dev_id=0):
+    def __init__(self, model_path, lib_path, dev_id=0, *, core_list: CoreList = None):
         lib = c.CDLL(lib_path)
         lib.cv_fused_embed.argtypes = [c.c_void_p, c.POINTER(I32), I32,
                                        c.c_int, c.c_int, F32, ERROR]
         lib.cv_fused_embed.restype = c.c_int
-        super().__init__(lib, model_path, dev_id, False)
+        super().__init__(lib, model_path, dev_id, False, **core_kwargs(core_list))
 
     def forward(self, tokens, dimensions=None):
         return self.forward_batch([tokens], dimensions)[0]

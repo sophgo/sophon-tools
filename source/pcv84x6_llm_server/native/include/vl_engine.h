@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "cv84x6_cores.h"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -36,6 +38,7 @@ class VlEngine {
   VlEngine& operator=(const VlEngine&) = delete;
 
   bool load(const std::string& bmodel_path, int dev_id);
+  bool load_with_cores(const std::string& bmodel_path, int dev_id, CoreOptions cores);
   std::string last_error() const;
 
   int seq_len() const;         // the decode graphs' SEQLEN (2048)
@@ -77,4 +80,10 @@ void* cv_ocr_rec_open(const char* path, int device, const char** err);
 int cv_ocr_rec_run(void* handle, int batch, int width, const float* input,
                    float* ids, float* confidence, const char** err);
 void cv_ocr_rec_close(void* handle);
+// PP-DocLayoutV4 fused encoder->top300->decoder runner keeping 13.4 MB memory on-device.
+void* cv_doclayout_open(const char* enc_path, const char* dec_path, int device, const char** err);
+int cv_doclayout_run(void* handle, const float* image,
+                     float* boxes, float* logits, float* relative, float* successor,
+                     const char** err);
+void cv_doclayout_close(void* handle);
 }

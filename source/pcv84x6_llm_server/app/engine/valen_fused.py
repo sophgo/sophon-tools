@@ -5,6 +5,7 @@ import time
 
 import numpy as np
 
+from .cores import CoreList, core_kwargs
 from .embed_fused import ERROR, F32, I32, FusedSession, check
 
 U8 = c.POINTER(c.c_uint8)
@@ -90,14 +91,20 @@ def evaluate(runner, plan, rows, heads, temperature):
 
 class FusedValen(FusedSession):
     def __init__(self, lib, model_path, dev_id, tokenizer, heads, rq, runner,
-                 min_pixels, max_pixels):
+                 min_pixels, max_pixels, *, core_list: CoreList = None):
         self.tokenizer, self.heads = tokenizer, heads
         self.rq, self.runner = rq, runner
         self.min_pixels, self.max_pixels = min_pixels, max_pixels
         lib.cv_fused_decide.argtypes = [c.c_void_p, I32, c.c_int, I32, U8,
                                         c.POINTER(Image), c.c_int, U16, ERROR]
         lib.cv_fused_decide.restype = c.c_int
-        super().__init__(lib, model_path, dev_id, True)
+        gelu_fn = getattr(lib, "cv_valen_gelu_f32", None)
+        if gelu_fn is not None:
+            gelu_fn.argtypes = [F32, F32, c.c_int]
+            gelu_fn.restype = None
+            if hasattr(runner, "vh") and hasattr(runner.vh, "set_native_gelu"):
+                runner.vh.set_native_gelu(gelu_fn)
+        super().__init__(lib, model_path, dev_id, True, **core_kwargs(core_list))
 
     def forward(self, plan, media):
         ids = plan["input_ids"]
@@ -119,10 +126,12 @@ class FusedValen(FusedSession):
                               item["positions"].ctypes.data_as(I32),
                               item["indices"].ctypes.data_as(I32),
                               item["weights"].ctypes.data_as(F32))
+        pos_arr = None
         if media:
             pos = self.runner.rope_positions(self.lib, ids, [im["grid"] for im in media])
         else:
-            pos = np.tile(np.arange(n, dtype=np.int32), 3).ctypes.data_as(I32)
+            pos_arr = np.tile(np.arange(n, dtype=np.int32), 3)
+            pos = pos_arr.ctypes.data_as(I32)
         rows = np.empty((n, 1024), np.uint16)
         error = c.c_char_p()
         if self.lib.cv_fused_decide(self.handle, tokens.ctypes.data_as(I32), n, pos,

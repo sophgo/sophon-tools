@@ -190,14 +190,14 @@ QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k
 _QWEN4_PREFETCH = ("ple_trans_v1.bin", 11_959_744, "17f36938842e4a1c15975646cb38845b")
 QWEN4_128K_ARTIFACTS = (
     ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
-     19_834_540_032, "c4511f52ec6cfd01e07035689f50f8a0"),
+     19_937_890_304, "09498079850db49469e2a54b51b890f4"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_bf16.bin",
      1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
     _QWEN4_PREFETCH,
     ("model-manifest.json",
-     2_904, "6c492e83d4932cfad5a57cf38ae237be"),
+     4_582, "82ced3a5ee7ba0e2e2fe0b4ef99143db"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -216,14 +216,14 @@ HUIHUI_QWEN4_128K_PREFIX = (
 )
 HUIHUI_QWEN4_128K_ARTIFACTS = (
     ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
-     19_834_540_032, "c3070b9b5220e02102b44809f97dfbab"),
+     19_937_890_304, "026734d7102418ee4e2389ace1dd5718"),
     ("ple_w4.bin",
      10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
     ("embed_bf16.bin",
      1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
     _QWEN4_PREFETCH,
     ("model-manifest.json",
-     2_911, "e6d724abb0a7205fc30ac004773e8ce8"),
+     4_589, "e1937efcc1598d9ab9f915ab0d827e1c"),
     ("config/config.json",
      3_831, "26ec0111195549914e65e7157cadc425"),
     ("config/generation_config.json",
@@ -241,11 +241,11 @@ HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
 # The manifest selects Qwen36MoeBackend. The CPU BF16 embedding lives beside the BModel.
 HUIHUI_ARTIFACTS = (
     ("huihui-qwen3.6-35b-a3b-abliterated-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     20_097_392_640, "860cfa686e7463bb08e73cd06455417b"),
+     20_339_834_880, "4648ca79c98dbaf58929d16e1811555e"),
     ("embed_bf16.bin",
      1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
     ("model-manifest.json",
-     3_899, "e0f597449ddee1ea9d8e97811e66a3ee"),
+     6_520, "4e378db83818df7d84606d1edf1ea655"),
     ("config/config.json",
      42_811, "89a60343c310a396061f97381272ccf4"),
     ("config/generation_config.json",
@@ -294,7 +294,7 @@ WEMM_OMNI_09B_ID = "wemm-embedding-omni-0.9b"
 WEMM_OMNI_09B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_09B_ID}/"
 WEMM_OMNI_09B_ARTIFACTS = (
     ("wemm-embedding-omni-0.9b_bm1684x2_4core_fused4.bmodel",
-     1_298_907_136, "48538db46d7e22c43cf5d4d68c43572b"),
+     1_319_473_152, "3588b1b8c21afdb8c980aef665bfda06"),
     ("tokens.bf16",
      508_063_744, "ca1dbb5c64de1f35ea9f89a79ec7e98c"),
     ("model-manifest.json",
@@ -309,7 +309,7 @@ WEMM_OMNI_3B_ID = "wemm-embedding-omni-3b"
 WEMM_OMNI_3B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_3B_ID}/"
 WEMM_OMNI_3B_ARTIFACTS = (
     ("wemm-embedding-omni-3b_bm1684x2_4core_fused4.bmodel",
-     3_596_279_808, "12fb4639784a204521dae006c2f9a2a1"),
+     3_609_673_728, "546aa6208ba474b298f65b3423ac456d"),
     ("tokens.bf16",
      1_016_127_488, "082b6378a302192f5dbc799dad30d69c"),
     ("model-manifest.json",
@@ -323,28 +323,31 @@ WEMM_OMNI_3B_ARTIFACTS = (
 QWEN38_27B_128K_ID = "qwen3.8-27b-128k"
 QWEN38_27B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN38_27B_128K_ID}/"
 QWEN38_27B_128K_ARTIFACTS = (
-    ("qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel", 17957298176, "4c59f24ce39d047a046f076bdeb20ee4"),
-    ("config/chat_template.jinja", 8952, "519239a4908bb1f805bbce5fa8c8a242"),
-    ("config/config.json", 15874, "79310d7845b4864be7bacb1eb6ff2d1a"),
-    ("config/generation_config.json", 214, "f05c15a1d2be3ce7f64f39a049ec6846"),
-    ("config/preprocessor_config.json", 443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
-    ("config/processor_config.json", 1191, "0c49ac5889183510aa4a1ad947d302f8"),
-    ("config/tokenizer.json", 19989325, "4010c9c068169f29bca5d89c5d8e967c"),
-    ("config/tokenizer_config.json", 1166, "52c66910627ac6acac9246f347d3fc1c"),
-    ("embed_bf16.bin", 2542796864, "6eb3f909da2cc33cf764d1d42a4c8ba6"),
-    ("model-manifest.json", 3938, "8a796d9bce78015ab4bc3306b767d695"),
-    ("mtp_norm.bin", 20480, "bdccfb2353cd2022669dd1ab77dd3fe2"),
+    ("qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel", 17_965_281_280, "cb4b10d060264ff0be87411ff27eadcb"),
+    ("config/chat_template.jinja", 9_004, "fce7ef69dfbda713a4aac215f48cbf7e"),
+    ("config/config.json", 20_952, "c55819bc8ed54a6a9753cfd36d344a79"),
+    ("config/generation_config.json", 214, "455246b7737aa9201b308890bf77d8af"),
+    ("config/merges.txt", 3_353_259, "bc43d7e04aa9cbafa49f74301bfcad93"),
+    ("config/preprocessor_config.json", 390, "7bcaedf726a05924595b0302d0dd4dc7"),
+    ("config/recipe.yaml", 1_449, "0823ae440f321135a05294c2a2c0afde"),
+    ("config/tokenizer.json", 12_809_320, "085e10165f24499bb9d8fcee7e17f9ee"),
+    ("config/tokenizer_config.json", 9_984, "67a44043633ad1859afb31ba6da1fed5"),
+    ("config/video_preprocessor_config.json", 385, "41bc84d7aa7087995e0b8fd3c0a29dfa"),
+    ("config/vocab.json", 6_722_759, "4e976260d822eb1335417fe34309be3f"),
+    ("embed_bf16.bin", 2_542_796_864, "6eb3f909da2cc33cf764d1d42a4c8ba6"),
+    ("model-manifest.json", 5_108, "d9efb2488e0584d330180c059f71a1e2"),
+    ("mtp_norm.bin", 20_480, "3ba11bead0e3ab28654d979378803e6e"),
 )
 
 QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
 QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
 QWEN35_9B_128K_ARTIFACTS = (
     ("qwen3.5-9b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     7_214_964_736, "17b2775aac29111d0844472c69d54f01"),
+     7_387_627_520, "73d6f552f3ec6ee9a834bd3af2f8b636"),
     ("embed_bf16.bin",
      2_034_237_504, "febd8055f0aa6aa2a6acda45531e6e23"),
     ("model-manifest.json",
-     2_915, "11d5a27485df2fb97e9668b3dbaaf933"),
+     4_867, "39bfa4244950489d7baa9483b63062a3"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",
@@ -361,11 +364,11 @@ QWEN35_4B_128K_ID = "qwen3.5-4b-128k"
 QWEN35_4B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_4B_128K_ID}/"
 QWEN35_4B_128K_ARTIFACTS = (
     ("qwen3.5-4b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     4_394_205_184, "77e01474dc14518a4b4fbee8c4e586cc"),
+     4_560_699_392, "7bbc78e3c604df9d53e4c5652aaeb450"),
     ("embed_bf16.bin",
      1_271_398_464, "f9200ecdd57fdba89ef7261d4a0b3e84"),
     ("model-manifest.json",
-     2_913, "574a4500d1f12fda8c56287552669293"),
+     4_865, "be29c328a87032e1ee1b8479523d787c"),
     ("config/chat_template.jinja",
      7_756, "94f89e03284d911fc65d06422439fd79"),
     ("config/config.json",
@@ -382,11 +385,11 @@ QWEN36_128K_ID = "qwen3.6-35b-a3b-128k"
 QWEN36_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN36_128K_ID}/"
 QWEN36_128K_ARTIFACTS = (
     ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     20_097_392_640, "c5faf73d56ddd5a18af2bb30b0eb7a22"),
+     20_339_834_880, "93415366af1cad0832fe13aa2878d42b"),
     ("embed_bf16.bin",
      1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
     ("model-manifest.json",
-     3_880, "e44eb9e84925f0b063300c8c72beae07"),
+     6_501, "d1bd2998489b972f34a43690f2d6b050"),
     ("config/config.json",
      16_544, "fa2db2122d9c6212f399e8f04ce544d4"),
     ("config/generation_config.json",
@@ -407,11 +410,11 @@ MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
 MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
 MINICPMV47_128K_ARTIFACTS = (
     ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
-     19_846_066_176, "ce1f46eb195d6cef91f4c45450c1f01e"),
+     22_159_429_632, "c4f19550b2bfc268358dcb65aa0f6734"),
     ("embed_bf16.bin",
      1_016_397_888, "904ba80cce3887fdb530b913bcdcc57f"),
     ("model-manifest.json",
-     2_568, "75686ec9fd2da73975f85e6e65ececcd"),
+     5_800, "b2029d627ca6d935c56da4a29f96c15b"),
     ("config/config.json",
      42_143, "f97865c3534a1eae6885aaeab9214f31"),
     ("config/generation_config.json",
@@ -549,7 +552,7 @@ CATALOG: list[dict] = [
     {
         "id": QWEN38_27B_128K_ID,
         "kind": "chat",
-        "title": "Qwen3.8-27B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, 4core 静态融合, 静态 6 档 ViT, MTP-1)",
+        "title": "Qwen3.8-27B 长上下文 128k (RedHatAI INT4 + 原生 BF16 lm_head/embed, 4core 静态融合, 静态 6 档 ViT, 无损 MTP-1/2)",
         "dfss": QWEN38_27B_128K_PREFIX + QWEN38_27B_128K_ARTIFACTS[0][0],
         "files": [
             {"dfss": QWEN38_27B_128K_PREFIX + path, "install_as": path,
@@ -757,8 +760,8 @@ CATALOG: list[dict] = [
         "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                 "qwen3-asr-1.7b_bf16_seq1024_bm1684x2_4core_static_20261103_120829.bmodel",
         "dflag": "cv84x6_llm_qwen3-asr-1.7b",
-        "md5": "18e0596677b1bf4373809c0cf5b4c870",
-        "size_bytes": 4736118784,
+        "md5": "95c3aaf3d14935d583500908f8eda5a1",
+        "size_bytes": 4736163840,
         "vision": False,
         "verified": True,
         "context": 512,
@@ -890,8 +893,8 @@ CATALOG: list[dict] = [
             {
                 "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
                         "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel",
-                "md5": "96403dd3cb7548c96a9f41c615e2e2b0",
-                "size_bytes": 1809981440,
+                "md5": "c15536e73637e02fe9ac8a861a748809",
+                "size_bytes": 1824923648,
                 # No ``dflag``: this build is not published behind a download
                 # tag, so the fixed address *is* the current file. An entry
                 # without tags is deliberately never offered "有新版本" -- see
@@ -916,7 +919,7 @@ CATALOG: list[dict] = [
         # The sums of the three files above, so the disk check and the console's
         # "已下载 / 总计" bar mean what they mean elsewhere. This is *not* the
         # model's device footprint: loading it takes ~2.23 GiB of NPU (MYS-3521).
-        "size_bytes": 1809981440 + 17927586 + 19989325,
+        "size_bytes": 1824923648 + 17927586 + 19989325,
         "vision": True,
         "verified": True,
         "context": 2048,

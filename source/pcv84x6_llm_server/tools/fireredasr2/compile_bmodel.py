@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile exported FireRedASR2-AED ONNX graphs to a weight-shared 4-core CV84X6 BModel.
+"""Compile exported FireRedASR2-AED ONNX graphs to a weight-shared static CV84X6 BModel.
 
 Runs inside ``tpu-mlir:1.30.2-38`` (or directly with tpu-mlir on PATH).
 Each (net, stage) is compiled in its own isolated subdirectory so weight .npz files
@@ -13,11 +13,9 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
-import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -113,7 +111,7 @@ def main() -> None:
     parser.add_argument("--build-dir", required=True, help="Intermediate build directory")
     parser.add_argument("--out-bmodel", required=True, help="Final combined .bmodel output path")
     parser.add_argument("--chip", default="bm1684x2", help="TPU-MLIR chip target (bm1684x2 == CV84X6)")
-    parser.add_argument("--num-core", type=int, default=4)
+    parser.add_argument("--num-core", "--num_core", type=int, choices=(1, 2, 4), default=4)
     parser.add_argument("--addr-mode", default="io_tag", choices=["io_tag", "io_alone", "basic"])
     parser.add_argument(
         "--enc-quantize",
@@ -197,6 +195,9 @@ def main() -> None:
     )
     info_text = info_proc.stdout
     (out_bmodel.parent / (out_bmodel.stem + ".info.txt")).write_text(info_text, encoding="utf-8")
+    widths = [int(n) for n in re.findall(r"^stage \d+, core num: (\d+)", info_text, re.MULTILINE)]
+    if widths != [args.num_core] * len(tasks):
+        raise RuntimeError("Unexpected graph width or stage count. Use a fresh --build-dir per target")
     mem_stats = _parse_model_info(info_text)
     print(f"[compile] Combined info: {mem_stats}")
     if mem_stats["host_mem_bytes"] != 0:

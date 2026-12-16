@@ -43,6 +43,7 @@ import threading
 from dataclasses import dataclass
 from typing import Sequence
 
+from .cores import CoreList, core_kwargs, open_aux
 from .base import EngineBackend, Session, Token
 from .native import _Lib, _TokLib, _c_int_p, _P, _c_float_p
 
@@ -353,10 +354,11 @@ class _VlLib:
         self._lib = lib
         self._handle = None
 
-    def create(self, model_path: str, dev_id: int) -> None:
+    def create(self, model_path: str, dev_id: int, *, core_list: CoreList = None) -> None:
         err = ctypes.c_char_p()
-        handle = self._lib.lib.cv_vl_create(model_path.encode(), dev_id,
-                                            ctypes.byref(err))
+        handle = open_aux(
+            self._lib.lib, "cv_vl_create", core_list,
+            model_path.encode(), dev_id, ctypes.byref(err))
         if not handle:
             raise OcrVlError(self._lib.error() if not err.value
                              else err.value.decode("utf-8", "replace"))
@@ -515,13 +517,13 @@ class PaddleVlBackend(EngineBackend):
     detects_loops = False       # OTSL repeats on purpose
 
     def __init__(self, model_path: str, tokenizer_path: str, model_id: str,
-                 lib_path: str | None = None, dev_id: int = 0) -> None:
+                 lib_path: str | None = None, dev_id: int = 0, *, core_list: CoreList = None) -> None:
         self._model_id = model_id
         self._model_path = model_path
         self._lib = _Lib(lib_path or os.environ.get("CV84X6_LLM_LIB") or os.path.join(
             os.path.dirname(__file__), "..", "..", "lib", "libcv84x6_llm.so"))
         self._vl = _VlLib(self._lib)
-        self._vl.create(model_path, dev_id)
+        self._vl.create(model_path, dev_id, **core_kwargs(core_list))
         info = self._vl.info()
         self._seq = int(info["seq_len"])
         self._image_tokens = int(info["image_tokens"])
