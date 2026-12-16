@@ -35,6 +35,7 @@ from .core.errors import install_error_handlers
 from .core.inference_log import DEFAULT_FILENAME as INFERENCE_LOG_FILE, InferenceLogStore
 from .core import logs as logmod
 from .core.models import ModelManager
+from .engine.cores import CoreList, parse_core_list
 from .core.state import StateStore
 from .core.storage import StorageManager, ensure_layout
 from .core.vpp_reserve import VppReservation
@@ -130,6 +131,7 @@ def create_app(
     agent_specs=None,
     service_port: int = 8000,
     public_origin: str | None = None,
+    *, core_list: CoreList = None,
 ) -> FastAPI:
     """Build the app.
 
@@ -332,6 +334,7 @@ def create_app(
         context_length_override=context_length_override,
         decode_delay_ms=decode_delay_ms,
         native_lib=native_lib,
+        core_list=core_list,
         # The root a second instance would have to share to be a rival for these
         # workers (see ModelManager.adopt). None for a legacy --data-dir install,
         # which has no root to compare.
@@ -951,6 +954,9 @@ def main() -> int:
                         "(default; CV84X6_MAX_LOADED in server.env)")
     p.add_argument("--context-length", type=int, default=None,
                    help="mock backend only")
+    p.add_argument("--core-list", "--core_list", type=parse_core_list,
+                   default=os.environ.get("CV84X6_CORE_LIST") or None,
+                   help="default contiguous TPU IDs for native workers, e.g. 2,3")
     p.add_argument("--native-lib", default=os.environ.get("CV84X6_LLM_LIB") or _default_lib(),
         help="path to libcv84x6_llm.so (native backend)")
     p.add_argument("--public-origin", default=os.environ.get("CV84X6_PUBLIC_ORIGIN") or None,
@@ -975,6 +981,7 @@ def main() -> int:
         max_loaded=args.max_loaded,
         context_length_override=args.context_length,
         native_lib=args.native_lib,
+        core_list=args.core_list,
         data_root=Path(args.data_root) if args.data_root else None,
         env_file=Path(args.env_file) if args.env_file else None,
         install_dir=Path(args.install_dir) if args.install_dir else None,

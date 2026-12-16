@@ -72,7 +72,7 @@ bm_status_t bm_dev_request(bm_handle_t* handle, int devid) {
   return BM_SUCCESS;
 }
 
-void bm_dev_free(bm_handle_t handle) { (void)handle; }
+void bm_dev_free(bm_handle_t) { ++fake_bm::device_releases; }
 
 bm_status_t bm_malloc_device_byte_heap_mask(bm_handle_t handle, bm_device_mem_t* pmem,
                                             int heap_id_mask, unsigned int size) {
@@ -154,7 +154,7 @@ bm_status_t bm_mem_flush_partial_device_mem(bm_handle_t handle, bm_device_mem_t*
                                             unsigned int offset, unsigned int size) {
   (void)handle;
   if (!dmem || offset + size > dmem->size) return BM_ERR_PARAM;
-  fake_bm::flush_partial_calls++;
+  fake_bm::flush_partial_calls.fetch_add(1, std::memory_order_relaxed);
   return BM_SUCCESS;
 }
 
@@ -162,7 +162,7 @@ bm_status_t bm_mem_invalidate_partial_device_mem(bm_handle_t handle, bm_device_m
                                                  unsigned int offset, unsigned int size) {
   (void)handle;
   if (!dmem || offset + size > dmem->size) return BM_ERR_PARAM;
-  fake_bm::invalidate_partial_calls++;
+  fake_bm::invalidate_partial_calls.fetch_add(1, std::memory_order_relaxed);
   return BM_SUCCESS;
 }
 
@@ -267,6 +267,23 @@ bm_status_t bm_memcpy_d2d_byte(bm_handle_t handle, bm_device_mem_t dst,
   return BM_SUCCESS;
 }
 
+bm_status_t bm_set_core_affinity(bm_handle_t, int start, int size) {
+  fake_bm::affinity.emplace_back(start, size);
+  return fake_bm::reject_affinity ? BM_ERR_FAILURE : BM_SUCCESS;
+}
+
+bm_status_t bm_thread_sync_from_core(bm_handle_t handle, int core) {
+  fake_bm::sync_cores.push_back(core);
+  return bm_thread_sync(handle);
+}
+
+bool bmrt_launch_tensor_multi_cores(void* rt, const char* name, const bm_tensor_t in[], int ni,
+                                    bm_tensor_t out[], int no, bool user_mem, bool user_stmode,
+                                    const int* ids, int count) {
+  fake_bm::core_lists.emplace_back(ids, ids + count);
+  return bmrt_launch_tensor_ex(rt, name, in, ni, out, no, user_mem, user_stmode);
+}
+
 bm_status_t bm_thread_sync(bm_handle_t handle) {
   (void)handle;
   fake_bm::syncs++;
@@ -292,6 +309,9 @@ void* bmrt_create(bm_handle_t bm_handle) {
   static FakeRuntime rt;
   return &rt;
 }
+
+// Non-null stand-in for the borrowed device handle of a live runtime.
+void* bmrt_get_bm_handle(void* p_bmrt) { return p_bmrt; }
 
 void bmrt_destroy(void* p_bmrt) {
   (void)p_bmrt;
@@ -336,6 +356,14 @@ bool bmrt_launch_data(void* p_bmrt, const char* net_name, void* const input_data
   l.net = net_name ? net_name : "";
   fake_bm::launches.push_back(l);
   return true;
+}
+
+bool bmrt_launch_data_multi_cores(void* rt, const char* name, void* const in[],
+                                  const bm_shape_t si[], int ni, void* out[],
+                                  bm_shape_t so[], int no, bool user_mem,
+                                  const int* ids, int count) {
+  fake_bm::core_lists.emplace_back(ids, ids + count);
+  return bmrt_launch_data(rt, name, in, si, ni, out, so, no, user_mem);
 }
 
 void bmrt_get_network_names(void* p_bmrt, const char*** network_names) {

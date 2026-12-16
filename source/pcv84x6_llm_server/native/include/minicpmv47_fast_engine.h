@@ -1,21 +1,142 @@
 #pragma once
-// Native 4-core static fused MiniCPM-V-4.7-35B-A3B engine C ABI.
+// Native static fused MiniCPM-V-4.7-35B-A3B engine C ABI & host planners.
 // Zero torch/transformers dependency; supports 128K single-burst shifted Decode,
-// zero-copy 4-core static Prefill (GDN + Causal FA + 18-IO 4x MoE), static
-// multi-bucket 16x/4x ViT, multi-slot concurrent ION sessions, and Host-RAM
-// prefix-cache snapshots.
+// zero-copy static Prefill (GDN C<=64 + Causal/Masked FA + direct-coeff
+// 1x/2x/4x/8x/12x or legacy packed-scale MoE), static multi-bucket 16x/4x ViT,
+// multi-slot concurrent ION sessions, CB Decode B=2..8 (fused segments + packed FA),
+// and Host-RAM prefix-cache snapshots.
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include "cv84x6_expert_plan.h"
+#include <algorithm>
+#include <array>
+#include <climits>
+#include <cstdint>
+#include <vector>
+
+namespace cv84x6 {
+namespace mc47 {
+
+// Keep existing source-level names for callers of this engine.
+using cv84x6::experts::ExpJob;
+using cv84x6::experts::ExpSlice;
+using cv84x6::experts::ExpertCut;
+using cv84x6::experts::ExpertStages;
+using cv84x6::experts::ExpertWave;
+using cv84x6::experts::expert_cuts;
+using cv84x6::experts::expert_jobs;
+using cv84x6::experts::expert_stage;
+using cv84x6::experts::kExpertLaunchRows;
+using cv84x6::experts::kMaxExpertGroup;
+
+struct PrefillFaStage {
+  int mq;
+  int mk;
+  bool decode_window;
+};
+
+inline int select_prefill_fa(const std::vector<PrefillFaStage>& stages,
+                             int live, int capacity, int total_kv) {
+  int base = -1, best = -1;
+  auto better = [&](int index, int previous) {
+    if (previous < 0) return true;
+    const auto& a = stages[static_cast<size_t>(index)];
+    const auto& b = stages[static_cast<size_t>(previous)];
+    const int x = std::min(live, a.mq), y = std::min(live, b.mq);
+    if (x != y) return x > y;
+    return a.mk < b.mk || (a.mk == b.mk && a.mq < b.mq);
+  };
+  for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
+    const auto& s = stages[static_cast<size_t>(i)];
+    if (s.mk < total_kv || s.mq > capacity || s.mq <= 0) continue;
+    if (better(i, best)) best = i;
+    if (s.decode_window && better(i, base)) base = i;
+  }
+  if (base >= 0 && stages[static_cast<size_t>(base)].mq != stages[static_cast<size_t>(best)].mq) return base;
+  return best;
+}
+
+struct PrefillMask {
+  int rows = 0;
+  int cols = 0;
+  int first = 0;
+  int valid = 0;
+
+  void reset() { rows = cols = first = valid = 0; }
+
+  template <typename T>
+  bool update(T* dst, int mq, int mk, int pos, int live, T negative) {
+    const bool reuse = rows == mq && cols == mk;
+    if (reuse && first == pos && valid == live) return false;
+    for (int r = 0; r < mq; ++r) {
+      T* row = dst + static_cast<size_t>(r) * static_cast<size_t>(mk);
+      const int end = r < live ? std::min(mk, pos + r + 1) : 1;
+      if (!reuse) {
+        std::fill(row, row + end, T{});
+        std::fill(row + end, row + mk, negative);
+      } else {
+        const int prev = r < valid ? std::min(mk, first + r + 1) : 1;
+        if (prev < end) std::fill(row + prev, row + end, T{});
+        if (prev > end) std::fill(row + end, row + prev, negative);
+      }
+    }
+    *this = {mq, mk, pos, live};
+    return true;
+  }
+};
+
+struct CbWindowGroup {
+  int start = 0;
+  int count = 0;
+  int stage = 0;
+  int win = 0;
+};
+
+// Partition `n` window-sorted lanes into contiguous runs of equal window, each
+// sized so a packed `cb_fa_b{count}` (or `cb_fa` for count==1) covers it.
+inline std::vector<CbWindowGroup> pack_cb_window_groups(const int* st, const int* win,
+                                                        int n, const bool* has_packed,
+                                                        int max_packed) {
+  std::vector<CbWindowGroup> groups;
+  int i = 0;
+  while (i < n) {
+    int j = i + 1;
+    while (j < n && st[j] == st[i] && win[j] == win[i]) ++j;
+    int pos = i;
+    while (pos < j) {
+      int rem = j - pos;
+      int take = 1;
+      for (int k = std::min(rem, max_packed); k >= 2; --k) {
+        if (has_packed[k]) {
+          take = k;
+          break;
+        }
+      }
+      groups.push_back(CbWindowGroup{pos, take, st[i], win[i]});
+      pos += take;
+    }
+    i = j;
+  }
+  return groups;
+}
+
+}  // namespace mc47
+}  // namespace cv84x6
+
 extern "C" {
 #endif
 
 void* cv_mc47_open(const char* bmodel_path, int dev_id, int eos_id, int capacity);
+// Optional physical ids, copied at load. declared=0 infers width from the BModel.
+void* cv_mc47_open_with_cores(const char* bmodel_path, int dev_id, int eos_id,
+                              int capacity, const int* ids, int count, int declared);
 void cv_mc47_close(void* handle);
 bool cv_mc47_supports_batch(void* handle);
+int cv_mc47_max_batch(void* handle);
 bool cv_mc47_step_batch(void* handle, const int32_t* ids, const int32_t* tokens, int n, int32_t* next);
 int cv_mc47_net_count(void* handle);
 const char* cv_mc47_net_name(void* handle, int index);
@@ -25,14 +146,7 @@ bool cv_mc47_reset(void* handle);
 int cv_mc47_length(void* handle);
 int cv_mc47_max_pos(void* handle);
 
-// Run static multi-bucket 4-core ViT on one image slice.
-// `mode`: 16 for 16x (window_index required), 4 for 4x (window_index ignored/NULL).
-// `valid_patches`: actual patch count (divisible by 16 for 16x, 4 for 4x).
-// `pixels_f32`: [3, 14, valid_patches * 14] row-major float32 normalized pixels.
-// `pos_ids`: [valid_patches] int32.
-// `reorder_index`: [valid_patches / 4] for 16x, or [valid_patches] for 4x.
-// `window_index`: [valid_patches] for 16x, NULL for 4x.
-// `out_embeds_f32`: [(valid_patches / mode) * 2048] float32.
+// Run static multi-bucket ViT on one image slice.
 bool cv_mc47_vit_forward(
     void* handle, int mode, int valid_patches,
     const float* pixels_f32, const int32_t* pos_ids,
@@ -40,14 +154,6 @@ bool cv_mc47_vit_forward(
     float* out_embeds_f32);
 
 // Append `count` tokens to the active session slot (batched Prefill or Decode).
-// `pos3_opt`: optional [3 * count] int32 array in [3, count] row-major order
-//             (t[0..count), h[0..count), w[0..count)). When NULL, uses 1D
-//             sequential positions starting from `max_pos + 1`.
-// `img_row_idx_opt`: optional [count] int32 array; -1 for text token, >= 0 row
-//                    index into `image_embeds_f32`.
-// `image_embeds_f32`: [num_image_rows * 2048] float32 vision embeddings, or NULL.
-// `out_next_token`: receives greedy argmax next token ID (optional).
-// `out_logits_opt`: optional [248144] float32 full logits (NULL uses TPU ArgMax).
 bool cv_mc47_append(
     void* handle, const int32_t* token_ids, int count,
     const int32_t* pos3_opt,

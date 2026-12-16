@@ -1,12 +1,13 @@
 #pragma once
-// Native 4-core static fused Qwen3.6-35B-A3B (128K MoE + Vision) engine header.
+// Native static fused Qwen3.6-35B-A3B (128K MoE + Vision) engine header.
 // Contains:
 //   - Reusable CPU helpers (BF16/FP16 TPU rounding, W8 grouped embedding unpack + NEON,
-//     3D interleaved M-RoPE, Even/Odd 4-core Split-K mask helper, 1D DP prefill planner,
+//     3D interleaved M-RoPE, Even/Odd Split-K mask helper, 1D DP prefill planner,
 //     GDN Schur-Apply constants)
 //   - C ABI declarations (`cv_q36m_*`) exported by libcv84x6_llm.so.
 
 #include "cv84x6_emw8.h"
+#include "cv84x6_expert_plan.h"
 
 #include <algorithm>
 #include <array>
@@ -50,8 +51,7 @@ inline void cpu_dsb_sy() {
 
 #if defined(__aarch64__)
 inline uint16x4_t f32x4_to_bf16x4_tpu(float32x4_t v) {
-  const uint32x4_t vr = vdupq_n_u32(0x8000u);
-  return vshrn_n_u32(vaddq_u32(vreinterpretq_u32_f32(v), vr), 16);
+  return vrshrn_n_u32(vreinterpretq_u32_f32(v), 16);
 }
 #endif
 
@@ -110,7 +110,94 @@ struct MRopeTable {
   }
 };
 
-// Even/Odd 4-core Split-K mask descriptor for Decode position `pos` inside window `win`.
+// These boundaries also select the K/V addressing in qwen36_decode.pl.
+// At the first step in a stage, only the PREVIOUS window is known full.
+// Keep the current token in ordinary row order, including across growth.
+inline constexpr int kPageRows = 4096;
+inline constexpr std::array<int, 14> kPageWindows = {
+    64, 256, 1280, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072};
+inline int packed_kv_pages(int stage) {
+  if (stage <= 0 || stage >= int(kPageWindows.size())) return 0;
+  const int pages = kPageWindows[stage-1] / kPageRows;
+  return pages >= 2 ? pages : 0;
+}
+
+// Keep existing source-level names for callers of this engine.
+using cv84x6::experts::ExpJob;
+using cv84x6::experts::ExpSlice;
+using cv84x6::experts::ExpertCut;
+using cv84x6::experts::ExpertStages;
+using cv84x6::experts::ExpertWave;
+using cv84x6::experts::expert_cuts;
+using cv84x6::experts::expert_jobs;
+using cv84x6::experts::expert_stage;
+using cv84x6::experts::kExpertLaunchRows;
+using cv84x6::experts::kMaxExpertGroup;
+
+// Match the original query tile before tightening K. For example, a 32-row
+// tail at K=36K used M=64 at K=49408. Selecting the smaller K=36864 with
+// M=128 instead would change block_k and BF16 reduction boundaries.
+struct PrefillFaStage {
+  int mq;
+  int mk;
+  bool decode_window;
+};
+
+inline int select_prefill_fa(const std::vector<PrefillFaStage>& stages,
+                             int live, int capacity, int total_kv) {
+  int base = -1, best = -1;
+  auto better = [&](int index, int previous) {
+    if (previous < 0) return true;
+    const auto& a = stages[index];
+    const auto& b = stages[previous];
+    const int x = std::min(live, a.mq), y = std::min(live, b.mq);
+    if (x != y) return x > y;
+    return a.mk < b.mk || (a.mk == b.mk && a.mq < b.mq);
+  };
+  for (int i = 0; i < int(stages.size()); ++i) {
+    const auto& s = stages[i];
+    if (s.mk < total_kv || s.mq > capacity || s.mq <= 0) continue;
+    // Legacy asymmetric multi-group stages leave two cores idle and can
+    // deadlock the mailbox. Keep this bound even for imported volumes.
+    if (s.mq < 64 && int64_t(s.mk) > int64_t(s.mq) * 4160) continue;
+    if (better(i, best)) best = i;
+    if (s.decode_window && better(i, base)) base = i;
+  }
+  if (base >= 0 && stages[base].mq != stages[best].mq) return base;
+  return best;
+}
+
+// One persistent mask slot, with fixed element type and sentinel. A row has
+// a zero prefix followed by masked values. Only the interval between the old
+// and new prefix lengths can change. Padding rows must attend to key zero.
+struct PrefillMask {
+  int rows = 0;
+  int cols = 0;
+  int first = 0;
+  int valid = 0;
+
+  template <typename T>
+  bool update(T* dst, int mq, int mk, int pos, int live, T negative) {
+    const bool reuse = rows == mq && cols == mk;
+    if (reuse && first == pos && valid == live) return false;
+    for (int r = 0; r < mq; ++r) {
+      T* row = dst + size_t(r) * mk;
+      const int end = r < live ? std::min(mk, pos + r + 1) : 1;
+      if (!reuse) {
+        std::fill(row, row + end, T{});
+        std::fill(row + end, row + mk, negative);
+      } else {
+        const int prev = r < valid ? std::min(mk, first + r + 1) : 1;
+        if (prev < end) std::fill(row + prev, row + end, T{});
+        if (prev > end) std::fill(row + end, row + prev, negative);
+      }
+    }
+    *this = {mq, mk, pos, live};
+    return true;
+  }
+};
+
+// Even/Odd Split-K mask descriptor for Decode position `pos` inside window `win`.
 struct SplitKMaskPlan {
   int half_win = 0;    // win / 2
   int full_pairs = 0;  // (pos + 1) / 2 complete (2t, 2t+1) pairs covered by FAttentionLse
@@ -148,8 +235,11 @@ inline int pick_window(int need_len, const std::vector<int>& windows) {
 extern "C" {
 #endif
 
-// Open/close Qwen3.6-35B-A3B 128K 4-core static fused engine.
+// Open/close Qwen3.6-35B-A3B 128K static fused engine.
 void* cv_q36m_open(const char* bmodel_path, int dev_id, int eos_id, int capacity);
+// Optional physical ids, copied at load. declared=0 infers width from the BModel.
+void* cv_q36m_open_with_cores(const char* bmodel_path, int dev_id, int eos_id,
+                              int capacity, const int* ids, int count, int declared);
 void cv_q36m_close(void* handle);
 const char* cv_q36m_last_error(void);
 
@@ -175,7 +265,7 @@ size_t cv_q36m_session_state_bytes(void* handle);
 size_t cv_q36m_kv_bytes_per_token(void* handle);
 size_t cv_q36m_linear_state_bytes(void* handle);
 
-// Dynamic 4-core BF16 Qwen3.5 ViT forward (compatible with native/src/vision.cpp).
+// Dynamic BF16 Qwen3.5 ViT forward (compatible with native/src/vision.cpp).
 // Writes [num_patches / 4, hidden_size] BF16 values into `out_bf16`.
 bool cv_q36m_vit(void* handle, int num_patches,
                  const float* pixels, const int32_t* pos_ids,
@@ -185,7 +275,7 @@ bool cv_q36m_vit(void* handle, int num_patches,
 // Append tokens (batched Prefill or single-token Split-K Decode) into the active slot.
 // - pos3_opt: optional flat [3, count] row-major M-RoPE positions (nullptr -> sequential text)
 // - img_offsets / img_counts / img_embeds_bf16: optional spliced BF16 vision token embeddings
-// - out_next_token: greedy argmax token id (via 24-byte TPU ArgMax readback when out_logits_opt==nullptr)
+// - out_next_token: greedy argmax token id (via per-core TPU ArgMax readback when out_logits_opt==nullptr)
 // - out_logits_opt: optional [vocab_size] float32 full logits
 bool cv_q36m_append(void* handle,
                     const int32_t* token_ids, int count,
@@ -194,8 +284,9 @@ bool cv_q36m_append(void* handle,
                     const int32_t* img_counts, const uint16_t* img_embeds_bf16,
                     int* out_next_token, float* out_logits_opt);
 
-// Advance 1..4 distinct, positive session IDs. Returns greedy next tokens in input order.
+// Advance 1..max_batch distinct, positive session IDs. Returns greedy next tokens in input order.
 bool cv_q36m_supports_batch(void* handle);
+int cv_q36m_max_batch(void* handle);
 bool cv_q36m_step_batch(void* handle, const int32_t* slots, const int32_t* tokens,
                         int count, int32_t* result);
 

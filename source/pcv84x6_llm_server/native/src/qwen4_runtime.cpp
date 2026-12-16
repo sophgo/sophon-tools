@@ -1,4 +1,5 @@
 // Typed, named BMRuntime dispatch for the static Qwen4 volume.
+#include "cv84x6_device.h"
 #include <bmruntime_interface.h>
 #include <bmlib_runtime.h>
 #include "qwen4_decode_io.h"
@@ -21,13 +22,13 @@ struct Model {
   size_t allocated = 0;
   bool chain_failed = false;
   bool decode_failed = false;
-  Qwen4DecodeIO decode;
+  cv84x6::LaunchPlan plan;
+  Qwen4DecodeIO decode{plan};
   ~Model() {
     while (allocated) bm_free_device(device, scratch[--allocated]);
     if (runtime) bmrt_destroy(runtime);
     decode.release_recurrent(device);
     decode.release_kv(device);
-    if (device) bm_dev_free(device);
   }
 };
 
@@ -55,18 +56,29 @@ bool submit(Model& m, const bm_net_info_t& net, const std::array<Slot,I>& in,
   std::array<bm_tensor_t,I> inputs{};
   std::array<bm_tensor_t,O> outputs{};
   return bind_ports(m, net, false, in, inputs) && bind_ports(m, net, true, out, outputs) &&
-         bmrt_launch_tensor_ex(m.runtime, net.name, inputs.data(), I, outputs.data(), O,
+         m.plan.launch(m.runtime, net.name, inputs.data(), I, outputs.data(), O,
                                true, false);
 }
 }
 
 extern "C" {
-void* cv_q4_open(const char* path, int dev_id) {
+void* cv_q4_open_with_cores(const char* path, int dev_id, const int* ids, int count, int declared) {
   std::unique_ptr<Model> m(new (std::nothrow) Model);
-  if (!m || bm_dev_request(&m->device, dev_id) != BM_SUCCESS) return nullptr;
+  if (!m) return nullptr;
+  m->device = cv84x6::open_device(dev_id, m->plan, {ids, count, declared});
+  if (!m->device) return nullptr;
   m->runtime = bmrt_create(m->device);
   if (!m->runtime || !bmrt_load_bmodel(m->runtime, path)) return nullptr;
+  // Several old, untagged QSA volumes contain independently compiled graphs.
+  // Preserve their original behaviour unless a width or placement is required.
+  if ((count || declared) &&
+      !m->plan.inspect(m->runtime, cv84x6::LaunchPlan::Legacy::Vision))
+    return nullptr;
   return m.release();
+}
+
+void* cv_q4_open(const char* path, int dev_id) {
+  return cv_q4_open_with_cores(path, dev_id, nullptr, 0, 0);
 }
 
 void cv_q4_close(Model* m) { delete m; }
@@ -117,10 +129,10 @@ bool cv_q4_experts(Model* m, const bm_net_info_t* route, const bm_net_info_t* ba
             submit(*m, *bank, std::array{Hidden, Ids}, std::array{Experts}) &&
             // The indexed MLP must retire before the merge reuses BMRuntime's
             // neuron workspace. Without this wait the first expert row drifts.
-            bm_thread_sync(m->device) == BM_SUCCESS &&
+            m->plan.sync(m->device) == BM_SUCCESS &&
             submit(*m, *merge, std::array{Experts, Weights, Shared, Injection, Skip},
                    std::array{Updated});
-  auto sync = bm_thread_sync(m->device);
+  auto sync = m->plan.sync(m->device);
   m->chain_failed = !ok || sync != BM_SUCCESS;
   return !m->chain_failed && bm_memcpy_d2s(m->device, result, m->scratch[Updated]) == BM_SUCCESS;
 }
@@ -161,7 +173,6 @@ void cv_q4_prefix_release(Model* m) {
 bool cv_q4_forward(Model* m, const bm_net_info_t* net, void** inputs, void** outputs) {
   if (!m || m->decode_failed || cv_q4_port_count(net, false) < 1) return false;
   std::vector<bm_shape_t> shapes(net->output_num);
-  return bmrt_launch_data(m->runtime, net->name, inputs, net->stages[0].input_shapes,
-                          net->input_num, outputs, shapes.data(), net->output_num, true);
+  return m->plan.launch_host(m->runtime, net, inputs, outputs, shapes.data());
 }
 }

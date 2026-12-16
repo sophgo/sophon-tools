@@ -5,9 +5,11 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from ..cores import open_aux
+
 
 class DeviceModel:
-    def __init__(self, path, library, dev_id):
+    def __init__(self, path, library, dev_id, *, core_list=None):
         self.lib = C.CDLL(str(library))
         ptr, integer, name = C.c_void_p, C.c_int, C.c_char_p
         ints, pointers = C.POINTER(integer), C.POINTER(ptr)
@@ -39,7 +41,7 @@ class DeviceModel:
             self.lib.cv_q4_prefix_attention.restype = integer
             self.lib.cv_q4_prefix_release.argtypes = [ptr]
             self.lib.cv_q4_prefix_release.restype = None
-        self.handle = self.lib.cv_q4_open(bytes(Path(path)), dev_id)
+        self.handle = open_aux(self.lib, "cv_q4_open", core_list, bytes(Path(path)), dev_id)
         if not self.handle:
             raise RuntimeError(f"BMRuntime could not load {path} on device {dev_id}")
         try:

@@ -73,6 +73,7 @@ void build_fake_firered_bmodel(int n_enc_segs = 1, bool with_logits = true, int 
       m->stages[s].output_mems = m->out_mems[s].data();
     }
     m->info.name = m->name.c_str();
+    m->info.core_num = 4;
     m->info.input_num = static_cast<int>(m->in_dt.size());
     m->info.output_num = static_cast<int>(m->out_dt.size());
     m->info.input_dtypes = m->in_dt.data();

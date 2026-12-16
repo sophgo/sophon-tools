@@ -1,6 +1,8 @@
 // Qwen3-VL/WeMM: one resident encoder, no state retained between inputs.
 #pragma once
 
+#include "cv84x6_cores.h"
+
 #include "vision.h"
 #include <cstdint>
 #include <memory>
@@ -21,6 +23,7 @@ class VlEmbedEngine {
   VlEmbedEngine(const VlEmbedEngine&) = delete;
   VlEmbedEngine& operator=(const VlEmbedEngine&) = delete;
   bool load(const std::string& path, int device);
+  bool load_with_cores(const std::string& path, int device, CoreOptions cores);
   int seq_len() const;
   int hidden_size() const;
   int max_patches() const;

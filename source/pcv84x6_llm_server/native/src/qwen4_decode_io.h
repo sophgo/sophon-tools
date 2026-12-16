@@ -1,6 +1,7 @@
 // Device buffers for serialized Qwen4 decode. Live GDN state is per layer.
 // K/V staging is shared across layers and has no session ownership.
 #pragma once
+#include "cv84x6_launch.h"
 #include <bmruntime_interface.h>
 #include <algorithm>
 #include <array>
@@ -8,6 +9,12 @@
 #include <cstring>
 
 class Qwen4DecodeIO {
+ public:
+  explicit Qwen4DecodeIO(const cv84x6::LaunchPlan& plan) : plan_(plan) {}
+
+ private:
+  const cv84x6::LaunchPlan& plan_;
+
   struct Buffer {
     bm_device_mem_t mem{};
     unsigned capacity = 0;
@@ -80,9 +87,9 @@ class Qwen4DecodeIO {
       if (bytes && bm_memcpy_s2d_partial(device, in[i].device_mem, inputs[i], bytes) != BM_SUCCESS)
         return -1;
     }
-    const bool launched = bmrt_launch_tensor_ex(runtime, net.name, in.data(), net.input_num,
+    const bool launched = plan_.launch(runtime, net.name, in.data(), net.input_num,
                                                 out.data(), net.output_num, true, false);
-    const auto sync = bm_thread_sync(device);
+    const auto sync = plan_.sync(device);
     if (!launched || sync != BM_SUCCESS) return -1;
     for (int i = 0; i < net.output_num; ++i) {
       auto bytes = std::min(downloads[i].transfer, bmrt_tensor_bytesize(&out[i]));

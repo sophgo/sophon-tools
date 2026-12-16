@@ -63,12 +63,10 @@ class ApiKey:
         return d
 
 
-MAX_CONCURRENCY = 4  # workers apply the backend-specific limit
+MAX_CONCURRENCY = 8  # workers apply the backend-specific limit
 
-# What a fresh install starts with. Two, not the cap of three: three sessions
-# share the board's decode throughput (~18 tok/s between them in total), so the
-# third one mostly makes the other two later. An operator who already saved 3
-# keeps it -- clamp() does not rewrite a stored value.
+# Keep two sessions on a fresh install. Operators can opt in to wider
+# continuous batches on a volume that supplies the matching static graphs.
 DEFAULT_CONCURRENCY = 2
 
 #: The upper bound the console's idle-unload field accepts, in minutes (a day).

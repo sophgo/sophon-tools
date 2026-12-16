@@ -95,7 +95,8 @@ def build_passages(results: list[dict]) -> list[Passage]:
     return out
 
 
-def render_prompt(query: str, passages: list[Passage]) -> tuple[str, list[str]]:
+def render_prompt(query: str, passages: list[Passage], *,
+                  qwen4: bool = False) -> tuple[str | list, list[str]]:
     """The chat prompt for a grounded answer, in the model's own chat format."""
     system = SYSTEM_TEMPLATE.format(
         passages="\n\n".join(p.render() for p in passages))
@@ -103,11 +104,15 @@ def render_prompt(query: str, passages: list[Passage]) -> tuple[str, list[str]]:
         ChatMessage(role="system", content=system),
         ChatMessage(role="user", content=query),
     ]
+    if qwen4:
+        from ...engine.qwen4.protocol import render_chat
+        return render_chat(messages, False, None)
     return build_prompt(messages, enable_thinking=False)
 
 
 async def stream_answer(request, *, client, model_id: str, query: str,
-                        passages: list[Passage], max_tokens: int):
+                        passages: list[Passage], max_tokens: int,
+                        qwen4: bool = False):
     """An SSE generator: OpenAI delta frames, a citations frame, then ``[DONE]``.
 
     Cancellation reaches the worker. Starlette throws ``GeneratorExit`` into this
@@ -116,7 +121,7 @@ async def stream_answer(request, *, client, model_id: str, query: str,
     decoding into a socket nobody reads keeps the NPU busy for minutes.
     """
     req_id = uuid.uuid4().hex
-    prompt, images = render_prompt(query, passages)
+    prompt, images = render_prompt(query, passages, qwen4=qwen4)
     params = {
         "max_tokens": max_tokens,
         # The engine decodes greedily; the field is sent because the worker
@@ -138,7 +143,7 @@ async def stream_answer(request, *, client, model_id: str, query: str,
         params={**params, "enable_thinking": False, "passages": len(passages)},
         messages=[{"role": "system", "content": SYSTEM_TEMPLATE.split("\n")[0]},
                   {"role": "user", "content": query}],
-        prompt=prompt,
+        prompt=prompt if isinstance(prompt, str) else "".join(s for s, _ in prompt),
     )
     emitted: list[str] = []
     done: dict = {}

@@ -29,8 +29,8 @@ type Field = {
 const FIELDS: Field[] = [
   {
     key: 'max_concurrent_per_model', label: '每模型并发上限',
-    hint: 'NPU 一次只算一个 token，超过 3 路只会让每路更慢。',
-    min: 1, max: 3, unit: '路',
+    hint: '模型按支持的批大小和可用内存接收并发请求。增加并发可提高总吞吐，也会延长单路等待时间。',
+    min: 1, max: 8, unit: '路',
   },
   {
     key: 'max_queue', label: '排队上限',
@@ -160,6 +160,9 @@ export default function SettingsPage() {
         }).map((f) => f.key)
       : [],
   )
+  const fields = FIELDS.map((field) => field.key === 'max_concurrent_per_model'
+    ? { ...field, max: stored.max_concurrency_limit }
+    : field)
   const appliedIds = applied ? Object.keys(applied) : []
 
   return (
@@ -177,7 +180,7 @@ export default function SettingsPage() {
             (§3.6.a #1). The hint sits in a second column rather than under the
             input, which keeps the form from stretching to 900px (§3.3.2). */}
         <div className="grid" style={{ gap: 'var(--s-5)' }}>
-          {FIELDS.map((f) => (
+          {fields.map((f) => (
             <div key={f.key} className="field-row">
               <div>
                 <div className="metric-label" style={{ marginBottom: 'var(--s-1)' }}>

@@ -5,9 +5,36 @@ hidden rows, so putting them on the NPU would cost more in transfers than it
 saves. Kept numerically faithful to the checkpoint's `heads.py` / `grounding.py`.
 """
 
+import ctypes
 import math
 
 import numpy as np
+
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+_NATIVE_GELU = None
+
+
+def set_native_gelu(fn) -> None:
+    """Register an optional C ABI `cv_valen_gelu_f32(dst, src, n)` accelerator."""
+    global _NATIVE_GELU
+    _NATIVE_GELU = fn
+
+
+def _gelu_f32(x: np.ndarray) -> np.ndarray:
+    """Exact erf-based nn.GELU() keeping float32 dtype (never promoting to float64)."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if _NATIVE_GELU is not None and arr.size > 0:
+        out = np.empty_like(arr)
+        _NATIVE_GELU(
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(arr.size),
+        )
+        return out
+    erf = math.erf
+    inv_sqrt2 = _INV_SQRT2
+    flat = [0.5 * v * (1.0 + erf(v * inv_sqrt2)) for v in arr.ravel().tolist()]
+    return np.asarray(flat, dtype=np.float32).reshape(arr.shape)
 
 
 class MixerHead:
@@ -31,7 +58,7 @@ class MixerHead:
     def _layer_norm(x, weight, bias, eps=1e-5):
         mean = x.mean(axis=-1, keepdims=True)
         var = x.var(axis=-1, keepdims=True)
-        return (x - mean) / np.sqrt(var + eps) * weight + bias
+        return (x - mean) / np.sqrt(var + np.float32(eps)) * weight + bias
 
     @staticmethod
     def _linear(x, weight, bias):
@@ -40,9 +67,7 @@ class MixerHead:
     @staticmethod
     def _gelu(x):
         # nn.GELU() default is the exact erf form.
-        from math import erf
-        vec = np.vectorize(erf)
-        return 0.5 * x * (1.0 + vec(x / math.sqrt(2.0)))
+        return _gelu_f32(x)
 
     def forward(self, features):
         """input_norm -> projection -> + roles -> mixer blocks -> read role 2."""
@@ -78,7 +103,7 @@ class GroundingHead:
     def _layer_norm(x, weight, bias, eps=1e-5):
         mean = x.mean(axis=-1, keepdims=True)
         var = x.var(axis=-1, keepdims=True)
-        return (x - mean) / np.sqrt(var + eps) * weight + bias
+        return (x - mean) / np.sqrt(var + np.float32(eps)) * weight + bias
 
     @staticmethod
     def _linear(x, weight, bias):
@@ -86,9 +111,7 @@ class GroundingHead:
 
     @staticmethod
     def _gelu(x):
-        from math import erf
-        vec = np.vectorize(erf)
-        return 0.5 * x * (1.0 + vec(x / math.sqrt(2.0)))
+        return _gelu_f32(x)
 
     def forward(self, decision, tokens, grid):
         w = self.w

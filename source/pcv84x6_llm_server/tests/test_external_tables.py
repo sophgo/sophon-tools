@@ -48,7 +48,8 @@ def test_q4_native_inventory_and_placement(monkeypatch, tmp_path):
     monkeypatch.delenv("CV_Q4F_PLE_MEM", raising=False)
     assert q4.effective_ple_mem_mode(m, tmp_path) == "emmc_mmap"
     (tmp_path / "ple_w4.bin").touch()
-    assert q4.effective_ple_mem_mode(m, tmp_path) == "host"
+    assert q4.effective_ple_mem_mode(m, tmp_path) == "emmc_direct"
     for name in ("ple_bf16.bin", "embed_bf16.bin"):
         (tmp_path / name).touch()
+    assert q4.effective_ple_mem_mode(m, tmp_path) == "emmc_mmap"
     assert [p.name for p in q4.external_weight_files(m, tmp_path)] == ["ple_bf16.bin", "embed_bf16.bin"]

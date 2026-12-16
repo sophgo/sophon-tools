@@ -681,8 +681,9 @@ class Scheduler:
             if req.cancelled:
                 await self._finish(req, "cancelled")
         ready = [r for r in ready if r.session is not None]
-        for start in range(0, len(ready), 4):
-            group = ready[start:start + 4]
+        width = getattr(self.backend, "max_decode_batch", 4)
+        for start in range(0, len(ready), width):
+            group = ready[start:start + width]
             try:
                 if len(group) == 1:
                     await self._decode_one(group[0])

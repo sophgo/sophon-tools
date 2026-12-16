@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from .aux_native import AuxNativeError
+from .cores import CoreList, open_aux
 from .embed_fused import ERROR, F32, I32, check
 
 PREFIX = (
@@ -39,7 +40,7 @@ class QwenReranker:
     seq_len = 4096
     hidden_size = 1024
 
-    def __init__(self, path, lib_path, device):
+    def __init__(self, path, lib_path, device, *, core_list: CoreList = None):
         self.lib = lib = c.CDLL(lib_path)
         lib.cv_rr3_open.argtypes = [c.c_char_p, c.c_int, ERROR]
         lib.cv_rr3_open.restype = c.c_void_p
@@ -50,7 +51,9 @@ class QwenReranker:
         lib.cv_rr3_batch.argtypes = [c.c_void_p, c.POINTER(I32), I32, c.c_int, F32, ERROR]
         lib.cv_rr3_batch.restype = c.c_int
         error = c.c_char_p()
-        self.handle = lib.cv_rr3_open(os.fsencode(path), device, c.byref(error))
+        self.handle = open_aux(
+            lib, "cv_rr3_open", core_list,
+            os.fsencode(path), device, c.byref(error))
         if not self.handle:
             check(error)
 

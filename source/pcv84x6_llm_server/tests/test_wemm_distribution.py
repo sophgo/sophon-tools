@@ -40,14 +40,14 @@ def test_downloaded_wemm_uses_its_bundled_config(tmp_path, model_id):
     (
         "wemm-embedding-omni-0.9b",
         "tencent/WeMM-Embedding-Omni-0.9B",
-        "48538db46d7e22c43cf5d4d68c43572b",
-        1_298_907_136,
+        "3588b1b8c21afdb8c980aef665bfda06",
+        1_319_473_152,
     ),
     (
         "wemm-embedding-omni-3b",
         "tencent/WeMM-Embedding-Omni-3B",
-        "12fb4639784a204521dae006c2f9a2a1",
-        3_596_279_808,
+        "546aa6208ba474b298f65b3423ac456d",
+        3_609_673_728,
     ),
 ])
 def test_bundled_wemm_matches_the_published_model_contract(

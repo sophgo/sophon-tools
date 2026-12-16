@@ -118,7 +118,7 @@ struct FakeNetHolder {
 };
 
 void populate_qwen36_moe_fused4_nets(FakeNetHolder& h, const std::vector<int>& windows,
-                                     int vocab, bool with_vit) {
+                                     int vocab, bool with_vit, bool direct_scales = false) {
   constexpr int H = 2048;
   constexpr int KVH = 2;
   constexpr int QH = 16;
@@ -270,32 +270,36 @@ void populate_qwen36_moe_fused4_nets(FakeNetHolder& h, const std::vector<int>& w
     h.add_multi("qwen36_pf_fa", fin, {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16}, fout, {BM_BFLOAT16});
   }
 
-  // 10. qwen36_pf_expert_mlp{,_2x,_4x} (packed scales: 5 / 9 / 17 inputs)
+  // 10. qwen36_pf_expert_mlp{,_2x,_4x}: legacy packed or direct views
   auto add_exp_net = [&](const std::string& name, int mult, const std::vector<int>& ms) {
     std::vector<std::vector<std::vector<int>>> ein, eout;
     std::vector<bm_data_type_t> idts = {BM_BFLOAT16};
     for (int k = 0; k < mult; ++k) {
-      idts.push_back(BM_UINT8);
-      idts.push_back(BM_UINT8);
-      idts.push_back(BM_UINT8);
+      idts.insert(idts.end(), direct_scales ? 1 : 3, BM_UINT8);
       idts.push_back(BM_BFLOAT16);
     }
     for (int m : ms) {
-      std::vector<std::vector<int>> st_in = {{1, mult * m, H}};
+      std::vector<std::vector<int>> st_in = {{mult, m, H}};
       for (int k = 0; k < mult; ++k) {
-        st_in.push_back({512, 1024});
-        st_in.push_back({512, 1024});
-        st_in.push_back({2048, 256});
-        st_in.push_back({49152});
+        if (direct_scales) {
+          st_in.push_back({517, 512, 1024});
+          st_in.push_back({25281, 8192});
+        } else {
+          st_in.push_back({512, 1024});
+          st_in.push_back({512, 1024});
+          st_in.push_back({2048, 256});
+          st_in.push_back({3, 16384});
+        }
       }
       ein.push_back(st_in);
-      eout.push_back({{1, mult * m, H}});
+      eout.push_back({{mult, m, H}});
     }
     h.add_multi(name, ein, idts, eout, {BM_BFLOAT16});
   };
   add_exp_net("qwen36_pf_expert_mlp", 1, {1, 2, 4, 8, 16, 32});
   add_exp_net("qwen36_pf_expert_mlp_2x", 2, {1, 2, 4, 8, 16});
   add_exp_net("qwen36_pf_expert_mlp_4x", 4, {1, 2, 4, 8});
+
 
   // 11. qwen36_pf_row_gather
   {
@@ -335,6 +339,17 @@ void populate_qwen36_moe_fused4_nets(FakeNetHolder& h, const std::vector<int>& w
         c.device_mem = bm_mem_from_device(addr, sz);
         cis.push_back(c);
       };
+      if (direct_scales) {
+        constexpr unsigned int kMiB = 1u << 20;
+        const auto base = w_addr + 399ull * l * kMiB;
+        push("tpu.Mlp.1", base + 266 * kMiB, 128 * kMiB);
+        push("tpu.Mlp.2", base + 4 * kMiB, 4 * kMiB);
+        push("tpu.Mlp.5", base + 8 * kMiB, 128 * kMiB);
+        push("tpu.Mlp.6", base + 395 * kMiB, 4 * kMiB);
+        push("tpu.Mlp.9", base + 137 * kMiB, 128 * kMiB);
+        push("tpu.Mlp.10", base, 4 * kMiB);
+        continue;
+      }
       push("tpu.Mlp.1", w_addr, 256u * 512u * 1024u);
       push("tpu.Mlp.2", scale_addr, static_cast<unsigned int>(kScaleSlabBytes));
       push("tpu.Mlp.5", w_addr, 256u * 512u * 1024u);
@@ -378,6 +393,131 @@ std::string write_temp_embed_w8(const std::string& dir, int vocab, int hidden) {
   fb << "FAKE";
   fb.close();
   return bm;
+}
+
+void test_prefill_fa_stage() {
+  std::vector<PrefillFaStage> orig;
+  for (int k : {64,256,1280,2304,4352,8448,12544,16640,24832,33024,49408,65792,98560,131072}) {
+    for (int m : {4,16,64}) orig.push_back({m, k, true});
+    if (k >= 256 && k <= 65792) orig.push_back({k > 33024 ? 128 : 256, k, true});
+  }
+  auto extra = orig;
+  for (int k = 18432; k < 32768; k += 2048)
+    if (k != 24576) extra.push_back({256,k,false});
+  for (int k = 34816; k < 65536; k += 2048)
+    if (k != 49152) extra.push_back({128,k,false});
+  for (int k = 69632; k < 131072; k += 4096)
+    if (k != 98304) extra.push_back({64,k,false});
+  std::reverse(extra.begin(), extra.end());
+  for (const auto& s : extra) {
+    for (int delta : {-1,0,1}) {
+      const int total = s.mk + delta;
+      if (total > 131072) continue;
+      for (int live : {1,4,5,16,17,63,64,65,127,128,129,255,256,257,2048}) {
+        int i = select_prefill_fa(orig, live, 2048, total);
+        int j = select_prefill_fa(extra, live, 2048, total);
+        CHECK(i >= 0 && j >= 0 && orig[i].mq == extra[j].mq &&
+              extra[j].mk <= orig[i].mk && extra[j].mk >= total,
+              "tightening K preserves query tile and all live history");
+      }
+    }
+  }
+  CHECK(extra[select_prefill_fa(extra, 2048, 2048, 36500)].mk == 36864,
+        "full query uses tighter window");
+  CHECK(extra[select_prefill_fa(extra, 2048, 2048, 34816)].mk == 34816 &&
+        extra[select_prefill_fa(extra, 2048, 2048, 126976)].mk == 126976,
+        "choose the exact chunk boundary across both long query sizes");
+  CHECK(extra[select_prefill_fa(extra, 32, 2048, 36500)].mq == 64,
+        "short tail keeps the original BF16 reduction tile");
+  CHECK(select_prefill_fa(orig, 1, 4, 16641) < 0 && select_prefill_fa(orig, 1, 16, 65793) < 0,
+        "reject unsafe asymmetric stages");
+  CHECK(select_prefill_fa({{64, 65536, false}}, 1, 64, 65536) == 0,
+        "valid custom stage without matching decode window");
+}
+
+void test_expert_cuts() {
+  {
+    ExpertStages sizes{};
+    for (int width : {1, 2, 4}) sizes[width] = {20, 32};
+    std::vector<ExpSlice> parts;
+    int offset = 0;
+    for (int n : {31, 17, 30, 18, 29, 17, 31, 17}) {
+      parts.push_back({int(parts.size()) % 3, offset, n});
+      offset += n;
+    }
+    ExpertWave wave;
+    for (const auto& job : expert_jobs(parts, sizes)) wave.append(job);
+    CHECK(wave.used_rows == 256 && wave.jobs.size() == 2, "initial launch plan");
+    wave.repack(sizes, 207);
+    CHECK(wave.used_rows == 256, "do not exceed bank capacity");
+    for (int pass = 0; pass < 2; ++pass) {
+      wave.repack(sizes, 208);
+      CHECK(wave.used_rows == 208 && wave.valid_rows == offset && wave.jobs.size() == 2,
+            "reduce padding without changing the number of hits or launches");
+      const int slots[] = {0, 148, 64, 128, 96, 168, 32, 188};
+      for (size_t i = 0; i < parts.size(); ++i) {
+        const auto& part = wave.slices[i];
+        CHECK(part.exp == parts[i].exp && part.hit_off == parts[i].hit_off &&
+              part.valid_rows == parts[i].valid_rows && part.slot_off == slots[i],
+              "preserve summation order for repeated experts, including ties");
+      }
+      int pos = 0;
+      for (const auto& job : wave.jobs) {
+        for (int j = 0; j < job.count; ++j, pos += job.M) {
+          const auto& part = job.sl[j];
+          CHECK(part.valid_rows <= job.M && part.slot_off == pos &&
+                wave.slices.at(part.ordinal).slot_off == pos,
+                "each expert and reduction use the same padded slot");
+        }
+      }
+      CHECK(pos == 208, "account for all slots");
+    }
+  }
+  struct Slice { int valid_rows; };
+  ExpertStages stages{};
+  for (int n : {1,2,4}) stages[n] = {16,32,48,64,80,96,112,128};
+  stages[1].insert(stages[1].end(), {256,512,1024});
+  std::vector<Slice> uniform(6, Slice{13});
+  auto best = expert_cuts(uniform, stages);
+  CHECK(!best.empty() && best[0].width == 4 && best[4].width == 2 && best[0].cost == 736,
+        "use the widest first group on ties");
+  const std::vector<Slice> skew{{257}, {20}, {31}, {18}, {28}, {24}, {25}, {425}};
+  best = expert_cuts(skew, stages);
+  CHECK(!best.empty() && best[0].width == 1 && best[1].width == 4 && best[5].width == 2 && best[7].width == 1,
+        "separate outliers without moving an expert");
+  CHECK(expert_cuts(std::vector<Slice>{{1025}}, stages).empty() &&
+        expert_cuts(std::vector<Slice>{{0}}, stages).empty(), "invalid expert jobs");
+  stages[8] = stages[12] = {16,32,48,64,80,96,112,128};
+  auto wide = expert_cuts(std::vector<Slice>(20, Slice{50}), stages);
+  CHECK(wide.size() == 21 && wide.front().width == 12 && wide[12].width == 8,
+        "select two wide graphs and retain expert order");
+  // Check all 3^6 distributions against exhaustive cuts. Some lie across
+  // bucket boundaries and some need the single-expert fallback.
+  for (int seed = 0; seed < 729; ++seed) {
+    if (seed % 2) stages[4] = {16,32,64};
+    else stages[4].clear();
+    int code = seed;
+    const int rows[] = {15,57,257};
+    std::vector<Slice> order;
+    for (int i = 0; i < 6; ++i, code /= 3) order.push_back({rows[code%3]});
+    auto brute = [&](auto&& self, int i) -> int {
+      if (i == 6) return 0;
+      int result = INT32_MAX;
+      int needed = 0;
+      for (int j = i; j < 6 && j - i < 4; ++j) {
+        needed = std::max(needed, order[j].valid_rows);
+        const int w = j - i + 1;
+        for (int m : stages[w]) {
+          if (m < needed) continue;
+          result = std::min(result, 320 + w*m + self(self,j+1));
+          break;
+        }
+      }
+      return result;
+    };
+    best = expert_cuts(order, stages);
+    CHECK(!best.empty() && best[0].cost == brute(brute,0), "optimal ordered cuts");
+  }
 }
 
 void test_cpu_helpers() {
@@ -474,7 +614,34 @@ void test_cpu_helpers() {
   }
 }
 
-void populate_batch(FakeNetHolder& h, const std::vector<int>& windows, int vocab) {
+template <typename T>
+void test_prefill_mask(T poison, T negative) {
+  cv84x6::q36m::PrefillMask mask;
+  // Advance, rewind, change the valid tail, reuse, then change stride.
+  std::vector<T> storage(16 * 1024 + 1, poison);
+  for (int mk : {1024, 64, 256}) {
+    for (int mq : {4, 16}) {
+      for (int pos : {0, 4, 32, 31, 16, 0}) {
+        for (int live : {mq, 1, mq - 1}) {
+          T* dst = storage.data();
+          mask.update(dst, mq, mk, pos, live, negative);
+          CHECK(!mask.update(dst, mq, mk, pos, live, negative), "unchanged mask cached");
+          bool correct = true;
+          for (int i = 0; i < mq; ++i) {
+            for (int k = 0; k < mk; ++k) {
+              T expected = k <= (i < live ? pos + i : 0) ? T{} : negative;
+              if (dst[i * mk + k] != expected) correct = false;
+            }
+          }
+          CHECK(correct && storage.back() == poison, "incremental mask equals full rebuild");
+        }
+      }
+    }
+  }
+}
+
+void populate_batch(FakeNetHolder& h, const std::vector<int>& windows, int vocab,
+                    const std::vector<int>& batches, bool add_fa) {
   using Shapes = std::vector<std::vector<int>>;
   auto bf = [](size_t count) { return std::vector<bm_data_type_t>(count, BM_BFLOAT16); };
   std::vector<Shapes> fa_in, fa_out;
@@ -483,8 +650,8 @@ void populate_batch(FakeNetHolder& h, const std::vector<int>& windows, int vocab
                      {1,1,2,256}, {1,1,2,256}, {1,1,1}});
     fa_out.push_back({{1,1,4096}});
   }
-  h.add_multi("qwen36_cb_fa", fa_in, bf(7), fa_out, bf(1));
-  for (int b : {2,4}) {
+  if (add_fa) h.add_multi("qwen36_cb_fa", fa_in, bf(7), fa_out, bf(1));
+  for (int b : batches) {
     const std::string suffix = "_b" + std::to_string(b);
     const std::vector<int> x{1,b,2048}, att{1,b,4096}, rot{1,b,1,64}, conv{1,4,8192};
     Shapes logits(4, {b,vocab/4});
@@ -505,14 +672,56 @@ void populate_batch(FakeNetHolder& h, const std::vector<int>& windows, int vocab
           in.insert(in.end(), {conv, {1,32,128,128}});
           out.push_back(conv);
         }
-        out.push_back({1,b,8});
+        if (b != 8) out.push_back({1,b,8});
         h.add("qwen36_cb_gdn_" + tag, in, bf(in.size()), out, bf(out.size()));
       }
     }
   }
 }
 
-void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode, const char* tag) {
+void populate_packed_fa(FakeNetHolder& h, const std::vector<int>& windows, int b) {
+  using Shapes = std::vector<std::vector<int>>;
+  std::vector<Shapes> inputs, outputs;
+  for (int w : windows) {
+    Shapes row{{1,b,16,256}};
+    if (b > 4) {
+      row.insert(row.end(), {{1,b,1,w/2}, {1,b,2,256}, {1,b,2,256}, {1,b,1}});
+      row.insert(row.end(), 2*b, {1,w,2,256});
+    } else {
+      for (int i = 0; i < b; ++i)
+        row.insert(row.end(), {{1,w,2,256}, {1,w,2,256}, {1,1,1,w/2},
+                                {1,1,2,256}, {1,1,2,256}, {1,1,1}});
+    }
+    inputs.push_back(row);
+    outputs.push_back({{1,b,4096}});
+  }
+  h.add_multi("qwen36_cb_fa_b" + std::to_string(b), inputs,
+              std::vector<bm_data_type_t>(inputs[0].size(), BM_BFLOAT16), outputs, {BM_BFLOAT16});
+}
+
+void populate_segment(FakeNetHolder& h, int b, int s, bool includes_pre = false) {
+  const std::vector<int> x{1,b,2048}, att{1,b,4096}, conv{3,4,8192}, rec{1,32,128,128};
+  std::vector<std::vector<int>> in{x}, out{x};
+  const bool grouped = b > 4 || includes_pre;
+  if (s && grouped) in[0][1] = 5*b;
+  else if (s) in.insert(in.end(), {att,att});
+  for (int i = 0; i < b; ++i) {
+    if (grouped) in.insert(in.end(), {conv,{3,32,128,128}});
+    else in.insert(in.end(), {conv,rec,rec,rec});
+    out.push_back(conv);
+  }
+  if (includes_pre) {
+    in.insert(in.end(), 2, {1,b,1,64});
+    out.insert(out.end(), {{1,b,16,256}, att});
+    out.insert(out.end(), 2*b, {1,1,2,256});
+  }
+  h.add("qwen36_cb_segment_" + std::to_string(s) + "_b" + std::to_string(b),
+        in, std::vector<bm_data_type_t>(in.size(), BM_BFLOAT16),
+        out, std::vector<bm_data_type_t>(out.size(), BM_BFLOAT16));
+}
+
+void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode, const char* tag,
+                                bool direct_scales = false) {
   char tmpl[] = "/tmp/q36m_test_XXXXXX";
   char* dir = mkdtemp(tmpl);
   CHECK(dir != nullptr, "mkdtemp");
@@ -526,13 +735,13 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   fake_bm::poison_alloc_u16 = 0x7FC0u;  // Simulate uninitialized recycled ION pages (BF16 qNaN!)
   FakeNetHolder holder;
   const std::vector<int> windows = {64, 256, 1280};
-  populate_qwen36_moe_fused4_nets(holder, windows, kVocab, /*with_vit=*/true);
+  populate_qwen36_moe_fused4_nets(holder, windows, kVocab, /*with_vit=*/true, direct_scales);
 
   const int expected_winner = 19;
   int fa_causal_launches = 0;
   int fa_mask_launches = 0;
   int gdn_launches = 0;
-  int exp_launches = 0;
+  int exp_launches = 0, wide_launches = 0;
   int res_add_launches = 0;
   int vit_launches = 0;
   bool rec_seen_clean = true;
@@ -579,7 +788,7 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
       auto* indices = static_cast<int32_t*>(fake_bm::host_ptr(outs[5].device_mem.u.device.device_addr));
       for (int i = 0; i < ins[0].shape.dims[1]; ++i) {
         for (int k = 0; k < 4; ++k) {
-          values[4*i+k] = i == k ? 4 : 0;
+          values[4*i+k] = i%4 == k ? 4 : 0;
           indices[4*i+k] = i;
         }
       }
@@ -611,8 +820,29 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
       ++fa_mask_launches;
     } else if (net == "qwen36_pf_gdn") {
       ++gdn_launches;
+    } else if (net == "qwen36_pf_row_gather") {
+      CHECK(in_num == 2 && out_num == 1 && ins[1].dtype == BM_INT32 &&
+            ins[1].shape.dims[0] == outs[0].shape.dims[0] &&
+            outs[0].shape.dims[1] == kHidden, "row gather uses the matching native stage");
     } else if (net.rfind("qwen36_pf_expert_mlp", 0) == 0) {
       ++exp_launches;
+      if (net == "qwen36_pf_expert_mlp_4x") {
+        ++wide_launches;
+        CHECK(in_num == (direct_scales ? 9 : 17) && out_num == 1 && ins[0].shape.dims[0] == 4 &&
+              ins[in_num - 1].dtype == BM_BFLOAT16 &&
+              ins[in_num - 1].device_mem.size == (direct_scales ? 25281 * 8192 : 3 * 16384) * 2 &&
+              outs[0].device_mem.size == 4u * ins[0].shape.dims[1] * kHidden * 2,
+              "four experts bind matching weight and scale views");
+        if (direct_scales) {
+          for (int t = 1; t < in_num; t += 2) {
+            const auto weights = bm_mem_get_device_addr(ins[t].device_mem);
+            const auto scales = bm_mem_get_device_addr(ins[t+1].device_mem);
+            CHECK(ins[t].device_mem.size == 517 * 512 * 1024 &&
+                  (weights - (8u << 20) - scales) % (512 * 1024 - 16384) == 0,
+                  "weight and scale views select the same expert");
+          }
+        }
+      }
     } else if (net == "qwen36_pf_res_add") {
       ++res_add_launches;
     } else if (net == "vit") {
@@ -635,6 +865,44 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   setenv("CV_Q36M_MOE_SYNC_LAUNCH", "1", 1);  // Deterministic single-thread launches for fake_bm assertions
 
   if (std::string(embed_mode) == "mmap") {
+    const auto gather = std::find_if(fake_bm::nets.begin(), fake_bm::nets.end(),
+        [](const auto* n) { return n->name == "qwen36_pf_row_gather"; });
+    CHECK(gather != fake_bm::nets.end(), "row gather registered");
+    auto& rg = (*gather)->info;
+    auto& stage = rg.stages[rg.stage_num - 1];
+    ++stage.output_shapes[0].dims[0];
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject gather output overrun");
+    --stage.output_shapes[0].dims[0];
+    rg.input_dtypes[1] = BM_FLOAT32;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject invalid gather indices");
+    rg.input_dtypes[1] = BM_INT32;
+    std::swap(rg.stages[0], stage);
+    const auto it = std::find_if(fake_bm::nets.begin(), fake_bm::nets.end(),
+        [](const auto* n) { return n->name == "qwen36_pf_expert_mlp_4x"; });
+    CHECK(it != fake_bm::nets.end(), "four-expert graph registered");
+    auto& exp = (*it)->info;
+    auto& last = exp.stages[exp.stage_num - 1];
+    const int last_input = exp.input_num - 1;
+    last.input_shapes[last_input].dims[1] += 1;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject last expert scale overrun");
+    last.input_shapes[last_input].dims[1] -= 1;
+    if (direct_scales) {
+      auto& bank = fake_bm::coeff_infos.at("qwen36_shift_stage_8").back().device_mem;
+      const auto addr = bm_mem_get_device_addr(bank);
+      bank = bm_mem_from_device(addr + 4096, bank.size);
+      CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject mismatched view origins");
+      bank = bm_mem_from_device(addr, bank.size);
+      exp.input_num = 17;
+      CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject mixed expert scale layouts");
+      exp.input_num = 9;
+    }
+    exp.input_dtypes[last_input - 1] = BM_BFLOAT16;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject wrong weight dtype");
+    exp.input_dtypes[last_input - 1] = BM_UINT8;
+    last.output_shapes[0].dims[0] = 7;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject oversized expert output");
+    last.output_shapes[0].dims[0] = 4;
+    CHECK(fake_bm::active_allocs.empty(), "expert validation failures release ION");
     check_bf16_open(dir, kVocab, kHidden, [&] { return cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280); }, cv_q36m_close);
   }
   void* h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
@@ -645,7 +913,7 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
     return;
   }
 
-  CHECK(cv_q36m_net_count(h) == 101, "101 networks discovered");
+  CHECK(cv_q36m_net_count(h) == 101, "expected legacy network count");
   CHECK(!cv_q36m_supports_batch(h), "legacy model disables batch");
   CHECK(!cv_q36m_step_batch(h, nullptr, nullptr, 2, nullptr), "reject missing inputs");
   CHECK(cv_q36m_hidden_size(h) == kHidden, "hidden_size == 2048");
@@ -676,6 +944,7 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
   CHECK(cv_q36m_length(h) == 16 && cv_q36m_max_pos(h) == 15, "length=16, max_pos=15 after prefill");
   CHECK(fa_causal_launches == 10 && fa_mask_launches == 0, "cold L=16 uses zero-mask pf_fa_causal");
   CHECK(gdn_launches == 30, "cold L=16 runs 30 pf_gdn layers");
+  CHECK(wide_launches == 160, "four four-expert groups per layer");
   CHECK(exp_launches > 0 && res_add_launches == 40, "cold L=16 runs MoE waves + 40 res_add");
 
   // 2. Single-burst 12-launch Even/Odd Split-K Decode:
@@ -799,9 +1068,10 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
 
   if (std::string(embed_mode) == "mmap") {
     fake_bm::bmrt_destroy_throws = false;
-    populate_batch(holder, windows, kVocab);
+    populate_batch(holder, windows, kVocab, {2, 4}, true);
     h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
     CHECK(cv_q36m_supports_batch(h), "complete batch inventory");
+    CHECK(cv_q36m_max_batch(h) == 4, "legacy CB inventory has a four-slot limit");
     int32_t ids[4], tokens[] = {1,2,3,4}, result[4]{}, lengths[4]{};
     for (auto& sid : ids) sid = cv_q36m_session_create(h);
     int32_t invalid[] = {ids[0], ids[0]};
@@ -833,6 +1103,277 @@ void test_engine_full_lifecycle(const char* embed_mode, const char* packed_mode,
           "cancelled slot cannot be resubmitted");
     cv_q36m_close(h);
     CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "all batch buffers released");
+
+    // An eight-lane graph without B=6 would require multiple dummy slots.
+    // Reject incomplete additions before binding user buffers.
+    populate_batch(holder, windows, kVocab, {3, 8}, false);
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "refuse incomplete CB inventory");
+    populate_batch(holder, windows, kVocab, {6}, false);
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(cv_q36m_max_batch(h) == 8 && cv_q36m_max_batch(nullptr) == 0, "extended CB limit");
+    int32_t ext[8], inputs[] = {1,2,3,4,5,6,7,8}, outputs[8]{}, steps[8]{};
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    CHECK(!cv_q36m_step_batch(h, ext, inputs, 9, outputs), "reject more than eight slots");
+    for (int count : {8, 7, 3, 6, 5, 4, 2, 1, 8}) {
+      const auto before = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "variable active set");
+      CHECK(fake_bm::launches.size() - before == size_t(count == 1 ? 12 : 51 + 10*count),
+            "only active slots use Split-K attention");
+      if (count > 1) {
+        const int width = count + int(count == 5 || count == 7);
+        const auto& first = fake_bm::launches[before];
+        CHECK(first.net == "qwen36_cb_gdn_00_b" + std::to_string(width), "narrowest static graph");
+        CHECK(first.out_addrs.size() == size_t(width + (width == 8 ? 1 : 2)), "B=8 keeps IDs internal");
+      }
+      for (int i = 0; i < 8; ++i) {
+        steps[i] += i < count;
+        CHECK(cv_q36m_session_select(h, ext[i]) && cv_q36m_length(h) == steps[i] &&
+              cv_q36m_max_pos(h) == steps[i] - 1, "no mutation of idle slots");
+        if (i < count && count > 1) CHECK(outputs[i] == (i%4) * 32 + i, "per-lane argmax");
+      }
+    }
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release extended buffers");
+
+    populate_batch(holder, windows, kVocab, {5, 7}, false);
+    for (int n : {2,3,4}) populate_packed_fa(holder, windows, n);
+    auto& malformed = holder.ms_owned.back()->in_shapes.back()[21].dims[3];
+    const int original = malformed;
+    malformed = 1;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject malformed mask on the last lane");
+    malformed = original;
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(h && cv_q36m_max_batch(h) == 8, "all seven static widths");
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    for (int count : {8, 7, 6, 5, 4, 3, 2}) {
+      const auto before = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "grouped attention");
+      CHECK(fake_bm::launches.size()-before == size_t(51 + 10*((count+3)/4)), "one FA per group");
+      CHECK(fake_bm::launches[before].net == "qwen36_cb_gdn_00_b" + std::to_string(count),
+            "dedicated width avoids padding");
+      const auto& fa = fake_bm::launches[before+4];
+      CHECK(fa.in_addrs.size() == size_t(1 + 6*std::min(4, count)), "per-row FA binding");
+      for (int i = 0; i < std::min(4, count); ++i)
+        CHECK(fa.in_addrs[3 + i*6] % 4096 == 0, "each tagged history mask is page aligned");
+      CHECK(fa.in_addrs[1] != fa.in_addrs[7] && fa.in_addrs[2] != fa.in_addrs[8],
+            "independent histories");
+      if (count > 4) {
+        const auto& next = fake_bm::launches[before+5];
+        CHECK(next.in_addrs[0] == fa.in_addrs[0] + 4*4096*2 &&
+              next.out_addrs[0] == fa.out_addrs[0] + 4*4096*2, "contiguous Q and output slices");
+      }
+    }
+    CHECK(cv_q36m_session_select(h, ext[2]), "select one lane for the next window");
+    std::vector<int32_t> prefix(64, 5);
+    CHECK(cv_q36m_append(h, prefix.data(), int(prefix.size()), nullptr, 0, nullptr, nullptr, nullptr, &outputs[0], nullptr), "advance one lane");
+    const auto joined = fake_bm::launches.size();
+    CHECK(cv_q36m_step_batch(h, ext, inputs, 6, outputs), "mixed windows grouped attention");
+    CHECK(fake_bm::launches.size()-joined == 81 &&
+          fake_bm::launches[joined+4].net == "qwen36_cb_fa_b4" &&
+          fake_bm::launches[joined+5].net == "qwen36_cb_fa" &&
+          fake_bm::launches[joined+6].net == "qwen36_cb_fa", "FA boundaries follow stage changes");
+    const int order[] = {0, 1, 5, 2, 3, 4};
+    for (int i = 0; i < 6; ++i)
+      CHECK(outputs[i] == (order[i] % 4) * (kVocab / 4) + order[i], "restore caller row order");
+    const auto mixed = fake_bm::launches.size();
+    CHECK(cv_q36m_step_batch(h, ext, inputs, 4, outputs), "interleaved four-lane batch");
+    CHECK(fake_bm::launches.size()-mixed == 71 &&
+          fake_bm::launches[mixed+4].net == "qwen36_cb_fa_b3" &&
+          fake_bm::launches[mixed+5].net == "qwen36_cb_fa", "two FA launches per layer");
+    const int pair[] = {ext[0], ext[2]};
+    const auto pair_start = fake_bm::launches.size();
+    CHECK(cv_q36m_step_batch(h, pair, inputs, 2, outputs), "two unequal attention windows");
+    for (int s = 0; s < 10; ++s) {
+      const auto& a = fake_bm::launches[pair_start + s*7 + 4];
+      const auto& b = fake_bm::launches[pair_start + s*7 + 5];
+      CHECK(a.net == "qwen36_cb_fa" && b.net == "qwen36_cb_fa" &&
+            a.in_addrs[3] % 4096 == 0 && b.in_addrs[3] % 4096 == 0 &&
+            b.in_addrs[3] >= a.in_addrs[3] + 4096, "mixed 64/256 masks have independent pages");
+    }
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release packed buffers");
+
+    // The fake device is a bump allocator. Preserve the networks' own
+    // allocations, reuse only the space released by closing this engine.
+    const auto segment_heap = fake_bm::next_addr;
+    populate_segment(holder, 2, 0);
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject incomplete segment set");
+    for (int n : {2,3,4})
+      for (int s = int(n == 2); s < 10; ++s) populate_segment(holder, n, s);
+    auto& rec = holder.ms_owned.back()->in_shapes[0].back().dims[3];
+    rec = 256;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject malformed recurrent segment");
+    rec = 128;
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(h && cv_q36m_max_batch(h) == 8, "mixed segmented and per-layer graphs");
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    for (int count : {4, 2, 3, 5, 4}) {
+      const auto start = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "segmented batch");
+      const auto& ops = fake_bm::launches;
+      if (count == 5) {
+        CHECK(ops.size()-start == 71, "use per-layer graphs above segment limit");
+        continue;
+      }
+      const std::string suffix = "_b" + std::to_string(count);
+      CHECK(ops.size()-start == 32, "one segment, pre and FA per stage, final post and LM");
+      for (int s = 0; s < 10; ++s) {
+        const auto idx = start+3*s;
+        const auto& op = ops[idx];
+        CHECK(op.net == "qwen36_cb_segment_" + std::to_string(s) + suffix, "segment order");
+        int p = s ? 3 : 1;
+        CHECK(op.in_addrs.size() == size_t(p+4*count) &&
+              op.in_addrs[p] != op.in_addrs[p+4] &&
+              op.in_addrs[p] != op.out_addrs[1], "disjoint per-slot history banks");
+        CHECK(ops[idx+1].in_addrs[0] == op.out_addrs[0], "segment output feeds pre");
+        if (s) {
+          CHECK(op.in_addrs[0] == ops[idx-3].out_addrs[0] &&
+                op.in_addrs[1] == ops[idx-1].out_addrs[0] &&
+                op.in_addrs[2] == ops[idx-2].out_addrs[1], "residual, attention and gate survive");
+        }
+      }
+      CHECK(ops[start+30].net == "qwen36_cb_post_39"+suffix &&
+            ops[start+31].in_addrs[0] == ops[start+30].out_addrs[0], "last post feeds LM");
+    }
+    const size_t old_bytes = cv_q36m_linear_state_bytes(h);
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release segment buffers");
+
+    if (fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty())
+      fake_bm::next_addr = segment_heap;
+    for (int n = 5; n <= 8; ++n)
+      for (int s = 0; s < 10; ++s) populate_segment(holder, n, s);
+    auto& wide_shapes = holder.ms_owned.back()->in_shapes[0];
+    wide_shapes[0].dims[1]--;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject short segment input");
+    wide_shapes[0].dims[1]++;
+    wide_shapes[2].dims[0] = 1;
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject unstacked recurrence");
+    wide_shapes[2].dims[0] = 3;
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(h && cv_q36m_linear_state_bytes(h) == old_bytes + 2*1024*1024,
+          "one recurrent scratch bank per lane");
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    CHECK(cv_q36m_session_select(h, ext[1]), "select a lane before prefill");
+    CHECK(cv_q36m_append(h, prefix.data(), 4, nullptr, 0, nullptr, nullptr, nullptr, &outputs[0], nullptr),
+          "swap a single lane's three recurrent states");
+    for (int count : {8,5,7,6,8}) {
+      const auto start = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "stacked segments after prefill");
+      const auto& ops = fake_bm::launches;
+      CHECK(ops.size()-start == 42, "10 segments, 10 pre, 20 FA, post and LM");
+      if (ops.size() - start != 42) continue;
+      for (int s = 0; s < 10; ++s) {
+        const auto& seg = ops[start+4*s];
+        const auto& pre = ops[start+4*s+1];
+        const auto& fa = ops[start+4*s+2];
+        CHECK(seg.in_addrs.size() == size_t(1+2*count) &&
+              seg.in_addrs[2] != seg.in_addrs[4], "independent triple of states per slot");
+        CHECK(pre.in_addrs[0] == seg.out_addrs[0], "wide pre uses segment output");
+        CHECK(fa.out_addrs[0] == seg.out_addrs[0] + count*2048*2 &&
+              pre.out_addrs[1] == fa.out_addrs[0] + count*4096*2, "packed attention and gate");
+        CHECK(ops[start+4*s+4].in_addrs[0] == seg.out_addrs[0], "live residual");
+      }
+      CHECK(ops[start+40].in_addrs[1] == ops[start+38].out_addrs[0] &&
+            ops[start+40].in_addrs[2] == ops[start+37].out_addrs[1], "tail post uses packed views");
+    }
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release wide buffers");
+
+    // Replace just the registered segment graphs. Mixing the two layouts
+    // at a single width would incorrectly consume the packed gate.
+    fake_bm::nets.resize(fake_bm::nets.size()-70);
+    if (fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty())
+      fake_bm::next_addr = segment_heap;
+    for (int n : {2,3,4})
+      for (int s = 0; s < 10; ++s) populate_segment(holder, n, s, n != 4 || s != 9);
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject mixed segment layout");
+    fake_bm::nets.pop_back();
+    populate_segment(holder, 4, 9, true);
+    auto& merged = *holder.ms_owned.back();
+    for (auto* dim : {&merged.in_shapes[0].back().dims[3], &merged.out_shapes[0][5].dims[2],
+                      &merged.out_shapes[0][6].dims[2], &merged.out_shapes[0].back().dims[2]}) {
+      --*dim;
+      CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "reject malformed pre binding");
+      ++*dim;
+    }
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(h, "combined pre graphs");
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    for (int count : {4,3,2}) {
+      const auto start = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "step with combined pre");
+      const auto& ops = fake_bm::launches;
+      CHECK(ops.size()-start == 22, "10 segments, 10 FA, post and LM");
+      if (ops.size()-start != 22) continue;
+      for (int s = 0; s < 10; ++s) {
+        const auto& seg = ops[start+2*s];
+        const auto& fa = ops[start+2*s+1];
+        CHECK(seg.in_addrs.size() == size_t(3+2*count) &&
+              seg.out_addrs.size() == size_t(3+3*count), "segment tag count");
+        CHECK(seg.out_addrs[1+count] == fa.in_addrs[0] &&
+              fa.out_addrs[0] == seg.out_addrs[0] + count*2048*2 &&
+              seg.out_addrs[2+count] == fa.out_addrs[0] + count*4096*2, "packed gate and attention");
+        for (int i = 0; i < count; ++i)
+          CHECK(seg.out_addrs[3+count+2*i] == fa.in_addrs[4+6*i] &&
+                seg.out_addrs[4+count+2*i] == fa.in_addrs[5+6*i], "FA sees this slot's current KV");
+      }
+      CHECK(ops[start+20].in_addrs[0] == ops[start+18].out_addrs[0] &&
+            ops[start+20].in_addrs[1] == ops[start+19].out_addrs[0] &&
+            ops[start+20].in_addrs[2] == ops[start+18].out_addrs[2+count], "packed tail inputs");
+    }
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release merged buffers");
+
+    // Switch the wide graphs to contiguous current rows. Histories stay
+    // separate, including when the active batch shrinks between calls.
+    if (fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty())
+      fake_bm::next_addr = segment_heap;
+    for (int n = 5; n <= 8; ++n) {
+      populate_packed_fa(holder, windows, n);
+      for (int s = 0; s < 10; ++s) populate_segment(holder, n, s);
+    }
+    CHECK(!cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280), "wide FA requires current KV");
+    for (size_t i = 0; i < holder.owned.size(); ++i) {
+      auto& net = *holder.owned[i];
+      if (net.name.find("qwen36_cb_pre_") != 0) continue;
+      const int b = net.info.stages[0].input_shapes[0].dims[1];
+      if (b <= 4) continue;
+      auto& shapes = holder.ms_owned[i]->out_shapes[0];
+      auto block = shapes.back();
+      block.dims[1] = b;
+      shapes.insert(shapes.end(), 2, block);
+      net.out_dt.insert(net.out_dt.end(), 2, BM_BFLOAT16);
+      net.info.output_num += 2;
+      net.info.output_dtypes = net.out_dt.data();
+      net.info.stages[0].output_shapes = shapes.data();
+    }
+    h = cv_q36m_open(bmodel_path.c_str(), 0, 127, 1280);
+    CHECK(h, "load all eight FA widths");
+    for (auto& sid : ext) sid = cv_q36m_session_create(h);
+    for (int count : {8,5,6,7,8}) {
+      const auto start = fake_bm::launches.size();
+      CHECK(cv_q36m_step_batch(h, ext, inputs, count, outputs), "wide packed batch");
+      const auto& ops = fake_bm::launches;
+      CHECK(ops.size()-start == 32, "one FA per full attention layer");
+      if (ops.size()-start != 32) continue;
+      for (int s = 0; s < 10; ++s) {
+        const auto& pre = ops[start+3*s+1];
+        const auto& fa = ops[start+3*s+2];
+        CHECK(fa.net == "qwen36_cb_fa_b" + std::to_string(count), "wide FA routing");
+        CHECK(fa.in_addrs.size() == size_t(5+2*count), "two history tags per session");
+        CHECK(fa.in_addrs[0] == pre.out_addrs[0] && fa.in_addrs[2] == pre.out_addrs[2+2*count] &&
+              fa.in_addrs[3] == pre.out_addrs[3+2*count], "contiguous current Q/K/V");
+        CHECK(fa.in_addrs[5] != fa.in_addrs[7] && fa.in_addrs[6] != fa.in_addrs[8],
+              "session histories are disjoint");
+        CHECK(fa.in_addrs[1] % 4096 == 0 && fa.in_addrs[4] % 4096 == 0 &&
+              fa.in_addrs[4] >= fa.in_addrs[1] + count*windows[0],
+              "wide current mask owns a separate aligned page");
+      }
+    }
+    cv_q36m_close(h);
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "release wide FA buffers");
+
   }
 
   std::remove((std::string(dir) + "/embed_w8.bin").c_str());
@@ -995,6 +1536,66 @@ void test_long_context_pf_fa_safety() {
   CHECK(mask_pad_clean, "pf_fa_mask padding rows attend strictly to kv[0]");
 
   fake_bm::poison_alloc_u16 = 0;
+  {
+    const int counts[] = {0, 0, 0, 0, 0, 0, 2, 3, 4, 6, 8, 12, 16, 24};
+    for (int i = 0; i < int(kPageWindows.size()); ++i)
+      CHECK(packed_kv_pages(i) == counts[i], "only full pages before the current window");
+    fake_bm::reset();
+    FakeNetHolder holder;
+    populate_qwen36_moe_fused4_nets(holder, {kPageWindows.begin(), kPageWindows.end()},
+                                   kVocab, false);
+    std::vector<std::vector<std::vector<int>>> shape;
+    const std::vector<bm_data_type_t> types(4, BM_BFLOAT16);
+    for (int n : {1, 2, 4, 8, 16})
+      shape.push_back(std::vector<std::vector<int>>(4, {n, 4096, 512}));
+    holder.add_multi("qwen36_kv_pack", shape, types, shape, types);
+    auto open = [&] { return cv_q36m_open(bmodel_path.c_str(), 0, 127, 131072); };
+    CHECK(!open(), "reject page conversion without an inverse");
+    holder.add_multi("qwen36_kv_unpack", shape, types, shape, types);
+    auto& rows = fake_bm::nets.back()->info.stages[0].output_shapes[1].dims[1];
+    rows = 4095;
+    CHECK(!open(), "reject partial page IO");
+    rows = 4096;
+    void* h = open();
+    CHECK(h, "open a volume with page conversion");
+    if (h) {
+      int pack = 0, unpack = 0;
+      fake_bm::on_launch = [&](const std::string& name, const bm_tensor_t* in, int ni,
+                               bm_tensor_t* out, int no) {
+        if (name == "qwen36_kv_pack" || name == "qwen36_kv_unpack") {
+          CHECK(ni == 4 && no == 4, "one buffer per core");
+          for (int i = 0; i < ni; ++i) {
+            CHECK(in[i].device_mem.u.device.device_addr == out[i].device_mem.u.device.device_addr &&
+                      in[i].shape.dims[0] == 2, "convert two complete pages in place");
+          }
+          if (name == "qwen36_kv_pack") ++pack;
+          else ++unpack;
+        }
+      };
+      CHECK(restore_at_len(h, 8447), "restore canonical KV just before the first page boundary");
+      int32_t tok = 7, next = -1;
+      auto step = [&] {
+        return cv_q36m_append(h, &tok, 1, nullptr, 0, nullptr, nullptr, nullptr, &next, nullptr);
+      };
+      CHECK(step() && !pack, "no conversion at 8448");
+      CHECK(step() && pack == 5 && step() && pack == 5, "convert once on crossing 8448");
+      size_t n = cv_q36m_snapshot_size(h), written = 0;
+      std::vector<uint8_t> blob(n);
+      CHECK(!cv_q36m_snapshot_save(h, blob.data(), n-1, &written) && !unpack,
+            "small snapshot budget leaves layout intact");
+      CHECK(cv_q36m_snapshot_save(h, blob.data(), n, &written) && written == n && unpack == 5,
+            "snapshot exports ordinary row order");
+      CHECK(step() && pack == 10, "decode after snapshot re-packs");
+      CHECK(cv_q36m_snapshot_restore(h, blob.data(), n) && step() && pack == 15,
+            "restore over live packed history resets layout");
+      CHECK(restore_at_len(h, 100) && step() && pack == 15 && unpack == 5,
+            "shorter snapshot discards the previous layout");
+      cv_q36m_close(h);
+      fake_bm::on_launch = nullptr;
+    }
+    CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(),
+          "no leaks after KV conversion");
+  }
   std::remove((std::string(dir) + "/embed_w8.bin").c_str());
   std::remove((std::string(dir) + "/model.bmodel").c_str());
   rmdir(dir);
@@ -1312,9 +1913,26 @@ void test_static_multi_bucket_vit() {
 }  // namespace
 
 int main() {
+  const std::vector<int> dense{16,32,48,64,80,96,112,128,160,192,224,256,320,384,
+                               448,512,640,768,896,1024};
+  const std::vector<int> coarse{16,32,64,128,256,512,1024};
+  for (int n = 1; n <= 1024; ++n) {
+    const int group = expert_stage(dense, n, true);
+    const int stage = expert_stage(dense, n);
+    CHECK(group >= 0 && dense[group] == coarse[expert_stage(coarse, n)],
+          "additional M stages preserve the original reduction buckets");
+    CHECK(stage >= 0 && dense[stage] >= n && dense[stage] <= dense[group] &&
+          (!stage || dense[stage-1] < n), "pick the smallest valid group stride");
+  }
+  CHECK(expert_stage(dense, 1025) == -1 && expert_stage({}, 1) == -1, "no valid M stage");
+  test_prefill_fa_stage();
+  test_expert_cuts();
   test_cpu_helpers();
+  test_prefill_mask<uint16_t>(0x7fc0, cv84x6::q36m::f32_to_bf16(-10000.f));
+  test_prefill_mask<float>(123.f, -1.0e9f);
   test_engine_full_lifecycle("mmap", "host", "mmap+host_scales");
   test_engine_full_lifecycle("host", "ion", "host+ion_scales");
+  test_engine_full_lifecycle("mmap", "ion", "mmap+direct_scales", true);
   test_long_context_pf_fa_safety();
   test_vit_guard_and_fault_isolation();
   test_static_multi_bucket_vit();

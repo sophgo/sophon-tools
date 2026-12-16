@@ -1,5 +1,5 @@
 #pragma once
-// Shared CV84X6 static multi-bucket 4-core BF16 Vision Tower helper for Qwen3.5/3.6/3.8 engines.
+// Shared CV84X6 static multi-bucket BF16 Vision Tower helper for Qwen3.5/3.6/3.8 engines.
 //
 // Encapsulates:
 //   1. Automatic detection of static multi-bucket 5-input `vit` (pixels, pos_ids, pos_idx,

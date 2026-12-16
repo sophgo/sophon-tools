@@ -11,6 +11,7 @@ namespace cv84x6::retrieval {
 struct Omni {
   static constexpr int limit = 2048;
   static constexpr int max_patches = 2304;
+  LaunchPlan plan_;
   bm_handle_t handle;
   void* rt;
   Inputs io;
@@ -19,14 +20,18 @@ struct Omni {
   std::map<int, std::vector<Graph>> groups;
   std::map<int, Graph> vision;
 
-  Omni(bm_handle_t h, void* runtime, const std::string& path, int width, bm_data_type_t type)
-      : handle(h), rt(runtime), io(h, path, 248078, width, limit, 64, 1e7, type) {
+  Omni(const LaunchPlan& plan, bm_handle_t h, void* runtime, const std::string& path, int width, bm_data_type_t type)
+      : plan_(plan), handle(h), rt(runtime), io(h, path, 248078, width, limit, 64, 1e7, type) {
+    bm_data_type_t mask_dt = BM_FLOAT32;
+    const auto* g0 = bmrt_get_network_info(rt, "omni_group_0");
+    if (g0 && g0->input_num == 10 && g0->input_dtypes[7] == type)
+      mask_dt = type;
     for (int n = 64; n <= limit; n *= 2) {
       Tensor x{type, {1, n, width}}, rope{type, {1, n, 1, 64}};
       std::vector<Tensor> in{x, {type, {1, 4, 6144}}, {type, {1, 16, 128, 128}},
                              rope, rope, {type, {1, 1, n, n}}, {type, {32, 32}},
-                             {BM_FLOAT32, {1, 1, 32, 32}}, {type, {4, 1, 32, 32}},
-                             {BM_FLOAT32, {1, 1, 32, 32}}};
+                             {mask_dt, {1, 1, 32, 32}}, {type, {4, 1, 32, 32}},
+                             {mask_dt, {1, 1, 32, 32}}};
       for (int i = 0; i < 6; ++i)
         groups[n].push_back(resolve(rt, "omni_group_" + std::to_string(i), in, x));
     }
@@ -53,9 +58,19 @@ struct Omni {
       }
     }
     tri.init(h, upper);
-    lower.init(h, low);
     blocks.init(h, schur);
-    eye.init(h, identity);
+    if (mask_dt == type) {
+      std::vector<uint16_t> low16(1024), id16(1024);
+      for (int i = 0; i < 1024; ++i) {
+        low16[i] = encode16(low[i], type);
+        id16[i] = encode16(identity[i], type);
+      }
+      lower.init(h, low16);
+      eye.init(h, id16);
+    } else {
+      lower.init(h, low);
+      eye.init(h, identity);
+    }
     pixels.allocate(h, max_patches*1536*4);
     rotation.allocate(h, max_patches*2*4);
     indices.allocate(h, max_patches*4*4);
@@ -87,13 +102,13 @@ struct Omni {
     std::vector<float> mask(n*n);
     for (int r = 0; r < n; ++r) std::fill(mask.begin()+r*n+count, mask.begin()+(r+1)*n, -10000.f);
     padding.put(mask);
-    it->second.run(handle, rt, {pixels.mem, rotation.mem, indices.mem, weights.mem, padding.mem},
+    it->second.run(plan_, handle, rt, {pixels.mem, rotation.mem, indices.mem, weights.mem, padding.mem},
                    io.hidden[1].mem);
     const int stride = io.table.width*2;
     // This SDK submits a copy kernel asynchronously. Retire it before GDN.
     device(bm_memcpy_d2d_byte(handle, io.hidden[0].mem, offset*stride, io.hidden[1].mem,
                               0, count/4*stride) == BM_SUCCESS, "Omni vision copy failed");
-    device(bm_thread_sync(handle) == BM_SUCCESS, "Omni vision copy sync failed");
+    device(plan_.sync(handle) == BM_SUCCESS, "Omni vision copy sync failed");
   }
 
   void encode(const int32_t* ids, int n, const int32_t* pos, int rows,
@@ -124,7 +139,7 @@ struct Omni {
     io.prepare(1, rows, pos);
     int src = 0;
     for (const auto& graph : groups.at(rows)) {
-      graph.run(handle, rt, {io.hidden[src].mem, conv.mem, rec.mem, io.cosine.mem, io.sine.mem,
+      graph.run(plan_, handle, rt, {io.hidden[src].mem, conv.mem, rec.mem, io.cosine.mem, io.sine.mem,
                              io.mask.mem, tri.mem, lower.mem, blocks.mem, eye.mem}, io.hidden[src^1].mem);
       src ^= 1;
     }

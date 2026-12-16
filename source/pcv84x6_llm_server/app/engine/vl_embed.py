@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 
+from .cores import CoreList, core_kwargs
 from .aux_backend import (AUX_TEXT_MAX_QUEUE, AuxRequestError, _Serialised,
                           _default_lib_path, _run_whole)
 from .vl_embed_native import VLEmbedder
@@ -57,9 +58,11 @@ class VlEmbedBackend:
     kind = "embedding"
     supports_vision = True
 
-    def __init__(self, model_path, config_dir, model_id, lib_path=None, dev_id=0, max_queue=16):
+    def __init__(self, model_path, config_dir, model_id, lib_path=None, dev_id=0, max_queue=16,
+                 *, core_list: CoreList = None):
         self._model_id = model_id
-        self._engine = VLEmbedder(model_path, config_dir, lib_path or _default_lib_path(), dev_id)
+        self._engine = VLEmbedder(model_path, config_dir, lib_path or _default_lib_path(), dev_id,
+                                  **core_kwargs(core_list))
         self._gate = _Serialised(min(max_queue, AUX_TEXT_MAX_QUEUE))
         self.hidden = self._engine.hidden
         self.seq_len = self._engine.seq_len

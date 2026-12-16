@@ -18,6 +18,8 @@ import sys
 import time
 from pathlib import Path
 
+from .cores import CoreList, core_kwargs, open_aux
+
 logger = logging.getLogger("valen")
 
 #: Where the executor lives inside the install tree. It is a plain directory of
@@ -123,7 +125,7 @@ class ValenEngine:
     """The loaded bmodel plus the heads and the tokenizer: one per worker."""
 
     def __init__(self, model_path: str, config_dir: str, lib_path: str,
-                 dev_id: int = 0, heads: str | None = None):
+                 dev_id: int = 0, heads: str | None = None, *, core_list: CoreList = None):
         valen_request, runner, valen_heads = _tools()
         self._valen_request = valen_request
         self._runner = runner
@@ -157,7 +159,8 @@ class ValenEngine:
             self.tokenizer = self._load_tokenizer(tokenizer_file)
             begin = time.monotonic()
             self._fused = FusedValen(self.lib, model_path, dev_id, self.tokenizer,
-                                     self.heads, valen_request, runner, MIN_PIXELS, MAX_PIXELS)
+                                     self.heads, valen_request, runner, MIN_PIXELS, MAX_PIXELS,
+                                     **core_kwargs(core_list))
             self.valen = self._fused
             self.load_seconds = time.monotonic() - begin
             # These limits are checked against all graph signatures at open.
@@ -170,8 +173,9 @@ class ValenEngine:
         os.environ[DEBUG_ENV] = "2"
         message = ctypes.c_char_p()
         begin = time.monotonic()
-        engine = self.lib.llm_engine_load(str(model_path).encode(), int(dev_id),
-                                          ctypes.byref(message))
+        engine = open_aux(
+            self.lib, "llm_engine_load", core_list,
+            str(model_path).encode(), int(dev_id), ctypes.byref(message))
         if not engine:
             raise ValenUnavailable("engine load failed: " + runner.err(message))
         self.engine = engine
@@ -235,12 +239,12 @@ class ValenBackend:
 
     def __init__(self, model_path: str, config_dir: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 max_queue: int = 16) -> None:
+                 max_queue: int = 16, *, core_list: CoreList = None) -> None:
         from .aux_backend import AUX_TEXT_MAX_QUEUE, _run_whole, _Serialised
 
         self._model_id = model_id
         self._engine = ValenEngine(
-            model_path, config_dir, lib_path or _default_lib_path(), dev_id)
+            model_path, config_dir, lib_path or _default_lib_path(), dev_id, **core_kwargs(core_list))
         try:
             # Same admission as the other auxiliary engines: one running, one
             # waiting. A decision request is a single NPU forward, so a deeper

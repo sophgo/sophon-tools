@@ -1,5 +1,5 @@
 #pragma once
-// Standalone Qwen3.5 Dense (9B / 4B) 128K 4-core static fused engine header.
+// Standalone Qwen3.5 Dense (9B / 4B) 128K static fused engine header.
 // Contains:
 //   - CPU helpers (FP16/BF16 TPU rounding, W8 grouped embedding unpack + NEON,
 //     1D & 3D interleaved M-RoPE, 1D DP prefill chunk planner, GDN Schur-Apply constants)
@@ -37,6 +37,8 @@ using emw8::embed_unpack_row_bf16;
 
 constexpr uint32_t kSnapMagic = 0x35335153u;     // "SQ35"
 constexpr uint32_t kSnapVersion = 1u;
+constexpr int kKvPageRows = 2048;
+constexpr int kMaxDecodeBatch = 8;
 
 // Qwen3.5 partial interleaved 3D M-RoPE (rot_dim = 64, mrope_section = [11, 11, 10], theta = 1e7).
 struct MRopeTable {
@@ -208,6 +210,111 @@ inline int pick_window(int need_len, const std::vector<int>& windows) {
   return -1;
 }
 
+// Pre-chunk single KV preallocation target (avoids intermediate D2D growth copies).
+inline int select_kv_capacity(int cur_cap, int need_rows, const std::vector<int>& windows) {
+  if (need_rows <= cur_cap) return cur_cap;
+  int w = pick_window(need_rows, windows);
+  return (w > cur_cap) ? w : cur_cap;
+}
+
+// Complete 2048-row packed KV pages strictly below the previous decode window.
+// Matches the compile-time prefix table in qwen35_decode.pl.
+inline int packed_kv_pages(int win, const std::vector<int>& windows) {
+  for (size_t i = 1; i < windows.size(); ++i) {
+    if (windows[i] == win) {
+      int prev = windows[i - 1];
+      return prev >= 4352 ? (prev / kKvPageRows) : 0;
+    }
+  }
+  return 0;
+}
+
+struct FaMaskStage {
+  int mq = 0;
+  int mk = 0;
+  bool decode_window = false;
+};
+
+// Select optimal (mq, mk) explicit-mask prefill FA stage for `live` queries over `total_kv` keys.
+inline int select_prefill_fa(const std::vector<FaMaskStage>& stages,
+                             int live, int capacity, int total_kv) {
+  int base = -1, best = -1;
+  auto better = [&](int idx, int prev) {
+    if (prev < 0) return true;
+    const auto& a = stages[idx];
+    const auto& b = stages[prev];
+    const int x = std::min(live, a.mq), y = std::min(live, b.mq);
+    if (x != y) return x > y;
+    return a.mk < b.mk || (a.mk == b.mk && a.mq < b.mq);
+  };
+  for (int i = 0; i < static_cast<int>(stages.size()); ++i) {
+    const auto& s = stages[i];
+    if (s.mk < total_kv || s.mq > capacity || s.mq <= 0) continue;
+    if (s.mq < 64 && int64_t(s.mk) > int64_t(s.mq) * 4160) continue;
+    if (better(i, best)) best = i;
+    if (s.decode_window && better(i, base)) base = i;
+  }
+  if (base >= 0 && stages[base].mq != stages[best].mq) return base;
+  return best;
+}
+
+// Persistent incremental causal mask slot: only rewrites the dirty prefix delta per row.
+struct PrefillMask {
+  int rows = 0;
+  int cols = 0;
+  int first = 0;
+  int valid = 0;
+
+  template <typename T>
+  bool update(T* dst, int mq, int mk, int pos, int live, T negative) {
+    const bool reuse = (rows == mq && cols == mk);
+    if (reuse && first == pos && valid == live) return false;
+    for (int r = 0; r < mq; ++r) {
+      T* row = dst + static_cast<size_t>(r) * mk;
+      const int end = r < live ? std::min(mk, pos + r + 1) : 1;
+      if (!reuse) {
+        std::fill(row, row + end, T{});
+        std::fill(row + end, row + mk, negative);
+      } else {
+        const int prev = r < valid ? std::min(mk, first + r + 1) : 1;
+        if (prev < end) std::fill(row + prev, row + end, T{});
+        if (prev > end) std::fill(row + end, row + prev, negative);
+      }
+    }
+    *this = {mq, mk, pos, live};
+    return true;
+  }
+};
+
+struct BatchWindowGroup {
+  int win = 0;
+  int count = 0;
+  int indices[kMaxDecodeBatch]{};
+};
+
+// Group active batch rows by decode window in stable first-seen order for packed CB FA.
+inline std::vector<BatchWindowGroup> group_batch_windows(const int* windows, int n) {
+  std::vector<BatchWindowGroup> groups;
+  for (int i = 0; i < n; ++i) {
+    bool found = false;
+    for (auto& g : groups) {
+      if (g.win == windows[i]) {
+        g.indices[g.count++] = i;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      BatchWindowGroup g{};
+      g.win = windows[i];
+      g.count = 1;
+      g.indices[0] = i;
+      groups.push_back(g);
+    }
+  }
+  return groups;
+}
+
 }  // namespace q35
 }  // namespace cv84x6
 #endif  // __cplusplus
@@ -216,8 +323,11 @@ inline int pick_window(int need_len, const std::vector<int>& windows) {
 extern "C" {
 #endif
 
-// Open/close Qwen3.5 4-core static fused engine.
+// Open/close Qwen3.5 static fused engine.
 void* cv_q35f_open(const char* bmodel_path, int dev_id, int eos_id, int capacity);
+// Optional physical ids, copied at load. declared=0 infers width from the BModel.
+void* cv_q35f_open_with_cores(const char* bmodel_path, int dev_id, int eos_id,
+                              int capacity, const int* ids, int count, int declared);
 void cv_q35f_close(void* handle);
 const char* cv_q35f_last_error(void);
 
@@ -242,7 +352,7 @@ size_t cv_q35f_session_state_bytes(void* handle);
 size_t cv_q35f_kv_bytes_per_token(void* handle);
 size_t cv_q35f_linear_state_bytes(void* handle);
 
-// Dynamic 4-core BF16 ViT forward (compatible with native/src/vision.cpp outputs).
+// Dynamic BF16 ViT forward (compatible with native/src/vision.cpp outputs).
 // Writes [num_patches / 4, hidden_size] BF16 values into `out_bf16`.
 bool cv_q35f_vit(void* handle, int num_patches,
                  const float* pixels, const int32_t* pos_ids,
@@ -252,7 +362,7 @@ bool cv_q35f_vit(void* handle, int num_patches,
 // Append tokens (prefill or single-token decode) into the currently selected slot.
 // - pos3_opt: optional flat [3, count] row-major M-RoPE positions (nullptr -> sequential text)
 // - img_offsets / img_counts / img_embeds_bf16: optional spliced vision token embeddings
-// - out_next_token: greedy argmax token id (always computed via 24-byte TPU ArgMax readback)
+// - out_next_token: greedy argmax token id (always computed via per-core TPU ArgMax readback)
 // - out_logits_opt: optional [vocab_size] float32 full logits (nullptr -> zero logit copy!)
 bool cv_q35f_append(void* handle,
                     const int32_t* token_ids, int count,
@@ -261,10 +371,12 @@ bool cv_q35f_append(void* handle,
                     const int32_t* img_counts, const uint16_t* img_embeds_bf16,
                     int* out_next_token, float* out_logits_opt);
 
-// Advance 1..4 distinct slots in caller order. logits may be null or [count, vocab].
-// Old volumes execute sequentially. Discard participating sessions after launch errors.
+// Advance 1..max_batch distinct slots in caller order. logits may be null or [count, vocab].
+// Old volumes execute sequentially or B=2/4. Discard participating sessions after launch errors.
 bool cv_q35f_step_batch(void* handle, const int* slots, const int32_t* tokens,
                         int count, int* next, float* logits);
+bool cv_q35f_supports_batch(void* handle);
+int cv_q35f_max_batch(void* handle);
 
 // Host-RAM binary snapshot / restore for Prefix Cache.
 size_t cv_q35f_snapshot_size(void* handle);

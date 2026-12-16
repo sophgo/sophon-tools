@@ -2,6 +2,7 @@
 #include "bf16_fixture.h"
 #include "fake_bm.h"
 #include "qwen4_cpu_ops.hpp"
+#include "qwen4_expert.hpp"
 
 #include <array>
 #include <cmath>
@@ -62,6 +63,7 @@ void cv_q4f_ple_stats_reset(void* handle);
 bool cv_q4f_ple_save_hot_cache(void* handle, const char* path_opt);
 bool cv_q4f_ple_wait_warmup(void* handle, int timeout_ms);
 bool cv_q4f_supports_batch(void* handle);
+int cv_q4f_batch_limit(void* handle);
 bool cv_q4f_step_batch(void*, int, const int*, const int32_t*, int*);
 int cv_q4f_session_create(void* handle);
 bool cv_q4f_session_destroy(void* handle, int slot_id);
@@ -395,7 +397,7 @@ void test_engine_51_net_host_ion_alignment_and_cleanup() {
   write_synthetic_ext_weights(dir);
   std::string bmodel_path = dir + "/slim51.bmodel";
 
-  // 1) Host mode (default): verify 11-launch single-burst decode, 0 S2D/D2S ioctls in decode, 4KB alignment, clean unmap-before-free
+  // 1) Explicit host mode: verify 11-launch single-burst decode, 0 S2D/D2S ioctls in decode, 4KB alignment, clean unmap-before-free
   {
     fake_bm::reset();
     FakeNetHolder nets;
@@ -647,6 +649,34 @@ void test_bigram_priority_row_cache_and_snapshot() {
   }
   CHECK(all_bigrams_survived, "Trigram burst never evicts protected Bigram partition");
 
+  // A VPP mapping is CPU-only. Tags must be reset on reuse and the two
+  // partitions must not overlap even when the row budget rounds down.
+  {
+    const auto payload = PleRowCache::payload_bound(1129, kPleW4RowStride);
+    CHECK(payload == 16 * kPleW4RowStride, "VPP payload excludes host metadata");
+    std::vector<uint8_t> backing(payload + 2, 0xa5);
+    PleRowCache mapped;
+    CHECK(!mapped.init(1129, kPleW4RowStride, kBoundary, 50, backing.data()+1, payload-1),
+          "undersized external cache rejected");
+    CHECK(!mapped.enabled(), "failed mapping did not publish capacities");
+    CHECK(mapped.init(1129, kPleW4RowStride, kBoundary, 50, backing.data()+1, payload),
+          "external cache accepts exact storage");
+    CHECK(mapped.memory_bytes() == 1128 && mapped.capacity_rows() == 16,
+          "mapped row capacity matches host cache");
+    for (unsigned j = 0; j < 16; ++j) {
+      std::memset(row, int(j + 1), sizeof(row));
+      mapped.insert((j < 8 ? 0 : kBoundary) + j, row, true);
+    }
+    for (unsigned j = 0; j < 16; ++j) {
+      CHECK(mapped.lookup((j < 8 ? 0 : kBoundary) + j, out) &&
+                out[0] == j + 1 && out[sizeof(out)-1] == j + 1, "mapped partitions do not alias");
+    }
+    CHECK(backing.front() == 0xa5 && backing.back() == 0xa5, "mapping bounds");
+    mapped.clear();
+    CHECK(mapped.init(1129, kPleW4RowStride, 0, 0, backing.data()+1, payload) &&
+              !mapped.contains(0), "no stale cache hits after remap");
+  }
+
   // 2) Speculative insert (mark_ref=false) evicted BEFORE hot rows (mark_ref=true)
   PleRowCache tiny;
   tiny.init(564ull, kPleW4RowStride, 0, 0);  // single set, 8 ways
@@ -775,6 +805,31 @@ void test_engine_emmc_async_io_uring_warmup_and_spec() {
   std::string hot_path = dir + "/.ple_hot_cache_v1.bin";
   ::setenv("CV_Q4F_ALLOW_NONDIRECT", "1", 1);
 
+  // A stock W4 volume must read PLE on demand within the 256 MiB row budget.
+  for (const char* cache_mb : {"", "invalid"}) {
+    fake_bm::reset();
+    FakeNetHolder nets;
+    populate_51_slim_nets(nets, 2304, 576);
+    ::unsetenv("CV_Q4F_PLE_MEM");
+    if (*cache_mb) ::setenv("CV_Q4F_PLE_CACHE_MB", cache_mb, 1);
+    else ::unsetenv("CV_Q4F_PLE_CACHE_MB");
+    ::unsetenv("CV_Q4F_PLE_CACHE_VPP");
+    ::setenv("CV_Q4F_PLE_HOT_CACHE", "off", 1);
+    void* h = cv_q4f_open(bmodel_path.c_str(), 0, 248044, 2304);
+    CHECK(h != nullptr, "open W4 volume with default PLE settings");
+    if (h) {
+      int32_t tok = 42;
+      int next_tok = -1;
+      CHECK(cv_q4f_append(h, &tok, 1, nullptr, nullptr, 0, &next_tok, nullptr), "default W4 decode");
+      CvQ4fPleStats st{};
+      cv_q4f_ple_stats(h, &st);
+      CHECK(st.direct_align_bytes && st.pread_bytes && st.cache_used_rows, "default W4 reads and caches PLE rows");
+      CHECK(st.cache_bytes > (255ull << 20) && st.cache_bytes <= (256ull << 20), "default 256 MiB PLE cache");
+      cv_q4f_close(h);
+      CHECK(fake_bm::active_mmaps.empty() && fake_bm::active_allocs.empty(), "default W4 releases ION");
+    }
+  }
+
   // 1) io_uring / pread fallback + 512B vs 4096B + multi-chunk double-buffered Prefill + QSA async lookahead
   for (const char* backend : {"auto", "pread"}) {
     for (const char* align_s : {"512", "4096"}) {
@@ -794,6 +849,7 @@ void test_engine_emmc_async_io_uring_warmup_and_spec() {
       CHECK(h != nullptr, "open succeeds in emmc_direct io_uring/pread + align mode");
       CvQ4fPleStats st{};
       cv_q4f_ple_stats(h, &st);
+      CHECK(st.cache_bytes > 0 && st.cache_bytes <= (1ull << 20), "explicit 1 MiB PLE cache");
       if (std::strcmp(backend, "pread") == 0) {
         CHECK(st.io_uring_active == 0, "pread backend forces io_uring_active=0");
       }
@@ -2864,6 +2920,14 @@ void test_engine_o5_emmc_l0_overlap_cross4k_and_qsa_spec() {
         "O5 cold 4K with L0 overlap + cross-boundary causal->QSA async succeeds");
   CHECK(run_cold4k(false, false, &sync_ples, &sync_addrs, &st_sync),
         "O5 cold 4K synchronous reference succeeds");
+  std::vector<std::vector<uint16_t>> vpp_ples;
+  std::vector<unsigned long long> vpp_addrs;
+  CvQ4fPleStats st_vpp{};
+  ::setenv("CV_Q4F_PLE_CACHE_VPP", "1", 1);
+  CHECK(run_cold4k(true, true, &vpp_ples, &vpp_addrs, &st_vpp), "VPP row cache releases its mapped payload");
+  ::unsetenv("CV_Q4F_PLE_CACHE_VPP");
+  CHECK(vpp_ples == sync_ples && st_vpp.cache_bytes == st_sync.cache_bytes,
+        "VPP cache placement preserves rows and budget");
   CHECK(async_addrs.size() == 2 && async_addrs[0] != async_addrs[1],
         "O5-2 cross-boundary 4K triggers async PLE prefetch into alternate pf_ple_buf bank for QSA Chunk 0");
   CHECK(sync_addrs.size() == 2 && sync_addrs[0] == sync_addrs[1],
@@ -2971,7 +3035,8 @@ struct FakeP1ScaleBacking {
 };
 
 FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 2304,
-                                              int qsa_groups = 16384, bool tier2_qsa = false) {
+                                              int qsa_groups = 16384, bool tier2_qsa = false,
+                                              bool fused = false, bool windows = false) {
   fake_bm::coeff_infos.clear();
   // Allocate real backing memory in fake_bm heap for gs/us/ds so init_packed_expert_scales() reads real bytes!
   constexpr unsigned int kScaleBytes = 256u * 16u * 512u * 2u;  // 4 MiB
@@ -3011,6 +3076,29 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
     auto& cis = fake_bm::coeff_infos["qwen4_shift_head"];
     for (int lid = 0; lid < 3; ++lid) push_layer_coeffs(cis, lid);
   }
+  auto add_window = [&](const std::string& name, std::vector<std::vector<int>> in,
+                        const std::vector<std::vector<int>>& out, size_t kv) {
+    if (!windows) return;
+    in.push_back({513});
+    std::vector<std::vector<std::vector<int>>> inputs, outputs;
+    for (int g : {2048, 4096, 8192, 16384, 32768}) {
+      in[kv] = in[kv + 1] = {g, 2048};
+      inputs.push_back(in);
+      outputs.push_back(out);
+    }
+    std::vector<bm_data_type_t> dt(in.size(), BM_BFLOAT16);
+    dt.back() = BM_INT32;
+    h.add_multi(name, inputs, dt, outputs, std::vector<bm_data_type_t>(out.size(), BM_BFLOAT16));
+    h.owned.back()->info.core_num = 4;
+    h.owned.back()->info.addr_mode = ADDR_MODE_IO_TAG;
+  };
+  if (windows) {
+    std::vector<std::vector<int>> in = {{1, 1, 16, 256}, {1, 2304, 2, 256}, {1, 2304, 2, 256},
+                                        {1, 1, 1, 2304}};
+    h.add("qwen4_cb_fa_2304", in, std::vector<bm_data_type_t>(4, BM_BFLOAT16),
+          {in.front()}, {BM_BFLOAT16});
+    add_window("qwen4_qsa_fa", in, {in.front()}, 1);
+  }
   const std::vector<int> wins = {64, 128, 512, kv_win};
   for (int s = 0; s < 9; ++s) {
     const std::string sname = "qwen4_shift_stage_" + std::to_string(s);
@@ -3029,6 +3117,7 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
     }
     h.add_multi(sname, sin, std::vector<bm_data_type_t>(12, BM_BFLOAT16),
                 sout, std::vector<bm_data_type_t>(7, BM_BFLOAT16));
+    add_window("qwen4_qsa_shift_stage_" + std::to_string(s), sin.back(), sout.back(), 3);
     auto& cis = fake_bm::coeff_infos[sname];
     for (int j = 0; j < 4; ++j) push_layer_coeffs(cis, 4 * s + 3 + j);
   }
@@ -3040,6 +3129,7 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
     }
     h.add_multi("qwen4_shift_tail", tin, std::vector<bm_data_type_t>(6, BM_BFLOAT16),
                 tout, {BM_BFLOAT16});
+    add_window("qwen4_qsa_shift_tail", tin.back(), tout.back(), 3);
     push_layer_coeffs(fake_bm::coeff_infos["qwen4_shift_tail"], 39);
   }
 
@@ -3163,6 +3253,16 @@ FakeP1ScaleBacking populate_141_p1_shift_nets(FakeNetHolder& h, int kv_win = 230
     for (int G : mq1_gs) {
       si.push_back({{1, 4, 128}, {G, 128}});
       so.push_back({{G}});
+    }
+    if (fused) {
+      std::vector<std::vector<std::vector<int>>> joined;
+      for (int G : mq1_gs) joined.push_back({{1, 2048}, {1, 64}, {1, 64}, {G, 128}});
+      for (int i = 3; i < 40; i += 4) {
+        h.add_multi("qwen4_qsa_query_" + std::to_string(i), joined,
+                    {BM_BFLOAT16, BM_FLOAT32, BM_FLOAT32, BM_BFLOAT16}, so, {BM_BFLOAT16});
+        h.owned.back()->info.core_num = 4;
+        h.owned.back()->info.addr_mode = ADDR_MODE_IO_TAG;
+      }
     }
     for (int mq : {4, 16, 64}) {
       for (int G : {1024, 4096, 32768}) {
@@ -3649,7 +3749,8 @@ void test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot() {
   ::rmdir(dir.c_str());
 }
 
-void test_q4_cb_switch() {
+void test_q4_cb_switch(bool wide) {
+  const int limit = wide ? 8 : 4;
   char tmpl[] = "/tmp/q4f_cb_XXXXXX";
   auto* path = ::mkdtemp(tmpl);
   CHECK(path, "create CB scratch");
@@ -3658,18 +3759,72 @@ void test_q4_cb_switch() {
   write_synthetic_ext_weights(dir);
   fake_bm::reset();
   FakeNetHolder nets;
-  populate_141_p1_shift_nets(nets, 2304, 16384, true);
+  populate_141_p1_shift_nets(nets, 2304, 16384, true, wide, wide);
   auto add = [&](std::string name, int inputs, int outputs) {
     nets.add("qwen4_cb_" + name, std::vector<std::vector<int>>(inputs, {1}),
              std::vector<bm_data_type_t>(inputs, BM_BFLOAT16), std::vector<std::vector<int>>(outputs, {1}),
              std::vector<bm_data_type_t>(outputs, BM_BFLOAT16));
   };
-  for (int win : {64, 128, 512, 2304}) add("fa_" + std::to_string(win), 4, 1);
-  for (int b : {2, 4}) {
+  for (int win : {64, 128, 512, 2304})
+    if (!wide || win != 2304) add("fa_" + std::to_string(win), 4, 1);
+  using Shapes = std::vector<std::vector<int>>;
+  auto batch_net = [&](std::string name, const Shapes& in, const Shapes& out) {
+    nets.add("qwen4_cb_" + name, in, std::vector<bm_data_type_t>(in.size(), BM_BFLOAT16),
+             out, std::vector<bm_data_type_t>(out.size(), BM_BFLOAT16));
+    nets.owned.back()->info.addr_mode = ADDR_MODE_IO_TAG;
+  };
+  if (wide) {
+    std::vector<Shapes> ins, outs;
+    for (int win : {64, 128, 512, 2304}) {
+      Shapes x;
+      for (int i = 0; i < 2; ++i)
+        x.insert(x.end(), {{1,1,16,256}, {1,win,2,256}, {1,win,2,256}, {1,1,1,win}});
+      ins.push_back(x);
+      outs.push_back({{1,1,4096}, {1,1,4096}});
+    }
+    nets.add_multi("qwen4_pair_fa", ins, std::vector<bm_data_type_t>(8, BM_BFLOAT16),
+                   outs, {BM_BFLOAT16, BM_BFLOAT16});
+    nets.owned.back()->info.addr_mode = ADDR_MODE_IO_TAG;
+    nets.owned.back()->info.core_num = 4;
+    ins.clear();
+    outs.clear();
+    for (int g : {2048, 4096, 8192, 16384, 32768}) {
+      Shapes x;
+      for (int i = 0; i < 2; ++i)
+        x.insert(x.end(), {{1, 1, 16, 256}, {g, 2048}, {g, 2048}, {1, 1, 1, 2304}, {513}});
+      ins.push_back(x);
+      outs.push_back({{1, 1, 4096}, {1, 1, 4096}});
+    }
+    std::vector<bm_data_type_t> types(10, BM_BFLOAT16);
+    types[4] = types[9] = BM_INT32;
+    nets.add_multi("qwen4_pair_qsa_fa", ins, types, outs, {BM_BFLOAT16, BM_BFLOAT16});
+    nets.owned.back()->info.addr_mode = ADDR_MODE_IO_TAG;
+    nets.owned.back()->info.core_num = 4;
+  }
+  for (int b = 2; b <= limit; ++b) {
+    if (!wide && b == 3) continue;
     const auto tag = "_b" + std::to_string(b);
-    add("shift_head" + tag, 9, 5 + 3 * b);
-    for (int s = 0; s < 9; ++s) add("shift_stage_" + std::to_string(s) + tag, 10, 4 + 3 * b);
-    add("shift_tail" + tag, 4, 1);
+    const Shapes tail = {{b,1,8192}, {b,1,8192}, {b,1,4}, {b,1,4096}};
+    for (int i = 0; i <= 9; ++i) {
+      Shapes inputs = i ? tail : Shapes{{b,1,8192}};
+      inputs.push_back({3*b,4,8192});
+      inputs.insert(inputs.end(), 3, {b,32,128,128});
+      inputs.insert(inputs.end(), 2, {b,1,1,64});
+      if (!i) inputs.insert(inputs.end(), {{b,1,2048}, {b,9,8192}});
+      Shapes outputs = {{b,1,8192}, {3*b,4,8192}, {b,1,8192}};
+      const int r = b > 4 ? b : 1;
+      outputs.insert(outputs.end(), 2*b/r, {r,1,2,256});
+      outputs.push_back({b,1,4});
+      if (!i) outputs.push_back({b,9,8192});
+      outputs.insert(outputs.end(), b/r, {r,1,2048});
+      batch_net((i ? "shift_stage_" + std::to_string(i-1) : "shift_head") + tag, inputs, outputs);
+    }
+    batch_net("shift_tail" + tag, tail, {{b,1,8192}});
+    if (b > 4) {
+      Shapes rows(2*b, {1,512});
+      rows.insert(rows.end(), b, {1,2048});
+      batch_net("scatter" + tag, {{b,3072}}, rows);
+    }
     nets.add("qwen4_cb_lm_head" + tag, {{1, b, 8192}}, {BM_BFLOAT16},
              {{b, 62080}, {b, 62080}, {b, 62080}, {b, 62080}, {b, 4}, {b, 4}},
              {BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_BFLOAT16, BM_FLOAT32, BM_INT32});
@@ -3680,9 +3835,10 @@ void test_q4_cb_switch() {
   void* h = cv_q4f_open((dir + "/cb.bmodel").c_str(), 0, 248044, 16384);
   CHECK(h && cv_q4f_supports_batch(h), "complete CB inventory advertised");
   if (h) {
-    int ids[4], out[4]{};
-    int32_t tok[4] = {9, 10, 11, 12};
-    for (int i = 0; i < 4; ++i) {
+    CHECK(cv_q4f_batch_limit(h) == limit, "native batch limit follows inventory");
+    int ids[8], out[8]{}, steps[8]{};
+    int32_t tok[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+    for (int i = 0; i < limit; ++i) {
       ids[i] = cv_q4f_session_create(h);
       CHECK(ids[i] > 0 && cv_q4f_session_select(h, ids[i]) &&
                 cv_q4f_append(h, tok + i, 1, nullptr, nullptr, 0, out + i, nullptr),
@@ -3690,21 +3846,95 @@ void test_q4_cb_switch() {
     }
     int dup[2] = {ids[0], ids[0]};
     CHECK(!cv_q4f_step_batch(h, 2, dup, tok, out), "reject duplicate slot");
-    CHECK(!cv_q4f_step_batch(h, 5, ids, tok, out), "reject oversized batch");
+    CHECK(!cv_q4f_step_batch(h, limit+1, ids, tok, out), "reject oversized batch");
     fake_bm::fail_d2d = true;
     CHECK(!cv_q4f_step_batch(h, 2, ids, tok, out), "do not advance after a failed state copy");
     CHECK(cv_q4f_session_select(h, ids[0]) && cv_q4f_length(h) == 1, "failed pack keeps input unconsumed");
-    for (int n : {2, 4, 3, 3}) {
+    int previous = 0;
+    for (int n : {2, 4, 3, 3, 8, 7, 6, 5, 8, 3}) {
+      if (n > limit) continue;
+      for (int i = 0; i < n; ++i) ++steps[i];
+      if (wide && previous && previous != n) {
+        fake_bm::fail_d2d = true;
+        CHECK(!cv_q4f_step_batch(h, n, ids, tok, out), "failed suffix copy does not commit a new cohort");
+        CHECK(cv_q4f_session_select(h, ids[0]) && cv_q4f_length(h) == steps[0],
+              "failed suffix copy does not advance the prefix");
+      }
+      fake_bm::d2d_ops.clear();
       fake_bm::launches.clear();
       CHECK(cv_q4f_step_batch(h, n, ids, tok, out), "change active lanes");
-      CHECK(fake_bm::launches.size() == size_t(12 + 10 * n), "one FA per active slot, no FA on padding");
+      if (wide) {
+        int copies = std::count_if(fake_bm::d2d_ops.begin(), fake_bm::d2d_ops.end(),
+                                   [](const auto& op) { return op.size == 1024 * 1024; });
+        CHECK(copies == 30 * std::abs(n - previous), "only changed lanes copy recurrent state");
+      }
+      previous = n;
+      const int pairs = wide ? n / 2 : 0;
+      CHECK(fake_bm::launches.size() == size_t(12 + 10 * (n - pairs) + (n > 4 ? 10 : 0)),
+            "one FA per pair or single, no FA on padding");
+      CHECK(std::count_if(fake_bm::launches.begin(), fake_bm::launches.end(),
+                          [](const auto& op) { return op.net == "qwen4_pair_fa"; }) == pairs * 10,
+            "two independent windows run together only on the new ABI");
       CHECK(!fake_bm::launches.empty() &&
-                fake_bm::launches.back().net == (n == 2 ? "qwen4_cb_lm_head_b2" : "qwen4_cb_lm_head_b4"),
+                fake_bm::launches.back().net == "qwen4_cb_lm_head_b" + std::to_string(n == 3 && !wide ? 4 : n),
             "select packed head");
     }
+    if (wide) {
+      // Swapping only the middle lane restores it and packs its replacement.
+      // The surrounding lanes must not be copied, including on a failed retry.
+      auto recurrent_copies = [] {
+        return std::count_if(fake_bm::d2d_ops.begin(), fake_bm::d2d_ops.end(),
+                             [](const auto& op) { return op.size == 1024 * 1024; });
+      };
+      int other[] = {ids[0], ids[3], ids[2]};
+      fake_bm::fail_d2d = true;
+      CHECK(!cv_q4f_step_batch(h, 3, other, tok, out), "reject failed middle lane unpack");
+      fake_bm::d2d_ops.clear();
+      CHECK(cv_q4f_step_batch(h, 3, other, tok, out) && recurrent_copies() == 60,
+            "middle lane only: one unpack and one pack");
+      ++steps[0]; ++steps[3]; ++steps[2];
+      fake_bm::d2d_ops.clear();
+      CHECK(cv_q4f_session_destroy(h, ids[3]) && recurrent_copies() == 0, "retire middle slot in place");
+      ids[3] = -1;
+      CHECK(!cv_q4f_session_destroy(h, other[1]), "retired slot cannot be destroyed twice");
+      fake_bm::fail_d2d = true;
+      CHECK(!cv_q4f_step_batch(h, 3, ids, tok, out), "failed pack into an empty lane");
+      fake_bm::d2d_ops.clear();
+      CHECK(cv_q4f_step_batch(h, 3, ids, tok, out) && recurrent_copies() == 30,
+            "fill empty lane without reading its stale state");
+      ++steps[0]; ++steps[1]; ++steps[2];
+      for (int i = 0; i < 2; ++i) {
+        std::vector<int32_t> extra(2051 + i - 1 - steps[i], tok[i]);
+        CHECK(cv_q4f_session_select(h, ids[i]) &&
+                  cv_q4f_append(h, extra.data(), int(extra.size()), nullptr, nullptr, 0, out+i, nullptr),
+              "cross the QSA boundary on two lanes only");
+        steps[i] += int(extra.size());
+      }
+      fake_bm::launches.clear();
+      CHECK(cv_q4f_step_batch(h, 3, ids, tok, out), "two sparse lanes plus an independent short lane");
+      for (int i = 0; i < 3; ++i) ++steps[i];
+      int sparse = 0, single = 0;
+      for (const auto& op : fake_bm::launches) {
+        if (op.net == "qwen4_pair_qsa_fa") ++sparse;
+        if (op.net == "qwen4_cb_fa_64") ++single;
+      }
+      CHECK(sparse == 10 && single == 10, "independent QSA and dense windows in one batch");
+      int mixed[] = {ids[0], ids[2], ids[1], ids[4]};
+      fake_bm::launches.clear();
+      CHECK(cv_q4f_step_batch(h, 4, mixed, tok, out), "interleaved short and sparse windows");
+      for (int i : {0, 2, 1, 4}) ++steps[i];
+      sparse = 0;
+      int dense = 0;
+      for (const auto& op : fake_bm::launches) {
+        if (op.net == "qwen4_pair_qsa_fa") ++sparse;
+        if (op.net == "qwen4_pair_fa") ++dense;
+      }
+      CHECK(sparse == 10 && dense == 10, "pair compatible nonadjacent lanes without moving state");
+    }
     CHECK(cv_q4f_session_destroy(h, ids[2]), "destroy active batch member");
-    for (int i : {0, 1, 3}) {
-      CHECK(cv_q4f_session_select(h, ids[i]) && cv_q4f_length(h) == (i == 3 ? 2 : 5),
+    for (int i = 0; i < limit; ++i) {
+      if (i == 2 || ids[i] < 0) continue;
+      CHECK(cv_q4f_session_select(h, ids[i]) && cv_q4f_length(h) == 1 + steps[i],
             "padding cannot advance inactive slot");
       CHECK(cv_q4f_append(h, tok + i, 1, nullptr, nullptr, 0, out + i, nullptr), "resume B1");
       CHECK(cv_q4f_session_destroy(h, ids[i]), "release CB session");
@@ -4189,6 +4419,34 @@ void test_engine_p1_blocker3_asym_qsa_score_and_nonfatal_recovery() {
   ::rmdir(dir.c_str());
 }
 
+void test_direct_moe_schedule() {
+  using namespace cv84x6::q4expert;
+  constexpr uint64_t m = 1u << 20;
+  CHECK(valid_offsets(267*m, 5*m, 9*m, 396*m, 138*m, m), "Direct views allow a bank base offset");
+  CHECK(!valid_offsets(267*m, 5*m, 9*m, 396*m+1, 138*m, m), "Reject shifted scale views");
+  CHECK(!valid_offsets(266*m-1, 4*m-1, 8*m-1, 395*m-1, 137*m-1, UINT64_MAX),
+        "Reject wrapped coefficient address");
+  Stages sizes;
+  sizes[1] = {4, 16, 512, 1024};
+  sizes[2] = {16, 512};
+  sizes[4] = sizes[8] = sizes[12] = {16, 128};
+  struct Slice { int valid_rows; };
+  std::vector<Slice> rows(13, {11});
+  auto cuts = plan(rows, sizes, 8192);
+  CHECK(cuts.size() == 14 && cuts[0].width == 12 && cuts[12].width == 1,
+        "Static expert plan fits 12 views and one tail");
+  cuts = plan(rows, sizes, 128);
+  CHECK(!cuts.empty() && cuts[0].width == 8, "Plan respects bank capacity");
+  rows = {{512}, {4}};
+  cuts = plan(rows, sizes, 8192);
+  CHECK(!cuts.empty() && cuts[0].width == 1 && cuts[1].width == 1, "Avoid expensive expert padding");
+  cuts = plan(rows, sizes, 8192, 1024);
+  CHECK(!cuts.empty() && cuts[0].width == 2 && cuts[0].stage == 1, "Launch penalty favors one dispatch");
+  CHECK(plan(rows, sizes, 256).empty(), "Reject unrepresentable bank");
+  rows = {{3}, {0}};
+  CHECK(plan(rows, sizes, 8192).empty(), "Reject an empty slice without reordering neighbors");
+}
+
 void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
   char tmpl[] = "/tmp/q4f_t12_XXXXXX";
   char* tdir = ::mkdtemp(tmpl);
@@ -4201,10 +4459,10 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
   auto run_with_threads = [&](int topk_threads, bool allow_q1,
                               std::vector<int32_t>* out_step0_idx,
                               int* out_q1_launches, int* out_n4_launches,
-                              int* out_gpad_step3) {
+                              int* out_gpad_step3, bool fused = false, bool windows = false) {
     fake_bm::reset();
     FakeNetHolder nets;
-    populate_141_p1_shift_nets(nets, 2304, 16384, /*tier2_qsa=*/true);
+    populate_141_p1_shift_nets(nets, 2304, 16384, /*tier2_qsa=*/true, fused, windows);
     ::setenv("CV_Q4F_PLE_MEM", "host", 1);
     ::setenv("CV_Q4F_ION_KV", "1", 1);
     ::setenv("CV_Q4F_PACKED_SCALES", "host", 1);
@@ -4229,7 +4487,7 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
                              bm_tensor_t* outs, int out_num) {
       if (!net_name) return;
       const std::string s(net_name);
-      if (s == "qwen4_qsa_score" && out_num >= 1) {
+      if ((s == "qwen4_qsa_score" || s.rfind("qwen4_qsa_query_", 0) == 0) && out_num >= 1) {
         const int g_pad = outs[0].shape.dims[0];
         auto* sp = static_cast<uint16_t*>(fake_bm::host_ptr(outs[0].device_mem.u.device.device_addr));
         if (sp) {
@@ -4243,9 +4501,11 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
             }
           }
         }
-      } else if (s == "qwen4_qsa_kv_gather" && in_num >= 3 && captured_step == 0 && !captured_idx) {
-        const int N = ins[2].shape.dims[0];
-        const auto* idx = static_cast<const int32_t*>(fake_bm::host_ptr(ins[2].device_mem.u.device.device_addr));
+      } else if ((s == "qwen4_qsa_kv_gather" || s.rfind("qwen4_qsa_shift_", 0) == 0) &&
+                 in_num >= 3 && captured_step == 0 && !captured_idx) {
+        const auto& index = ins[in_num - 1];
+        const int N = index.shape.dims[0];
+        const auto* idx = static_cast<const int32_t*>(fake_bm::host_ptr(index.device_mem.u.device.device_addr));
         if (idx && N == 513 && out_step0_idx) {
           out_step0_idx->assign(idx, idx + 512);
           captured_idx = true;
@@ -4267,16 +4527,34 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
       CHECK(cv_q4f_append(h, &tk, 1, nullptr, nullptr, 0, &next_tok, nullptr),
             "Tier-2 QSA decode step succeeds");
       CHECK(fake_bm::syncs == 11, "Tier-2 QSA decode completes in exactly 11 syncs");
-      int step_q1 = 0, step_n4 = 0;
+      int step_q1 = 0, step_n4 = 0, step_fused = 0, step_score = 0;
+      int standalone = 0, gathered = 0;
       for (const auto& l : fake_bm::launches) {
         if (l.net.rfind("qsa_group_", 0) == 0 && !l.in_dims.empty()) {
           if (l.in_dims[0][0] == 1) ++step_q1;
           else if (l.in_dims[0][0] == 4) ++step_n4;
-        } else if (l.net == "qwen4_qsa_score" && st == 3 && l.in_dims.size() >= 2) {
-          gpad_s3 = l.in_dims[1][0];
+        } else if (l.net.rfind("qwen4_qsa_shift_", 0) == 0) {
+          ++gathered;
+          CHECK(l.in_dims.back()[0] == 513 && l.in_dims[3][1] == 2048,
+                "Fused QSA reads group indices and original BF16 archive");
+        } else if (l.net == "qwen4_qsa_kv_gather") {
+          ++standalone;
+        } else if (l.net.rfind("qwen4_qsa_query_", 0) == 0) {
+          ++step_fused;
+          CHECK(l.in_dims.size() == 4 && l.in_dims[3][0] == 1024, "Tier-2 fused Q1 reads completed keys");
+        } else if (l.net == "qwen4_qsa_score" && l.in_dims.size() >= 2) {
+          if (st == 3) gpad_s3 = l.in_dims[1][0];
+          ++step_score;
         }
       }
-      if (allow_q1 && st < 3) {
+      CHECK(gathered == (windows ? 10 : 0) && standalone == (windows ? 0 : 10),
+            "Sparse decode issues one gather per stage");
+      const bool joined = fused && allow_q1 && st < 3;
+      CHECK(step_fused == (joined ? 10 : 0) && step_score == (joined ? 0 : 10),
+            "Q1 scores once per layer, last token always stores the new archive key first");
+      if (joined) {
+        CHECK(step_q1 == 0 && step_n4 == 0, "Fused queries need no separate projection");
+      } else if (allow_q1 && st < 3) {
         CHECK(step_q1 == 10 && step_n4 == 0, "Tier-2 grp_row in {0,1,2} dispatches 10x qsa_group Stage 2 (N=1)");
       } else {
         CHECK(step_q1 == 0 && step_n4 == 10, "Tier-2 grp_row==3 (or Q1=0) dispatches 10x qsa_group Stage 0 (N=4)");
@@ -4300,6 +4578,12 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
   run_with_threads(1, true, &idx_t1, &q1_1, &n4_1, &gpad3);
   run_with_threads(2, true, &idx_t2, nullptr, nullptr, nullptr);
   run_with_threads(4, true, &idx_t4, nullptr, nullptr, nullptr);
+  std::vector<int32_t> idx_fused;
+  run_with_threads(1, true, &idx_fused, nullptr, nullptr, nullptr, true);
+  CHECK(idx_fused == idx_t1, "Tier-2 fused Q1 keeps group indices including ties and NaNs");
+  std::vector<int32_t> idx_window;
+  run_with_threads(1, true, &idx_window, nullptr, nullptr, nullptr, true, true);
+  CHECK(idx_window == idx_t1, "Fused window receives exactly the standalone gather indices");
   int q1_off = 0, n4_off = 0;
   run_with_threads(1, false, &idx_noq1, &q1_off, &n4_off, nullptr);
 
@@ -4414,6 +4698,7 @@ void test_engine_tier12_qsa_bf16_q1_stage_and_multithread_topk() {
 }  // namespace
 
 int main() {
+  test_direct_moe_schedule();
   test_fp16_and_bf16();
   test_ple_hash_and_w4_unpack();
   test_ple_header_rejects_int3();
@@ -4437,7 +4722,8 @@ int main() {
   test_engine_p1_o6_o9_shift_short_and_ion_qsa_decode();
   test_engine_p1_o7_packed_scales_4x_moe_and_row_gather();
   test_engine_p1_o6_ion_qsa_prefill_gdn1024_and_snapshot();
-  test_q4_cb_switch();
+  test_q4_cb_switch(false);
+  test_q4_cb_switch(true);
   test_engine_p1_o10_multislot_isolation_and_zero_leak();
   test_engine_p1_blocker1_dirty_ion_kv_zero_init();
   test_engine_p1_blocker2_fast_topk_nan_safe();

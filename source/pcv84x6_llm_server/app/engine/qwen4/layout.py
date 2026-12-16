@@ -2,7 +2,12 @@ import json
 import os
 from pathlib import Path
 
+from ..cores import model_cores
 from ..external_tables import mem_available_bytes, safe_filename, table_path
+from ..volumes import read_manifest
+
+# Keep admission in sync with the direct reader in qwen4_fast_engine.cpp.
+_DEFAULT_PLE_CACHE_MB = 256
 
 
 def external_weight_files(manifest: dict, model_dir: Path) -> list[Path]:
@@ -17,8 +22,9 @@ def effective_ple_mem_mode(manifest: dict, model_dir: Path, avail_host_bytes: in
     """Resolve effective placement ('host'|'ion'|'emmc_mmap'|'emmc_direct'|'tpu') for Qwen4 external weights."""
     if manifest.get("ple_layout") not in ("cpu_w4", "cpu_bf16"):
         return "tpu"
-    legacy = table_path(manifest, model_dir, "ple").name == "ple_w4.bin"
-    default = "host" if legacy and (manifest.get("ple_layout") == "cpu_w4" or (model_dir / "ple_w4.bin").is_file()) else "emmc_mmap"
+    ple = table_path(manifest, model_dir, "ple")
+    w4 = ple.name == "ple_w4.bin" and (manifest.get("ple_layout") == "cpu_w4" or ple.is_file())
+    default = "emmc_direct" if w4 else "emmc_mmap"
     raw = (os.environ.get("CV_Q4F_PLE_MEM") or default).strip().lower()
     if raw in ("host", "ion", "emmc_mmap", "emmc_direct"):
         return raw
@@ -57,16 +63,22 @@ def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | N
         embed_bytes = embed.stat().st_size if embed.name == "embed_w8.bin" and embed.is_file() else 0
         cache_mb = 0
         if mode == "emmc_direct":
-            raw_cache = os.environ.get("CV_Q4F_PLE_CACHE_MB")
-            if raw_cache is None or not raw_cache.strip():
-                cache_mb = 2048
-            else:
-                try:
-                    cache_mb = max(0, int(raw_cache.strip()))
-                except ValueError:
-                    cache_mb = 2048
-        host_bytes = embed_bytes + cache_mb * 1024 * 1024
+            try:
+                cache_mb = max(0, int(os.environ.get("CV_Q4F_PLE_CACHE_MB") or _DEFAULT_PLE_CACHE_MB))
+            except ValueError:
+                cache_mb = _DEFAULT_PLE_CACHE_MB
+        budget = cache_mb << 20
+        host_bytes = embed_bytes + budget
         ion_extra_bytes = 0
+        if budget and os.environ.get("CV_Q4F_PLE_CACHE_VPP") == "1":
+            if cache_mb > 2048:
+                raise ValueError("VPP PLE cache supports at most 2048 MiB")
+            # PleRowCache uses 36 host bytes per 8-way set. Mirror the
+            # single VPP payload reservation before partition rounding.
+            data = 8 * (66 if manifest.get("ple_layout") == "cpu_w4" else 256)
+            payload = budget // (36 + data) * data
+            host_bytes -= payload
+            ion_extra_bytes = (payload + 4095) & ~4095
     return {
         "mode": mode,
         "files": [p.name for p in files],
@@ -79,18 +91,11 @@ def qwen4_external_memory_plan(model_path: str | Path, avail_host_bytes: int | N
 def volume_manifest(model):
     """Recognise the compiler volume independently of the user-facing model alias."""
     model = Path(model)
-    file = model.parent / "model-manifest.json"
-    if not file.is_file():
+    manifest = read_manifest(model)
+    if not manifest or manifest.get("indexer") not in ("cpu-fp32-stable", "tpu-qsa", "tpu-qsa-fused4"):
         return None
-    try:
-        manifest = json.loads(file.read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(manifest, dict):
-        return None
-    if manifest.get("indexer") not in {"cpu-fp32-stable", "tpu-qsa", "tpu-qsa-fused4"} or manifest.get("model") != model.name:
-        return None
-    config = json.loads((file.parent / "config/config.json").read_text())
+    model_cores(manifest)
+    config = json.loads((model.parent / "config/config.json").read_text())
     if not isinstance(config, dict) or config.get("model_type") != "qwen4_moe":
         return None
     positive = ("capacity", "tile", "logits_slab", "network_count")
@@ -161,14 +166,42 @@ def fused4_networks(
     batched_prefill=False,
     shift_stage=False,
     qsa_kv_gather=False,
+    qsa_select_layout=None,
+    qsa_query_fused=False,
+    qsa_window_fused=False,
+    paired_decode_fa=False,
+    paired_qsa_fa=False,
     pf_row_gather=False,
     expert_mlp_4x=False,
+    expert_mlp_direct_views=False,
     expert_mlp_2x=None,
 ):
     text = config["text_config"]
     num_layers = len(text["layer_types"])
     stages = num_layers // 4
     names = {"qwen4_lm_head", "qsa_select", "qwen4_vision_stem", "qwen4_vision_merger"}
+    if qsa_select_layout is not None:
+        if qsa_select_layout != "group_index_v1" or not shift_stage:
+            raise ValueError("Unsupported Qwen4 QSA selection layout")
+        names.remove("qsa_select")
+    if paired_decode_fa:
+        if not shift_stage:
+            raise ValueError("Paired decode attention requires shifted stages")
+        names.add("qwen4_pair_fa")
+    if paired_qsa_fa:
+        if not paired_decode_fa or not qsa_window_fused:
+            raise ValueError("Paired QSA requires both paired attention and fused archive windows")
+        names.add("qwen4_pair_qsa_fa")
+    if qsa_window_fused:
+        if not shift_stage or qsa_select_layout != "group_index_v1":
+            raise ValueError("Fused QSA windows require shifted group indices")
+        names.update({"qwen4_qsa_fa", "qwen4_qsa_shift_tail"})
+        names.update(f"qwen4_qsa_shift_stage_{s}" for s in range(stages - 1))
+    if qsa_query_fused:
+        if not shift_stage or qsa_select_layout != "group_index_v1":
+            raise ValueError("Fused QSA queries require shifted group indices")
+        names.update(f"qwen4_qsa_query_{i}" for i, layer in enumerate(text["layer_types"])
+                     if layer == "full_attention")
     if shift_stage:
         batched_prefill = True
         names.add("qwen4_shift_head")
@@ -188,6 +221,10 @@ def fused4_networks(
         names.add("qwen4_qsa_kv_gather")
     if shift_stage or expert_mlp_4x:
         names.add("qwen4_pf_expert_mlp_4x")
+    if expert_mlp_direct_views:
+        if not shift_stage or not batched_prefill:
+            raise ValueError("Direct Qwen4 experts require shifted batched prefill")
+        names.update({"qwen4_pf_expert_mlp_8x", "qwen4_pf_expert_mlp_12x"})
     if shift_stage or pf_row_gather:
         names.add("qwen4_pf_row_gather")
 
@@ -217,11 +254,33 @@ def fused4_networks(
     return names
 
 
-def batch_networks():
-    """Static shifted decode additions to the 141-network Tier-2 volume."""
+def decode_batches(manifest):
+    """Legacy B3 pads to B4. Wider volumes need every intervening width."""
+    widths = manifest.get("decode_batches")
+    if widths is None:
+        return ()
+    if not isinstance(widths, list) or any(type(b) is not int for b in widths):
+        raise ValueError("Invalid Qwen4 static batch widths")
+    if widths in ([], [1]):
+        return ()
+    if widths == [1, 2, 4]:
+        return tuple(widths)
+    if (not 4 <= len(widths) <= 8 or widths != list(range(1, len(widths) + 1))
+            or manifest.get("indexer") != "tpu-qsa-fused4"
+            or manifest.get("shift_stage") is not True):
+        raise ValueError("Invalid Qwen4 static batch widths")
+    return tuple(widths)
+
+
+def batch_networks(widths=(1, 2, 4)):
+    """Shift and LM graph per width. Wide graphs also emit a row scatter."""
+    if not widths:
+        return set()
     names = {f"qwen4_cb_fa_{win}" for win in (64, 128, 512, 2304)}
-    for width in (2, 4):
+    for width in widths[1:]:
         for part in ("shift_head", "shift_tail", "lm_head"):
             names.add(f"qwen4_cb_{part}_b{width}")
         names.update(f"qwen4_cb_shift_stage_{i}_b{width}" for i in range(9))
+        if width > 4:
+            names.add(f"qwen4_cb_scatter_b{width}")
     return names

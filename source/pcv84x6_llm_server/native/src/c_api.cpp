@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -54,22 +55,32 @@ void set_mask_error(const char** err, const char* msg) {
   if (err) *err = g_error_text;
 }
 
+template <class Engine>
+void* open_aux(const char* path, int device, const char** err, cv84x6::CoreOptions options) {
+  try {
+    auto engine = std::make_unique<Engine>();
+    if (!engine->load_with_cores(path ? path : "", device, options)) {
+      set_error(err, engine->last_error());
+      return nullptr;
+    }
+    return engine.release();
+  } catch (const std::exception& ex) {
+    set_error(err, ex.what());
+    return nullptr;
+  }
+}
+
 }  // namespace
 
 extern "C" {
 
+void* llm_engine_load_with_cores(const char* model_path, int dev_id, const char** err,
+                                  const int* ids, int count, int declared) {
+  return open_aux<cv84x6::Engine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* llm_engine_load(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::Engine();
-  if (!e) {
-    set_error(err, "out of memory allocating Engine");
-    return nullptr;
-  }
-  if (!e->load(model_path, dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return llm_engine_load_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void llm_engine_free(void* eng) { delete static_cast<cv84x6::Engine*>(eng); }
@@ -407,18 +418,13 @@ int llm_vision_rope(const int* ids, int n, const int* grids, int n_images,
 // errors through `err`. Neither engine has sessions or KV state -- one call is
 // one forward -- so there is no request/session split here.
 
+void* cv_embed_create_with_cores(const char* model_path, int dev_id, const char** err,
+                                 const int* ids, int count, int declared) {
+  return open_aux<cv84x6::EmbedEngine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_embed_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::EmbedEngine();
-  if (!e) {
-    set_error(err, "out of memory allocating EmbedEngine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_embed_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_embed_destroy(void* h) { delete static_cast<cv84x6::EmbedEngine*>(h); }
@@ -451,18 +457,13 @@ int cv_embed_forward(void* h, const int* ids, int n, int dim, float* out,
   return 0;
 }
 
+void* cv_rerank_create_with_cores(const char* model_path, int dev_id, const char** err,
+                                  const int* ids, int count, int declared) {
+  return open_aux<cv84x6::RerankEngine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_rerank_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::RerankEngine();
-  if (!e) {
-    set_error(err, "out of memory allocating RerankEngine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_rerank_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_rerank_destroy(void* h) { delete static_cast<cv84x6::RerankEngine*>(h); }
@@ -508,18 +509,13 @@ int cv_rerank_forward(void* h, const int* input_ids, const int* position_ids,
 // a struct would be a second definition of the same facts to keep in step
 // across the ABI.
 
+void* cv_asr_create_with_cores(const char* model_path, int dev_id, const char** err,
+                               const int* ids, int count, int declared) {
+  return open_aux<cv84x6::AsrEngine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_asr_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::AsrEngine();
-  if (!e) {
-    set_error(err, "out of memory allocating AsrEngine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_asr_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_asr_destroy(void* h) { delete static_cast<cv84x6::AsrEngine*>(h); }
@@ -604,18 +600,13 @@ void cv_asr_clear(void* h) {
 // width is -- net_engine.cpp owns that conversion -- so the Python side never
 // has to know whether a build is f16, bf16 or quantised.
 
+void* cv_net_create_with_cores(const char* model_path, int dev_id, const char** err,
+                               const int* ids, int count, int declared) {
+  return open_aux<cv84x6::NetEngine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_net_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::NetEngine();
-  if (!e) {
-    set_error(err, "out of memory allocating NetEngine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_net_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_net_destroy(void* h) { delete static_cast<cv84x6::NetEngine*>(h); }
@@ -702,18 +693,13 @@ int cv_net_run(void* h, int stage, const float* const* in, float* const* out,
 // worker -- MYS-2660 measured the prototype spending ~7 s of each element's
 // ~8 s reloading the 2.27 GB bmodel.
 
+void* cv_vl_create_with_cores(const char* model_path, int dev_id, const char** err,
+                              const int* ids, int count, int declared) {
+  return open_aux<cv84x6::VlEngine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_vl_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::VlEngine();
-  if (!e) {
-    set_error(err, "out of memory allocating VlEngine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_vl_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_vl_destroy(void* h) { delete static_cast<cv84x6::VlEngine*>(h); }
@@ -791,18 +777,13 @@ void cv_vl_timings(void* h, double* vit_ms, double* embed_ms, double* prefill_ms
 
 // -- FireRedASR2-AED (multi-bucket static Conformer + fused Transformer Decoder)
 
+void* cv_firered_asr2_create_with_cores(const char* model_path, int dev_id, const char** err,
+                                        const int* ids, int count, int declared) {
+  return open_aux<cv84x6::FireRedAsr2Engine>(model_path, dev_id, err, {ids, count, declared});
+}
+
 void* cv_firered_asr2_create(const char* model_path, int dev_id, const char** err) {
-  auto* e = new (std::nothrow) cv84x6::FireRedAsr2Engine();
-  if (!e) {
-    set_error(err, "out of memory allocating FireRedAsr2Engine");
-    return nullptr;
-  }
-  if (!e->load(model_path ? model_path : "", dev_id)) {
-    set_error(err, e->last_error());
-    delete e;
-    return nullptr;
-  }
-  return e;
+  return cv_firered_asr2_create_with_cores(model_path, dev_id, err, nullptr, 0, 0);
 }
 
 void cv_firered_asr2_destroy(void* h) {

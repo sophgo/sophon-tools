@@ -12,7 +12,7 @@ from typing import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from ..core import monitor
 from ..core.auth import COOKIE_NAME, SESSION_TTL, require_admin
@@ -88,14 +88,43 @@ def _playground_messages(body: ChatBody) -> list:
     return [ChatMessage(role="user", content=text)]
 
 
-def _playground_request(body: ChatBody, ocr_vl: bool = False) -> tuple[str, list[str]]:
+def _playground_request(body: ChatBody, ocr_vl: bool = False,
+                        qwen4: bool = False) -> tuple[str | list, list[str]]:
     """Render the console's request with the model's template: (prompt, images).
 
-    ``ocr_vl`` picks PaddleOCR-VL's template instead of Qwen's. The two are not
-    interchangeable: the OCR template is a different conversation format, and
-    rendering it with Qwen's markers would produce a prompt the model never saw.
+    ``ocr_vl`` picks PaddleOCR-VL's template instead of Qwen's. ``qwen4`` uses
+    Qwen4's segmented protocol encoder so control tokens carry
+    ``allow_special=True`` while user text stays ordinary (preventing
+    ``encode_ordinary`` from splitting ``<|im_start|>``/``<|im_end|>`` into
+    plain ASCII tokens).
     """
+    from ..schemas import ChatMessage
     from .openai_api import _ocr_vl_prompt, build_prompt
+
+    if qwen4:
+        from ..engine.qwen4.protocol import render_chat
+
+        if body.messages:
+            msgs = _playground_messages(body)
+        elif body.images:
+            parts: list[dict] = [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": img if img.startswith("data:") else f"data:image/jpeg;base64,{img}",
+                    },
+                }
+                for img in body.images
+            ]
+            if body.prompt:
+                parts.append({"type": "text", "text": body.prompt})
+            msgs = [ChatMessage(role="user", content=parts)]
+        else:
+            msgs = [ChatMessage(role="user", content=body.prompt)]
+        try:
+            return render_chat(msgs, body.enable_thinking, None)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     msgs = _playground_messages(body)
     if ocr_vl:
@@ -895,13 +924,26 @@ async def _apply_mem_limit(request: Request, info, *, limit_bytes: int | None = 
         return {"error": str(exc)}
 
 
+class LoadOptions(BaseModel):
+    core_list: list[StrictInt] | None = Field(
+        default=None, examples=[[2, 3]],
+        description="连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。",
+    )
+
+
 @router.post("/models/{model_id}/load")
-async def load_model(model_id: str, request: Request, _=Depends(require_admin)):
+async def load_model(model_id: str, request: Request, options: LoadOptions | None = None,
+                     _=Depends(require_admin)):
     app = request.app
     mgr = app.state.models
     mgr.refresh()
     try:
-        info = await mgr.load(model_id)
+        if options is not None and options.core_list is not None:
+            info = await mgr.load(model_id, core_list=options.core_list)
+        else:
+            info = await mgr.load(model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError:
         raise HTTPException(status_code=404, detail="model not found on disk")
     except ModelBusy as exc:
@@ -1474,7 +1516,7 @@ def _playground_params(body: ChatBody) -> dict:
 
 
 def _console_context(request: Request, body: ChatBody, *, req_id: str,
-                     model: str, prompt: str):
+                     model: str, prompt: str | list):
     """A record context for console traffic (admin actor, no API key).
 
     The recorded messages are the console's *input*, not the rendered prompt: a
@@ -1490,6 +1532,7 @@ def _console_context(request: Request, body: ChatBody, *, req_id: str,
     else:
         messages = [ChatMessage(role="user", content=body.prompt)]
         extra = list(body.images)
+    prompt_text = prompt if isinstance(prompt, str) else "".join(s for s, _ in prompt)
     return build_context(
         request.app.state.inference_log,
         req_id=req_id,
@@ -1499,11 +1542,11 @@ def _console_context(request: Request, body: ChatBody, *, req_id: str,
         params=_playground_params(body),
         messages=messages,
         extra_images=extra,
-        prompt=prompt,
+        prompt=prompt_text,
     )
 
 
-async def _console_stream(client, req_id: str, prompt: str, images: list[str],
+async def _console_stream(client, req_id: str, prompt: str | list, images: list[str],
                           params: dict, store, ctx) -> AsyncIterator[str]:
     """The console's SSE body for one inference.
 
@@ -1619,7 +1662,11 @@ async def playground_chat_stream(body: ChatBody, request: Request, _=Depends(req
 
     store = request.app.state.store
 
-    prompt, images = _playground_request(body, ocr_vl=info.kind == "ocr_vl")
+    prompt, images = _playground_request(
+        body,
+        ocr_vl=info.kind == "ocr_vl",
+        qwen4=getattr(info, "qwen4_volume", False),
+    )
 
     req_id = uuid.uuid4().hex
     # Created when the request is dispatched, at the instant the inference
@@ -1650,7 +1697,11 @@ async def playground_chat(body: ChatBody, request: Request, _=Depends(require_ad
     import uuid
 
     req_id = uuid.uuid4().hex
-    prompt, images = _playground_request(body, ocr_vl=info.kind == "ocr_vl")
+    prompt, images = _playground_request(
+        body,
+        ocr_vl=info.kind == "ocr_vl",
+        qwen4=getattr(info, "qwen4_volume", False),
+    )
     ctx = _console_context(request, body, req_id=req_id, model=info.model_id,
                            prompt=prompt)
     text_parts: list[str] = []

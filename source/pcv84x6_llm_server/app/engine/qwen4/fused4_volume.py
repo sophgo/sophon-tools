@@ -1,4 +1,4 @@
-"""Ctypes wrapper for the native 4-core static fused Qwen4 fast engine (cv_q4f_*)."""
+"""Ctypes wrapper for the native static fused Qwen4 fast engine (cv_q4f_*)."""
 import ctypes as C
 import logging
 from pathlib import Path
@@ -6,13 +6,16 @@ import threading
 
 import numpy as np
 
-from .layout import external_weight_files, qwen4_external_memory_plan
+from ..fused_volume import FusedVolume
+from .layout import decode_batches, external_weight_files, qwen4_external_memory_plan
 
 logger = logging.getLogger(__name__)
 
 
-class Fused4Volume:
-    def __init__(self, path, library, dev_id, config, manifest):
+class Fused4Volume(FusedVolume):
+    prefix = "cv_q4f_"
+
+    def __init__(self, path, library, dev_id, config, manifest, *, core_list=None):
         self.config = config
         self.text = config["text_config"]
         self.capacity = manifest["capacity"]
@@ -82,11 +85,12 @@ class Fused4Volume:
         self._tok1 = C.c_int32(0)
         self._patch1 = C.c_int32(-1)
         self._next1 = C.c_int(0)
-        self.handle = self.lib.cv_q4f_open(bytes(model_path), int(dev_id), self.eos_id, int(self.capacity))
+        self._open(model_path, dev_id, manifest, core_list)
         if not self.handle:
             raise RuntimeError(f"BMRuntime could not load fused4 Qwen4 model {path} on device {dev_id}")
         try:
             self.supports_batch = False
+            self.max_decode_batch = 4
             if (self.supports_multi_slot and hasattr(self.lib, "cv_q4f_supports_batch")
                     and hasattr(self.lib, "cv_q4f_step_batch")):
                 self.lib.cv_q4f_supports_batch.argtypes = [ptr]
@@ -94,6 +98,16 @@ class Fused4Volume:
                 self.lib.cv_q4f_step_batch.argtypes = [ptr, i32, i32p, i32p, i32p]
                 self.lib.cv_q4f_step_batch.restype = C.c_bool
                 self.supports_batch = bool(self.lib.cv_q4f_supports_batch(self.handle))
+                declared = max(decode_batches(manifest), default=4)
+                if self.supports_batch and declared > 4 and not hasattr(self.lib, "cv_q4f_batch_limit"):
+                    raise ValueError("Qwen4 library does not support the advertised batch width")
+                if self.supports_batch and hasattr(self.lib, "cv_q4f_batch_limit"):
+                    self.lib.cv_q4f_batch_limit.argtypes = [ptr]
+                    self.lib.cv_q4f_batch_limit.restype = i32
+                    limit = self.lib.cv_q4f_batch_limit(self.handle)
+                    if limit != declared:
+                        raise ValueError("Qwen4 batch inventory differs from the native limit")
+                    self.max_decode_batch = limit
             self.networks = {
                 self.lib.cv_q4f_net_name(self.handle, i).decode()
                 for i in range(self.lib.cv_q4f_net_count(self.handle))
@@ -259,8 +273,8 @@ class Fused4Volume:
 
     def step_batch(self, slots, tokens):
         n = len(slots)
-        if not 2 <= n <= 4 or len(tokens) != n or len(set(slots)) != n:
-            raise ValueError("Expected two to four distinct Qwen4 slots")
+        if not 2 <= n <= self.max_decode_batch or len(tokens) != n or len(set(slots)) != n:
+            raise ValueError("Expected distinct Qwen4 slots within the static batch limit")
         if any(not 0 <= t < self.vocab_size for t in tokens):
             raise ValueError("Invalid Qwen4 token")
         array = C.c_int32 * n

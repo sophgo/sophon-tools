@@ -1,40 +1,21 @@
 """Serialized service sessions backed by the compiled Qwen4 volume and BMRuntime."""
-import asyncio
-import collections
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
 import json
 import os
 from pathlib import Path
-import threading
-import time
 
 from ..base import EngineBackend, Session
+from ..fused_session import SlotSession, run_native
 from ..prefix_cache import default_max_bytes
 from .bmrt import DeviceModel
 from .fused4_volume import Fused4Volume
-from .layout import batch_networks, expected_networks, fused4_networks, tpu_networks, volume_manifest
+from .layout import (
+    batch_networks, decode_batches, expected_networks, fused4_networks, tpu_networks, volume_manifest,
+)
 from .tokenizer import encode, load_tokenizer
 from .tpu_volume import TpuSequence, TpuVolume
-
-
-async def _run(fn, *args, executor=None):
-    # The synchronous runtime still owns its buffers if the caller disconnects.
-    if executor is not None:
-        loop = asyncio.get_running_loop()
-        job = loop.run_in_executor(executor, fn, *args)
-        try:
-            return await asyncio.shield(job)
-        except asyncio.CancelledError:
-            await job
-            raise
-    job = asyncio.create_task(asyncio.to_thread(fn, *args))
-    try:
-        return await asyncio.shield(job)
-    except asyncio.CancelledError:
-        await job
-        raise
 
 
 @dataclass
@@ -53,7 +34,7 @@ class Qwen4Backend(EngineBackend):
     supports_sampling = False
     supports_vision = True
 
-    def __init__(self, model_path, model_id, lib_path=None, dev_id=0):
+    def __init__(self, model_path, model_id, lib_path=None, dev_id=0, *, core_list=None):
         model = Path(model_path)
         manifest = volume_manifest(model)
         if not manifest:
@@ -74,7 +55,7 @@ class Qwen4Backend(EngineBackend):
             Path(__file__).resolve().parents[3] / "lib/libcv84x6_llm.so")
         if self.fused4:
             self.device = None
-            self.volume = Fused4Volume(model, lib, dev_id, self.config, manifest)
+            self.volume = Fused4Volume(model, lib, dev_id, self.config, manifest, core_list=core_list)
             try:
                 names = fused4_networks(
                     self.config,
@@ -83,13 +64,18 @@ class Qwen4Backend(EngineBackend):
                     rope_layout=manifest.get("rope_layout"),
                     batched_prefill=bool(manifest.get("batched_prefill", False)),
                     shift_stage=bool(manifest.get("shift_stage", False)),
+                    qsa_select_layout=manifest.get("qsa_select_layout"),
+                    qsa_query_fused=manifest.get("qsa_query_fused") is True,
+                    qsa_window_fused=manifest.get("qsa_window_fused") is True,
+                    paired_decode_fa=manifest.get("paired_decode_fa") is True,
+                    paired_qsa_fa=manifest.get("paired_qsa_fa") is True,
                     qsa_kv_gather=bool(manifest.get("qsa_kv_gather", False)),
                     pf_row_gather=bool(manifest.get("pf_row_gather_lens")),
+                    expert_mlp_direct_views=manifest.get("expert_mlp_direct_views") is True,
                     expert_mlp_4x=bool(manifest.get("expert_mlp_4x_lens")),
                     expert_mlp_2x=("expert_mlp_2x_lens" in manifest) if manifest.get("batched_prefill") else None,
                 )
-                if manifest.get("decode_batches") == [1, 2, 4]:
-                    names.update(batch_networks())
+                names.update(batch_networks(decode_batches(manifest)))
                 if names != self.volume.networks or len(names) != manifest["network_count"]:
                     raise ValueError("Qwen4 fused4 network inventory differs from the compiled layout")
             except BaseException:
@@ -101,7 +87,9 @@ class Qwen4Backend(EngineBackend):
                 self.kv_bytes_per_token = int(getattr(self.volume, "kv_bytes_per_token", 0) or 0)
                 self.linear_state_bytes = int(getattr(self.volume, "linear_state_bytes", 0) or 0)
         else:
-            self.device = DeviceModel(model, lib, dev_id)
+            from ..cores import core_kwargs
+
+            self.device = DeviceModel(model, lib, dev_id, **core_kwargs(core_list))
             try:
                 if self.all_tpu:
                     names = tpu_networks(self.config, manifest["logits_slab"],
@@ -189,6 +177,10 @@ class Qwen4Backend(EngineBackend):
     def supports_batch(self):
         return bool(getattr(self.volume, "supports_batch", False))
 
+    @property
+    def max_decode_batch(self):
+        return getattr(self.volume, "max_decode_batch", 4)
+
     def kv_peak_rows(self, tokens):
         # The scheduler accounts for linear state separately. Include the
         # slot's dense KV + mixed history and old/new archives during growth.
@@ -207,12 +199,12 @@ class Qwen4Backend(EngineBackend):
         raise ValueError("Qwen4 context exceeds supported KV capacity")
 
     async def step_batch(self, sessions):
-        if (not self.supports_batch or not 2 <= len(sessions) <= 4
+        if (not self.supports_batch or not 2 <= len(sessions) <= self.max_decode_batch
                 or not all(s.owner is self and s.batch_ready for s in sessions)
                 or len({s._slot_id for s in sessions}) != len(sessions)):
             raise ValueError("Expected distinct, ready sessions on this Qwen4 volume")
         tokens = [s.pending for s in sessions]
-        result = await _run(self.volume.step_batch, [s._slot_id for s in sessions],
+        result = await run_native(self.volume.step_batch, [s._slot_id for s in sessions],
                             tokens, executor=self._executor)
         if len(result) != len(tokens):
             raise RuntimeError("Incomplete Qwen4 batch")
@@ -288,12 +280,12 @@ class VolumeChatSession(Session):
         self.consumed_tokens.extend(ids)
 
     async def feed_prompt(self, tokens):
-        await _run(self._append, tokens)
+        await run_native(self._append, tokens)
         self.pending = None
 
     async def step(self):
         if self.pending is not None:
-            await _run(self._append, [self.pending])
+            await run_native(self._append, [self.pending])
         if self.next_id is None:
             raise RuntimeError("Qwen4 decode requires a nonempty prompt")
         self.pending = self.next_id
@@ -404,47 +396,16 @@ class TpuChatSession(VolumeChatSession):
         await super().close()
 
 
-class Fused4ChatSession(VolumeChatSession):
+class Fused4ChatSession(SlotSession, VolumeChatSession):
+    """Use Qwen4 token decoding with the shared static slot and burst lifecycle."""
+
+    family = "Qwen4"
+    snapshot_type = TpuSnapshot
+
     def __init__(self, owner):
-        self.owner = owner
-        self._closed = False
-        self.volume = owner.volume
-        self._executor = getattr(owner, "_executor", None)
-        self._multi_slot = bool(getattr(self.volume, "supports_multi_slot", False))
-        if self._multi_slot:
-            self._slot_id = self.volume.create_session()
-        else:
-            self._slot_id = None
-            self.volume.reset()
-        self.consumed_tokens = []
-        self._token_len = 0
-        self._slot_len = 0
-        self.next_id = self.pending = None
-        # Continuous max-ahead=1 NPU decode producer: eliminates ~0.5 ms/tok
-        # cross-thread asyncio<->executor wakeup bubbles between consecutive tokens
-        # while preserving 1-step cancellation, decode_quantum fairness, and exact
-        # consumed_tokens / snapshot boundaries.
-        self._burst_lock = threading.Lock()
-        self._burst_cond = threading.Condition(self._burst_lock)
-        self._burst_ready = collections.deque()
-        self._burst_stop = False
-        self._burst_done = True
-        self._burst_fut = None
-        self._burst_event = None
+        super().__init__(owner, multi_slot=bool(getattr(owner.volume, "supports_multi_slot", False)))
 
-    @property
-    def batch_ready(self):
-        with self._burst_cond:
-            return (self._multi_slot and not self._closed and self.pending is not None
-                    and self._burst_fut is None and not self._burst_ready and self._burst_done)
-
-    @property
-    def token_len(self):
-        if self._closed:
-            return 0
-        return self._token_len
-
-    def _append(self, ids):
+    def _append_sync(self, ids):
         raw_images = getattr(ids, "images", ())
         if raw_images:
             from .tpu_volume import image_patches
@@ -460,222 +421,6 @@ class Fused4ChatSession(VolumeChatSession):
         self.consumed_tokens.extend(ids)
         self._slot_len += len(ids)
 
-    def pause_prefetch(self) -> None:
-        """Ask an active decode burst to stop cleanly after the current NPU step."""
-        with self._burst_cond:
-            self._burst_stop = True
-            self._burst_cond.notify_all()
-
-    async def _drain_inflight(self, suppress_error: bool = False):
-        self.pause_prefetch()
-        fut = self._burst_fut
-        if fut is not None:
-            self._burst_fut = None
-            try:
-                await fut
-            except BaseException:
-                if not suppress_error:
-                    raise
-        with self._burst_cond:
-            self._burst_ready.clear()
-            self._burst_done = True
-            self._burst_event = None
-
-    async def drain_prefetch(self) -> None:
-        await self._drain_inflight(suppress_error=True)
-
-    async def feed_prompt(self, tokens):
-        await self._drain_inflight()
-        await _run(self._append, tokens, executor=self._executor)
-        self._token_len = self._slot_len
-        self.pending = None
-
-    def _burst_worker(self, first_tok, max_steps, stop_ids, context_limit,
-                      gen_copy, is_looping_fn, loop, ev):
-        def _notify():
-            try:
-                loop.call_soon_threadsafe(ev.set)
-            except RuntimeError:
-                pass
-
-        cur = first_tok
-        produced = 0
-        try:
-            while produced < max_steps:
-                with self._burst_cond:
-                    if self._burst_stop or self._closed:
-                        break
-                t0 = time.monotonic()
-                self._append([cur])
-                dt = time.monotonic() - t0
-                nxt = self.next_id
-                if nxt is None:
-                    raise RuntimeError("Qwen4 decode requires a nonempty prompt")
-                produced += 1
-                will_end = (
-                    (nxt in stop_ids)
-                    or (produced >= max_steps)
-                    or (self._slot_len >= context_limit)
-                )
-                if not will_end and is_looping_fn is not None:
-                    gen_copy.append(nxt)
-                    if is_looping_fn(gen_copy):
-                        will_end = True
-                with self._burst_cond:
-                    self._burst_ready.append((nxt, dt))
-                    stop_now = will_end or self._burst_stop or self._closed
-                _notify()
-                if stop_now:
-                    break
-                cur = nxt
-                with self._burst_cond:
-                    while len(self._burst_ready) >= 2 and not self._burst_stop and not self._closed:
-                        self._burst_cond.wait()
-                    if self._burst_stop or self._closed:
-                        break
-        except BaseException as exc:
-            with self._burst_cond:
-                self._burst_ready.append((None, exc))
-            _notify()
-        finally:
-            with self._burst_cond:
-                self._burst_done = True
-            _notify()
-
-    def start_prefetch_burst(
-        self,
-        *,
-        max_steps: int,
-        stop_ids=None,
-        context_limit: int = 0,
-        generated_prefix=(),
-        is_looping_fn=None,
-    ) -> bool:
-        """Start (or keep running) a continuous max-ahead=1 decode burst on the NPU thread."""
-        if self._closed or self.pending is None or max_steps <= 0:
-            return False
-        if self._burst_fut is not None:
-            if not self._burst_fut.done():
-                return True
-            self._burst_fut = None
-        with self._burst_cond:
-            if self._burst_ready:
-                return True
-            self._burst_stop = False
-            self._burst_done = False
-        first_tok = self.pending
-        stops = self.owner.stops if stop_ids is None else stop_ids
-        ctx_lim = (self.volume.capacity - 1) if context_limit <= 0 else context_limit
-        gen_copy = list(generated_prefix) if is_looping_fn is not None else []
-        loop = asyncio.get_running_loop()
-        ev = asyncio.Event()
-        self._burst_event = ev
-        if self._executor is not None:
-            self._burst_fut = loop.run_in_executor(
-                self._executor,
-                self._burst_worker,
-                first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
-            )
-        else:
-            self._burst_fut = asyncio.create_task(
-                asyncio.to_thread(
-                    self._burst_worker,
-                    first_tok, max_steps, stops, ctx_lim, gen_copy, is_looping_fn, loop, ev,
-                )
-            )
-        return True
-
     def prefetch_next(self) -> bool:
         """Start computing the next single token on the NPU thread while the current token streams."""
         return self.start_prefetch_burst(max_steps=1)
-
-    async def step_timed(self):
-        """Return ``(token, step_dt_s, was_cached_first)`` measuring full NPU step time."""
-        while self._burst_fut is not None or self._burst_ready:
-            with self._burst_cond:
-                if self._burst_ready:
-                    tok, payload = self._burst_ready.popleft()
-                    self._burst_cond.notify_all()
-                    has_item = True
-                    done_now = False
-                elif self._burst_done:
-                    has_item = False
-                    done_now = True
-                else:
-                    has_item = False
-                    done_now = False
-                    ev = self._burst_event
-                    if ev is not None:
-                        ev.clear()
-            if has_item:
-                if tok is None:
-                    await self._drain_inflight(suppress_error=True)
-                    raise payload
-                self._token_len += 1
-                self.pending = tok
-                return tok, payload, False
-            if done_now:
-                fut = self._burst_fut
-                self._burst_fut = None
-                if fut is not None:
-                    try:
-                        await fut
-                    except BaseException:
-                        pass
-                break
-            try:
-                await ev.wait()
-            except asyncio.CancelledError:
-                await self._drain_inflight(suppress_error=True)
-                raise
-        if self.pending is not None:
-            t0 = time.monotonic()
-            await _run(self._append, [self.pending], executor=self._executor)
-            dt = time.monotonic() - t0
-            if self.next_id is None:
-                raise RuntimeError("Qwen4 decode requires a nonempty prompt")
-            self._token_len = self._slot_len
-            self.pending = self.next_id
-            return self.next_id, dt, False
-        if self.next_id is None:
-            raise RuntimeError("Qwen4 decode requires a nonempty prompt")
-        self.pending = self.next_id
-        return self.next_id, 0.0, True
-
-    async def step(self):
-        tok, _, _ = await self.step_timed()
-        return tok
-
-    async def snapshot(self, token_len):
-        await self._drain_inflight()
-        self._token_len = self._slot_len
-        if self.next_id is None or token_len != self._slot_len:
-            raise ValueError("Qwen4 snapshots require the exact consumed prefix")
-        if self._multi_slot:
-            blob, size = await _run(self.volume.snapshot_slot, self._slot_id,
-                                    self.owner.host_cache_cap, executor=self._executor)
-        else:
-            blob, size = self.volume.snapshot(self.owner.host_cache_cap)
-        return TpuSnapshot(tuple(self.consumed_tokens), self.next_id, blob, size)
-
-    async def restore(self, snap):
-        await self._drain_inflight()
-        if self._multi_slot:
-            await _run(self.volume.restore_slot, self._slot_id, snap.state, executor=self._executor)
-        else:
-            self.volume.restore(snap.state)
-        self.consumed_tokens = list(snap.tokens)
-        self._slot_len = len(snap.tokens)
-        self._token_len = len(snap.tokens)
-        self.next_id, self.pending = snap.next_id, None
-
-    async def close(self):
-        if self._closed:
-            return
-        await self._drain_inflight(suppress_error=True)
-        self._closed = True
-        self._token_len = 0
-        if self._multi_slot:
-            self.volume.destroy_session(self._slot_id)
-        else:
-            await super().close()

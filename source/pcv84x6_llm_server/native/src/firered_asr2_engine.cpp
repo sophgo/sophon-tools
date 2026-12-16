@@ -1,7 +1,8 @@
-// Native CV84X6 FireRedASR2-AED engine (multi-bucket static 4-core Conformer
-// Encoder + one-shot Cross-KV + fused static 4-core Transformer Decoder + ION
+// Native CV84X6 FireRedASR2-AED engine (multi-bucket static Conformer
+// Encoder + one-shot Cross-KV + fused static Transformer Decoder + ION
 // mmap zero-copy I/O).
 
+#include "cv84x6_device.h"
 #include "firered_asr2_engine.h"
 
 #include "aux_common.h"
@@ -147,22 +148,6 @@ inline long long shape_elements(const bm_shape_t& s) {
   return n;
 }
 
-// Process-lifetime bm_handle_t cache per dev_id (matches qwen4_fast_engine.cpp):
-// libbmrt's MemoryManager::Instance(bm_handle_t) permanently caches the first
-// handle passed to bmrt_create() via std::call_once; keeping the handle alive
-// avoids UAF on repeated load/destroy cycles within the same process.
-bm_handle_t acquire_shared_bm_handle(int dev_id) {
-  static std::mutex mu;
-  static std::unordered_map<int, bm_handle_t> handles;
-  std::lock_guard<std::mutex> lk(mu);
-  auto it = handles.find(dev_id);
-  if (it != handles.end() && it->second != nullptr) return it->second;
-  bm_handle_t h = nullptr;
-  if (bm_dev_request(&h, dev_id) != BM_SUCCESS || !h) return nullptr;
-  handles[dev_id] = h;
-  return h;
-}
-
 struct DevBuf {
   bm_device_mem_t mem{};
   void* vaddr = nullptr;
@@ -182,6 +167,7 @@ struct StageInfo {
 }  // namespace
 
 struct FireRedAsr2Engine::Impl {
+  LaunchPlan plan_;
   bm_handle_t dev = nullptr;
   void* bmrt = nullptr;
   std::mutex mu;
@@ -367,7 +353,7 @@ struct FireRedAsr2Engine::Impl {
     if (bm_memset_device_ext(dev, &aux::kZero, 1, b.mem) != BM_SUCCESS) {
       return fail("bm_memset_device_ext failed");
     }
-    if (bm_thread_sync(dev) != BM_SUCCESS) {
+    if (plan_.sync(dev) != BM_SUCCESS) {
       hw_fault = true;
       return fail("bm_thread_sync failed after zero_buf");
     }
@@ -467,12 +453,12 @@ struct FireRedAsr2Engine::Impl {
   }
 
   bool launch_and_sync(const bm_net_info_t* net, const bm_tensor_t* ins, bm_tensor_t* outs) {
-    if (!bmrt_launch_tensor_ex(bmrt, net->name, ins, net->input_num, outs, net->output_num,
+    if (!plan_.launch(bmrt, net->name, ins, net->input_num, outs, net->output_num,
                                /*user_mem=*/true, /*user_stmode=*/true)) {
       hw_fault = true;
       return fail(std::string("bmrt_launch_tensor_ex failed for ") + net->name);
     }
-    if (bm_thread_sync(dev) != BM_SUCCESS) {
+    if (plan_.sync(dev) != BM_SUCCESS) {
       hw_fault = true;
       return fail(std::string("bm_thread_sync failed after ") + net->name);
     }
@@ -480,7 +466,7 @@ struct FireRedAsr2Engine::Impl {
   }
 
   bool launch_no_sync(const bm_net_info_t* net, const bm_tensor_t* ins, bm_tensor_t* outs) {
-    if (!bmrt_launch_tensor_ex(bmrt, net->name, ins, net->input_num, outs, net->output_num,
+    if (!plan_.launch(bmrt, net->name, ins, net->input_num, outs, net->output_num,
                                /*user_mem=*/true, /*user_stmode=*/true)) {
       hw_fault = true;
       return fail(std::string("bmrt_launch_tensor_ex failed for ") + net->name);
@@ -489,7 +475,7 @@ struct FireRedAsr2Engine::Impl {
   }
 
   bool sync_dev(const char* where) {
-    if (bm_thread_sync(dev) != BM_SUCCESS) {
+    if (plan_.sync(dev) != BM_SUCCESS) {
       hw_fault = true;
       return fail(std::string("bm_thread_sync failed at ") + where);
     }
@@ -935,13 +921,18 @@ void FireRedAsr2Engine::close() {
 }
 
 bool FireRedAsr2Engine::load(const std::string& model_path, int dev_id) {
+  return load_with_cores(model_path, dev_id, {});
+}
+
+bool FireRedAsr2Engine::load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores) {
   Impl& e = *impl_;
   std::lock_guard<std::mutex> lk(e.mu);
   e.release();
   e.hw_fault = false;
 
   if (model_path.empty()) return e.fail("empty model_path");
-  e.dev = acquire_shared_bm_handle(dev_id);
+  if (!e.plan_.configure(cores)) return e.fail("invalid FireRed core_list");
+  e.dev = resident_handle(dev_id, e.plan_);
   if (!e.dev) return e.fail("bm_dev_request failed on device " + std::to_string(dev_id));
 
   e.bmrt = bmrt_create(e.dev);
@@ -953,6 +944,11 @@ bool FireRedAsr2Engine::load(const std::string& model_path, int dev_id) {
   if (!bmrt_load_bmodel(e.bmrt, model_path.c_str())) {
     e.release();
     return e.fail("bmrt_load_bmodel failed: " + model_path);
+  }
+
+  if (!e.plan_.inspect(e.bmrt)) {
+    e.release();
+    return e.fail("inconsistent FireRed core count");
   }
 
   // Discover encoder (single "encoder" or segmented "encoder_0", "encoder_1", ...),
@@ -1262,7 +1258,7 @@ bool FireRedAsr2Engine::transcribe(const float* feats, int n_frames, int feat_di
     cpu_dsb_sy();
   }
 
-  // 3. Run static 4-core Conformer Encoder (single or chained multi-segment)
+  // 3. Run static Conformer Encoder (single or chained multi-segment)
   const double t_enc0 = now_ms();
   const size_t pos_bytes =
       static_cast<size_t>(st.pos_len) * static_cast<size_t>(e.d_model) * dtype_bytes(e.enc_pos_dt);

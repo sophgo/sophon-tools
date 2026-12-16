@@ -214,6 +214,7 @@ def _run_direct_eval(args: argparse.Namespace) -> dict:
     repo_root = Path(args.repo_root).resolve()
     sys.path.insert(0, str(repo_root))
 
+    from app.engine.cores import parse_core_list
     from app.engine.firered_asr2 import FireRedAsr2NativeEngine, resolve_firered_assets
     from app.engine.firered_asr2_fe import (
         KaldiCmvn,
@@ -235,7 +236,10 @@ def _run_direct_eval(args: argparse.Namespace) -> dict:
     print(f"[eval] ION before load: used={ion_before.get('used_bytes')} free={ion_before.get('free_bytes')}", flush=True)
 
     t_load0 = time.perf_counter()
-    engine = FireRedAsr2NativeEngine(str(model_path), str(Path(args.lib_path).resolve()), dev_id=args.dev_id)
+    engine = FireRedAsr2NativeEngine(
+        str(model_path), str(Path(args.lib_path).resolve()), dev_id=args.dev_id,
+        core_list=parse_core_list(args.core_list) if args.core_list is not None else None,
+    )
     load_ms = (time.perf_counter() - t_load0) * 1000.0
     ion_loaded = read_ion_npu_stats(sudo_pw)
     print(
@@ -251,7 +255,7 @@ def _run_direct_eval(args: argparse.Namespace) -> dict:
     ion_peak_used = ion_loaded.get("used_bytes", 0)
     per_beam_results: dict[str, dict] = {}
 
-    def infer_wav(wav_path: Path, beam_size: int) -> dict:
+    def infer_wav(engine, wav_path: Path, beam_size: int) -> dict:
         nonlocal ion_peak_used
         waveform, sr, dur = _load_wav_float32(wav_path)
         t_all0 = time.perf_counter()
@@ -329,7 +333,7 @@ def _run_direct_eval(args: argparse.Namespace) -> dict:
     if ref_data["items"]:
         first_wav = audio_root / ref_data["items"][0]["rel_path"]
         if first_wav.is_file():
-            infer_wav(first_wav, beams[0])
+            infer_wav(engine, first_wav, beams[0])
 
     for beam in beams:
         if beam > 1 and not engine.has_logits:
@@ -349,7 +353,7 @@ def _run_direct_eval(args: argparse.Namespace) -> dict:
                 continue
 
             repeats = args.bench_repeats if item["category"] == "bench_durations" else 1
-            runs = [infer_wav(wav_path, beam) for _ in range(repeats)]
+            runs = [infer_wav(engine, wav_path, beam) for _ in range(repeats)]
             best = runs[0]
             # Use median timings across repeated runs for benchmark clips
             if repeats > 1:
@@ -790,6 +794,7 @@ def main() -> int:
     p_dir.add_argument("--ref-json", required=True)
     p_dir.add_argument("--audio-root", required=True)
     p_dir.add_argument("--dev-id", type=int, default=0)
+    p_dir.add_argument("--core-list", "--core_list")
     p_dir.add_argument("--beams", default="1,3")
     p_dir.add_argument("--max-seg-s", type=float, default=30.0)
     p_dir.add_argument("--bench-repeats", type=int, default=3)

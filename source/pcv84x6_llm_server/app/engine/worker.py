@@ -60,6 +60,7 @@ import sys
 
 from .aux_backend import AuxBusy, AuxRequestError
 from .base import GenerateParams
+from .cores import CoreList, core_kwargs, parse_core_list
 from ..core.models import KINDS, is_firered_asr2, is_vl_embedding
 from .kv_pool import UNBOUNDED
 from .mock import MockBackend
@@ -90,6 +91,7 @@ def build_backend(
     snapshot_location: str = "device",
     tokenizer_path: str | None = None, lib_path: str | None = None,
     model_kind: str = "chat", max_queue: int = 16,
+    core_list: CoreList = None,
 ):
     """The backend for one worker.
 
@@ -98,10 +100,13 @@ def build_backend(
     embedding model can run on the mock engine on a laptop or the native one on
     the board, and the worker wires the same ops either way.
     """
+    core_args = core_kwargs(core_list)
+    if core_args and kind != "native":
+        raise ValueError("core_list requires the native backend")
     if model_kind in AUX_KINDS:
         return _build_aux_backend(kind, model_kind, model_id, model_path,
                                   config_path, dev_id, lib_path, max_queue,
-                                  context_length)
+                                  context_length, **core_args)
     if kind == "mock":
         from pathlib import Path
 
@@ -137,57 +142,45 @@ def build_backend(
                 model_id,
                 lib_path=lib_path,
                 dev_id=dev_id,
+                **core_args,
             )
-        from .minicpmv47.layout import volume_manifest as minicpmv47_manifest
-        if minicpmv47_manifest(model_path):
-            from .minicpmv47.backend import MiniCPMV47Backend
-            return MiniCPMV47Backend(model_path, model_id, lib_path, dev_id)
-        from .qwen4.layout import volume_manifest
-        if volume_manifest(model_path):
-            # Only this worker imports the optional ARM64 CPU runtime.
-            import sys
-            from pathlib import Path
-            companion = Path(__file__).resolve().parents[2] / "qwen4-runtime"
-            if companion.is_dir() and str(companion) not in sys.path:
-                sys.path.insert(0, str(companion))
-            from .qwen4.backend import Qwen4Backend
-            return Qwen4Backend(model_path, model_id, lib_path, dev_id)
-        from .qwen38.layout import volume_manifest as qwen38_volume_manifest
-        if qwen38_volume_manifest(model_path):
-            from .qwen38.backend import Qwen38Backend
-            return Qwen38Backend(
-                model_path,
-                model_id,
-                tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
-                lib_path=lib_path,
-                dev_id=dev_id,
-            )
-        from .qwen35.layout import volume_manifest as qwen35_volume_manifest
-        if qwen35_volume_manifest(model_path):
-            from .qwen35.backend import Qwen35Backend
-            return Qwen35Backend(
-                model_path,
-                model_id,
-                tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
-                lib_path=lib_path,
-                dev_id=dev_id,
-            )
-        from .qwen36.layout import volume_manifest as qwen36_volume_manifest
-        if qwen36_volume_manifest(model_path):
-            from .qwen36.backend import Qwen36MoeBackend
-            return Qwen36MoeBackend(
-                model_path,
-                model_id,
-                tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
-                lib_path=lib_path,
-                dev_id=dev_id,
-            )
+        from .volumes import family_for
+
+        family = family_for(model_path)
+        if family:
+            from importlib import import_module
+
+            module = import_module(f".{family}.layout", __package__)
+            manifest = module.volume_manifest(model_path)
+            if not manifest:
+                raise ValueError(f"Invalid {family} model volume")
+            if family == "qwen4":
+                # Only this worker imports the optional ARM64 CPU runtime.
+                import sys
+                from pathlib import Path
+
+                companion = Path(__file__).resolve().parents[2] / "qwen4-runtime"
+                if companion.is_dir() and str(companion) not in sys.path:
+                    sys.path.insert(0, str(companion))
+            module = import_module(f".{family}.backend", __package__)
+            engine = getattr(module, {
+                "qwen35": "Qwen35Backend",
+                "qwen36": "Qwen36MoeBackend",
+                "qwen38": "Qwen38Backend",
+                "qwen4": "Qwen4Backend",
+                "minicpmv47": "MiniCPMV47Backend",
+            }[family])
+            if family in ("minicpmv47", "qwen4"):
+                return engine(model_path, model_id, lib_path, dev_id, **core_args)
+            tokenizer = tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json")
+            return engine(model_path, model_id, tokenizer, lib_path=lib_path, dev_id=dev_id, **core_args)
         return NativeBackend(
             model_path,
             tokenizer_path or (config_path.rstrip("/") + "/tokenizer.json"),
             model_id,
             lib_path=lib_path,
             dev_id=dev_id,
+            **core_args,
             # The constructor's store budget is only what ``PrefixCache`` adopts
             # before the worker has a runtime budget; ``UNBOUNDED`` leaves the
             # deciding to ``configure``, which sets the real ceiling (MYS-2785).
@@ -223,7 +216,7 @@ def _seq_len_of(model_path: str | None) -> int:
 def _build_aux_backend(kind: str, model_kind: str, model_id: str,
                        model_path: str, config_path: str, dev_id: int,
                        lib_path: str | None, max_queue: int,
-                       context_length: int):
+                       context_length: int, *, core_list: CoreList = None):
     """Embedding / rerank / ASR / OCR backends, mock or native."""
     from pathlib import Path
 
@@ -279,6 +272,8 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
     if kind == "native":
         from .aux_backend import AsrBackend, AuxEmbedBackend, AuxRerankBackend
 
+        core_args = core_kwargs(core_list)
+
         if model_kind == "decisions":
             # Valen-Decision (MYS-3181): a real NPU forward, but no decoder and
             # no KV between requests, so it lives with the auxiliary engines
@@ -286,29 +281,29 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
             from .valen import ValenBackend
 
             return ValenBackend(model_path, config_path, model_id, lib_path=lib_path,
-                                dev_id=dev_id, max_queue=max_queue)
+                                dev_id=dev_id, max_queue=max_queue, **core_args)
         if model_kind == "asr":
             if is_firered_asr2(model_path) or is_firered_asr2(model_id):
                 from .firered_asr2 import FireRedAsr2Backend
 
                 return FireRedAsr2Backend(model_path, config_path, model_id,
                                           lib_path=lib_path, dev_id=dev_id,
-                                          max_queue=max_queue)
+                                          max_queue=max_queue, **core_args)
             return AsrBackend(model_path, config_path, model_id, lib_path=lib_path,
-                              dev_id=dev_id, max_queue=max_queue)
+                              dev_id=dev_id, max_queue=max_queue, **core_args)
         if model_kind == "ocr":
             from .ocr_ppocr import OcrBackend
 
             return OcrBackend(model_path, config_path, model_id, lib_path=lib_path,
-                              dev_id=dev_id, max_queue=max_queue)
+                              dev_id=dev_id, max_queue=max_queue, **core_args)
         if model_kind == "embedding" and is_vl_embedding(model_path):
             from .vl_embed import VlEmbedBackend
 
             return VlEmbedBackend(model_path, config_path, model_id, lib_path=lib_path,
-                                  dev_id=dev_id, max_queue=max_queue)
+                                  dev_id=dev_id, max_queue=max_queue, **core_args)
         cls = AuxEmbedBackend if model_kind == "embedding" else AuxRerankBackend
         return cls(model_path, config_path, model_id, lib_path=lib_path,
-                   dev_id=dev_id, max_queue=max_queue)
+                   dev_id=dev_id, max_queue=max_queue, **core_args)
     raise SystemExit(
         f"backend {kind!r} cannot serve a {model_kind} model "
         "(only mock and native implement the auxiliary engines)")
@@ -1240,7 +1235,9 @@ def _aux_runtime_bytes(backend) -> int:
 def _concurrency_limit(backend) -> int:
     if getattr(backend, "serial_only", False):
         return 1
-    return 4 if getattr(backend, "supports_batch", False) else MAX_CONCURRENCY
+    if getattr(backend, "supports_batch", False):
+        return getattr(backend, "max_decode_batch", 4)
+    return MAX_CONCURRENCY
 
 
 def npu_cache_cap(backend, max_concurrent: int) -> int | None:
@@ -1522,6 +1519,7 @@ async def amain(args) -> int:
         lib_path=getattr(args, "native_lib", None),
         model_kind=getattr(args, "kind", "chat"),
         max_queue=args.max_queue,
+        core_list=getattr(args, "core_list", None),
     )
 
     if getattr(args, "kind", "chat") in AUX_KINDS:
@@ -1649,6 +1647,7 @@ def main() -> int:
     p.add_argument("--model-path", default="")
     p.add_argument("--config-path", default="")
     p.add_argument("--dev-id", type=int, default=0)
+    p.add_argument("--core-list", "--core_list", type=parse_core_list, default=None)
     p.add_argument("--max-concurrent", type=int, default=MAX_CONCURRENCY)
     p.add_argument("--max-queue", type=int, default=16)
     p.add_argument("--exact-tail", type=int, default=64,

@@ -34,6 +34,7 @@
 #include "bmruntime_interface.h"
 #include "bmlib_runtime.h"
 #include "llm_engine.h"
+#include "cv84x6_device.h"
 
 #include <algorithm>
 #include <chrono>
@@ -188,6 +189,7 @@ cmd_trace_t& cmd_trace() {
 
 // ---------------------------------------------------------------------------
 struct Engine::Impl {
+  LaunchPlan plan_;
   bm_handle_t handle = nullptr;
   void* bmrt = nullptr;
   std::mutex mu;  // one NPU: every graph launch and state swap is serialised
@@ -440,7 +442,7 @@ struct Engine::Impl {
     cmd_trace().line("see", "launch %s core=%d in=%d out=%d wait=%d",
                      net->name, net->core_num, static_cast<int>(in.size()),
                      static_cast<int>(out.size()), wait ? 1 : 0);
-    const int rc = bmrt_launch_tensor_ex(bmrt, net->name, in.data(),
+    const int rc = plan_.launch(bmrt, net->name, in.data(),
                                          static_cast<int>(in.size()), out.data(),
                                          static_cast<int>(out.size()), true, true);
     cmd_trace().line("done", "launch %s rc=%d", net->name, rc);
@@ -470,7 +472,7 @@ struct Engine::Impl {
   // a `see sync` with no `done sync` is the hang itself.
   bool sync_launches() {
     cmd_trace().line("see", "sync");
-    const int rc = bm_thread_sync(handle);
+    const int rc = plan_.sync(handle);
     cmd_trace().line("done", "sync rc=%d", rc);
     if (rc != BM_SUCCESS) return fault_out("NPU fault: sync timed out; reboot the board");
     return true;
@@ -786,22 +788,27 @@ Engine::~Engine() {
   }
   for (auto& m : impl_->owned) bm_free_device(impl_->handle, m);
   if (impl_->bmrt) bmrt_destroy(impl_->bmrt);
-  if (impl_->handle) bm_dev_free(impl_->handle);
   delete impl_;
 }
 
 bool Engine::load(const std::string& model_path, int dev_id) {
+  return load_with_cores(model_path, dev_id, {});
+}
+
+bool Engine::load_with_cores(const std::string& model_path, int dev_id, CoreOptions cores) {
   Impl* e = impl_;
-  if (bm_dev_request(&e->handle, dev_id) != BM_SUCCESS) {
-    return e->fail("bm_dev_request failed");
-  }
+  e->handle = cv84x6::open_device(dev_id, e->plan_, cores);
+  if (!e->handle)
+    return e->fail("cannot open device with requested core_list");
   e->bmrt = bmrt_create(e->handle);
   if (!e->bmrt) return e->fail("bmrt_create failed");
   bmrt_set_flags(e->bmrt, BM_RUNTIME_SHARE_MEM);
   if (!bmrt_load_bmodel(e->bmrt, model_path.c_str())) {
     return e->fail("bmrt_load_bmodel failed (wrong chip or corrupt file?)");
   }
-  bm_thread_sync(e->handle);
+  if (!e->plan_.inspect(e->bmrt, cv84x6::LaunchPlan::Legacy::Vision))
+    return e->fail("inconsistent BModel core count");
+  e->plan_.sync(e->handle);
 
   // Network discovery. bmrt_get_network_names' array is NOT NULL-terminated.
   const int num_nets = bmrt_get_network_number(e->bmrt);

@@ -1213,7 +1213,7 @@ def test_v0674_lossless_catalog_contracts():
         "/valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel"
     )
     assert catalog_entry("qwen3-asr-0.6b")["md5"] == "f1c6e340d8b519fbc37e5036630600cb"
-    assert catalog_entry("qwen3-asr-1.7b")["md5"] == "18e0596677b1bf4373809c0cf5b4c870"
+    assert catalog_entry("qwen3-asr-1.7b")["md5"] == "95c3aaf3d14935d583500908f8eda5a1"
     assert len(CATALOG) == 18
 
 

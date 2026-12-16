@@ -33,6 +33,7 @@ from typing import AsyncIterator, Sequence
 
 from .aux_native import AsrEngine, EmbedEngine, RerankEngine
 from .aux_tok import AuxTokenizer
+from .cores import CoreList, core_kwargs
 
 
 class AuxBusy(RuntimeError):
@@ -186,12 +187,13 @@ class AuxEmbedBackend:
 
     def __init__(self, model_path: str, config_dir: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 max_queue: int = 16) -> None:
+                 max_queue: int = 16, *, core_list: CoreList = None) -> None:
         self._model_id = model_id
         from .embed_fused import BatchEngine, has_graph
 
         engine = BatchEngine if has_graph(model_path, "embed_tokens") else EmbedEngine
-        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id)
+        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id,
+                              **core_kwargs(core_list))
         try:
             self._tok = AuxTokenizer(config_dir, self._engine.seq_len)
         except BaseException:
@@ -255,13 +257,14 @@ class AuxRerankBackend:
 
     def __init__(self, model_path: str, config_dir: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 max_queue: int = 16) -> None:
+                 max_queue: int = 16, *, core_list: CoreList = None) -> None:
         self._model_id = model_id
         from .embed_fused import has_graph
         from .rerank_qwen3 import PairTokenizer, QwenReranker
         fused = has_graph(model_path, "rerank_b1_0")
         engine = QwenReranker if fused else RerankEngine
-        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id)
+        self._engine = engine(model_path, lib_path or _default_lib_path(), dev_id,
+                              **core_kwargs(core_list))
         try:
             self._tok = (PairTokenizer(config_dir) if fused
                          else AuxTokenizer(config_dir, self._engine.seq_len))
@@ -512,7 +515,7 @@ class AsrBackend(AsrStreaming):
 
     def __init__(self, model_path: str, config_dir: str, model_id: str,
                  lib_path: str | None = None, dev_id: int = 0,
-                 max_queue: int = 16) -> None:
+                 max_queue: int = 16, *, core_list: CoreList = None) -> None:
         from .asr_prompt import AsrTokenizer
 
         self._model_id = model_id
@@ -522,6 +525,7 @@ class AsrBackend(AsrStreaming):
             model_path, lib_path or _default_lib_path(), dev_id,
             vocab_size=self._tok.tokenizer.get_vocab_size(),
             im_end_id=self._tok.im_end,
+            **core_kwargs(core_list),
         )
         try:
             self._gate = _Serialised(max_queue)

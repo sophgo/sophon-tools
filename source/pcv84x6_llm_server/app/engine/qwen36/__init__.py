@@ -1,4 +1,4 @@
-"""Qwen3.6-35B-A3B 128K 4-core static fused MoE + Vision backend."""
+"""Qwen3.6-35B-A3B 128K static fused MoE + Vision backend."""
 
 from .backend import Qwen36MoeBackend, Qwen36MoeChatSession, Qwen36MoeSnapshot
 from .layout import (

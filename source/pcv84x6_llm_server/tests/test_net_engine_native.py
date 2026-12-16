@@ -13,6 +13,7 @@ still runs the other 1600 tests.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -32,7 +33,8 @@ HEADER_CANDIDATES = (
 
 
 def _libsophon_include() -> Path | None:
-    for candidate in HEADER_CANDIDATES:
+    configured = os.environ.get("LIBSOPHON_INCLUDE")
+    for candidate in ([configured] if configured else []) + list(HEADER_CANDIDATES):
         path = Path(candidate)
         if (path / "bmruntime_interface.h").exists():
             return path

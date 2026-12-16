@@ -2,6 +2,8 @@
 // are placeholders in this mode. Supply independent, fully initialized I/O.
 #pragma once
 
+#include "cv84x6_launch.h"
+
 #include "aux_common.h"
 
 #include <algorithm>
@@ -25,28 +27,6 @@ inline void require(bool ok, const char* why) {
 
 inline void device(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);
-}
-
-// libsophon 0.4.16 caches the first borrowed handle for each device in
-// MemoryManager::Instance(handle). Freeing it at model unload causes a
-// use-after-free in CoeffMemory::Register on a later load in this worker.
-// Only the handle lives as long as the process. BMRT and all device buffers
-// are still destroyed with the corresponding model.
-inline bm_handle_t worker_handle(int id) {
-  struct Owner {
-    bm_handle_t h = nullptr;
-    ~Owner() { if (h) bm_dev_free(h); }
-  };
-  static std::mutex mutex;
-  static std::map<int, Owner> owners;
-  std::lock_guard<std::mutex> guard(mutex);
-  auto it = owners.find(id);
-  if (it != owners.end()) return it->second.h;
-  bm_handle_t& h = owners[id].h;
-  if (bm_dev_request(&h, id) == BM_SUCCESS) return h;
-  h = nullptr;
-  owners.erase(id);
-  return nullptr;
 }
 
 struct Table {
@@ -96,17 +76,22 @@ struct Graph {
   const bm_net_info_t* net;
   int stage;
 
-  void run(bm_handle_t h, void* rt, std::initializer_list<bm_device_mem_t> inputs,
-           bm_device_mem_t output) const {
+  void launch_async(const LaunchPlan& plan_, void* rt, std::initializer_list<bm_device_mem_t> inputs,
+                    bm_device_mem_t output) const {
     const auto& st = net->stages[stage];
     bm_tensor_t in[10]{}, out{};
     require(int(inputs.size()) == net->input_num && inputs.size() <= 10, "bad graph arity");
     for (int i = 0; i < net->input_num; ++i)
       bmrt_tensor_with_device(&in[i], inputs.begin()[i], net->input_dtypes[i], st.input_shapes[i]);
     bmrt_tensor_with_device(&out, output, net->output_dtypes[0], st.output_shapes[0]);
-    device(bmrt_launch_tensor_ex(rt, net->name, in, net->input_num, &out, 1, true, false),
+    device(plan_.launch(rt, net->name, in, net->input_num, &out, 1, true, false),
            "retrieval graph launch failed");
-    device(bm_thread_sync(h) == BM_SUCCESS, "retrieval graph sync failed");
+  }
+
+  void run(const LaunchPlan& plan_, bm_handle_t h, void* rt, std::initializer_list<bm_device_mem_t> inputs,
+           bm_device_mem_t output) const {
+    launch_async(plan_, rt, inputs, output);
+    device(plan_.sync(h) == BM_SUCCESS, "retrieval graph sync failed");
   }
 };
 
@@ -242,6 +227,65 @@ inline std::vector<Batch> plan(const int* lengths, int count) {
       int b = n > 512 ? 1 : rows.end()-it >= 8 ? 8 : rows.end()-it >= 4 ? 4 : 1;
       result.push_back({n, {it, it+b}});
       it += b;
+    }
+  }
+  return result;
+}
+
+struct PaddedBatch {
+  int capacity;
+  int length;
+  std::vector<int> rows;
+  std::vector<int32_t> last(const int* sizes) const {
+    std::vector<int32_t> result(capacity, 0);
+    for (int i = 0; i < int(rows.size()); ++i) result[i] = i*length + sizes[rows[i]] - 1;
+    for (int i = int(rows.size()); i < capacity; ++i) result[i] = i*length;
+    return result;
+  }
+};
+
+// Cost-optimal DP batch planner for Qwen3-Reranker-0.6B with padded tail packing.
+// Measured EVB per-group costs (ms, 4 groups total):
+//   n=128: b1=4.68, b4=11.83, b8=17.68 -> b=3->4, b=5..8->8
+//   n=256: b1=7.41, b4=19.01, b8=37.52 -> b=3->4, b=5..7->4+... (b8 ~= 2*b4)
+//   n=512: b1=13.08, b4=40.15, b8=97.70 -> NEVER pick b8 (2*b4=80.3 < 97.7)!
+inline std::vector<PaddedBatch> plan_padded(const int* lengths, int count) {
+  require(lengths && count > 0 && count <= 256, "invalid rerank count");
+  std::map<int, std::vector<int>> buckets;
+  for (int i = 0; i < count; ++i) buckets[bucket(lengths[i], 128, 4096)].push_back(i);
+  auto stage_cost = [](int n, int cap) -> double {
+    if (n == 128) return cap == 1 ? 4.68 : cap == 4 ? 11.83 : 17.68;
+    if (n == 256) return cap == 1 ? 7.41 : cap == 4 ? 19.01 : 37.52;
+    if (n == 512) return cap == 1 ? 13.08 : cap == 4 ? 40.15 : 97.70;
+    return 1000.0;
+  };
+  std::vector<PaddedBatch> result;
+  for (const auto& [n, rows] : buckets) {
+    if (n > 512) {
+      for (int idx : rows) result.push_back({1, n, {idx}});
+      continue;
+    }
+    const int m = static_cast<int>(rows.size());
+    std::vector<double> dp(m + 1, 1e18);
+    std::vector<int> prev(m + 1, -1), choice(m + 1, 1);
+    dp[0] = 0.0;
+    for (int i = 0; i < m; ++i) {
+      for (int cap : {1, 4, 8}) {
+        const int take = std::min(cap, m - i);
+        const double cand = dp[i] + stage_cost(n, cap);
+        if (cand + 1e-9 < dp[i + take]) {
+          dp[i + take] = cand;
+          prev[i + take] = i;
+          choice[i + take] = cap;
+        }
+      }
+    }
+    std::vector<std::pair<int, int>> segs;
+    for (int cur = m; cur > 0; cur = prev[cur]) segs.push_back({prev[cur], choice[cur]});
+    std::reverse(segs.begin(), segs.end());
+    for (auto [start, cap] : segs) {
+      const int take = std::min(cap, m - start);
+      result.push_back({cap, n, {rows.begin() + start, rows.begin() + start + take}});
     }
   }
   return result;

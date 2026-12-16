@@ -5,6 +5,7 @@
 #include <memory>
 #include <vector>
 
+namespace cv84x6 { class LaunchPlan; }
 namespace cv84x6::aux {
 
 struct Batch {
@@ -20,6 +21,7 @@ int rope_axis(int bin);
 class FusedEmbed {
  public:
   FusedEmbed(bm_handle_t handle, void* bmrt);
+  FusedEmbed(bm_handle_t handle, void* bmrt, const LaunchPlan& plan);
   ~FusedEmbed();
   void forward(const int32_t* const* tokens, const int* lengths,
                int count, int dimensions, float* output);

@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from app.core.models import discover_models
+import pytest
+
+from app.core.models import ModelManager, discover_models
 from app.engine.base import GenerateParams
 from app.engine.native import Prompt
 from app.engine.prefix_cache import PrefixCache
@@ -370,11 +372,101 @@ def test_batch_inventory_and_peak():
     assert {"qwen36_cb_gdn_00_b2", "qwen36_cb_post_39_b4", "qwen36_cb_fa"} <= nets
 
 
-def test_batch_scheduler_isolation():
+@pytest.mark.parametrize("widths", [[2, 3, 4], [2, 3, 4, 6], [2, 3, 4, 6, 8], list(range(2, 9))])
+def test_extended_inventory(widths):
+    manifest = _make_qwen36_manifest("a")
+    manifest["decode_batches"] = widths
+    nets = fused4_networks(_make_qwen36_config(), manifest)
+    assert len(nets) == 102 + 51 * len(widths)
+    for width in widths:
+        assert {f"qwen36_cb_gdn_00_b{width}", f"qwen36_lm_head_b{width}",
+                f"qwen36_cb_post_39_b{width}"} <= nets
+
+
+@pytest.mark.parametrize("bad", [[2, 4, 8], [2, 3, 4, 5], [2, 3.0, 4], "2,4"])
+def test_reject_bad_widths(bad):
+    with pytest.raises(ValueError, match="decode_batches"):
+        fused4_networks(_make_qwen36_config(), {"decode_batches": bad})
+
+
+def test_budget_and_worker_limits_follow_volume(tmp_path):
+    from app.engine.worker import _concurrency_limit
+
+    for key, widths in (("old", [2, 4]), ("wide", list(range(2, 9)))):
+        path = _populate_volume(tmp_path, dir_name=key)
+        manifest = path.parent / "model-manifest.json"
+        data = json.loads(manifest.read_text())
+        data.update(decode_batches=widths, network_count=102+51*len(widths))
+        manifest.write_text(json.dumps(data))
+    mgr = ModelManager(tmp_path, backend_kind="native", max_concurrent_per_model=8)
+    mgr.max_concurrent_for_limits = 8
+    models = {info.model_id: info for info in discover_models(tmp_path)}
+    assert mgr.live_concurrency(models["wide"]) == 8
+    assert mgr.live_concurrency(models["old"]) == 4
+    legacy = mgr.mem_limit_default_bytes(models["old"])
+    mgr.max_concurrent_for_limits = 4
+    assert mgr.mem_limit_default_bytes(models["old"]) == legacy
+    backend = _make_fake_backend()
+    backend.volume.supports_batch = True
+    backend.volume.max_batch = 8
+    assert _concurrency_limit(backend) == 8
+    backend.volume.max_batch = 4
+    assert _concurrency_limit(backend) == 4
+
+
+def test_grouped_split_k_inventory():
+    manifest = _make_qwen36_manifest("a")
+    manifest.update(decode_batches=list(range(2, 9)), cb_fa_batches=[2, 3, 4])
+    nets = fused4_networks(_make_qwen36_config(), manifest)
+    assert len(nets) == 462
+    assert {f"qwen36_cb_fa_b{g}" for g in (2, 3, 4)} <= nets
+    manifest.update(cb_segment_batches=[2, 3, 4])
+    nets = fused4_networks(_make_qwen36_config(), manifest)
+    assert len(nets) == 492
+    assert {f"qwen36_cb_segment_{s}_b{b}" for b in (2, 3, 4) for s in range(10)} <= nets
+    wide = {**manifest, "cb_segment_batches": list(range(2, 9))}
+    extended = fused4_networks(_make_qwen36_config(), wide)
+    assert len(extended) == 532
+    sizes = list(range(16, 257, 16))
+    direct = {**wide, "expert_mlp_8x_lens": sizes, "expert_mlp_12x_lens": sizes}
+    assert fused4_networks(_make_qwen36_config(), direct) - extended == {
+        "qwen36_pf_expert_mlp_8x", "qwen36_pf_expert_mlp_12x"}
+    smaller = {**direct, "expert_mlp_12x_lens": [1, 2, 4, 8, 12] + sizes}
+    assert fused4_networks(_make_qwen36_config(), smaller) == fused4_networks(_make_qwen36_config(), direct)
+    windows = [64, 256, 1280, 2304, 4352, 8448, 12544, 16640, 24832, 33024, 49408, 65792, 98560, 131072]
+    paged = {**smaller, "windows": windows, "kv_page_rows": 4096}
+    assert len(fused4_networks(_make_qwen36_config(), paged)) == 536
+    packed = {**paged, "cb_fa_batches": list(range(2, 9))}
+    assert len(fused4_networks(_make_qwen36_config(), packed)) == 540
+    with pytest.raises(ValueError, match="cb_fa_batches"):
+        fused4_networks(_make_qwen36_config(), {**packed, "decode_batches": [2, 3, 4]})
+    for invalid in ({"windows": windows[:-1]}, {"kv_page_rows": 4096.0}, {"kv_page_rows": 2048},
+                    {"windows": None}, {"decode_batches": None}):
+        with pytest.raises(ValueError, match="KV page"):
+            fused4_networks(_make_qwen36_config(), {**paged, **invalid})
+    for invalid in (None, [], sizes[::-1], [16.0] + sizes[1:], [True, 2, 4, 8, 12] + sizes):
+        with pytest.raises(ValueError, match="expert_mlp_12x_lens"):
+            fused4_networks(_make_qwen36_config(), {**direct, "expert_mlp_12x_lens": invalid})
+    assert extended - nets == {f"qwen36_cb_segment_{s}_b{b}" for b in range(5, 9) for s in range(10)}
+    # Keep the three FA widths valid so this case isolates the segment inventory.
+    with pytest.raises(ValueError, match="cb_segment_batches"):
+        fused4_networks(_make_qwen36_config(), {**wide, "decode_batches": [2, 3, 4]})
+    for key, value in (("cb_segment_batches", [3, 4]), ("cb_segment_batches", [2.0, 3, 4]),
+                       ("cb_fa_batches", None)):
+        with pytest.raises(ValueError, match=key):
+            fused4_networks(_make_qwen36_config(), {**manifest, key: value})
+    manifest["cb_fa_batches"] = [2, 4]
+    with pytest.raises(ValueError, match="cb_fa_batches"):
+        fused4_networks(_make_qwen36_config(), manifest)
+
+
+@pytest.mark.parametrize("limit", [4, 6, 8])
+def test_batch_scheduler_isolation(limit):
     async def run():
         b = _make_fake_backend()
         b.manifest = {"windows": [64, 256, 1280, 2304]}
         b.volume.supports_batch = True
+        b.volume.max_batch = limit
         calls = []
 
         def batch(slots, tokens):
@@ -383,7 +475,7 @@ def test_batch_scheduler_isolation():
             return [b.volume.append_slot(s, [t]) for s, t in zip(slots, tokens)]
 
         b.volume.step_batch = batch
-        sched = Scheduler(b, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=4)
+        sched = Scheduler(b, prefix_cache=PrefixCache(max_bytes=0), max_concurrent=limit)
         await sched.start()
         try:
             async def generate(i, group):
@@ -394,9 +486,9 @@ def test_batch_scheduler_isolation():
                 assert req.state == "done"
                 return req.generated
 
-            refs = [await generate(i, 0) for i in range(4)]
-            assert await asyncio.gather(*(generate(i, 1) for i in range(4))) == refs
-            assert 4 in calls and 3 in calls and 2 in calls
+            refs = [await generate(i, 0) for i in range(limit)]
+            assert await asyncio.gather(*(generate(i, 1) for i in range(limit))) == refs
+            assert max(calls) == limit and 3 in calls and 2 in calls
         finally:
             await sched.stop()
             await b.close()

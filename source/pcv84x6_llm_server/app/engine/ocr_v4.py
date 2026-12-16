@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .aux_native import AuxNativeError, NetEngine
+from .cores import CoreList, core_kwargs, open_aux
 
 LABELS = ("abstract", "algorithm", "aside_text", "chart", "content", "display_formula",
           "doc_title", "figure_title", "footer", "footer_image", "footnote", "formula_number",
@@ -107,26 +108,85 @@ def regions(boxes, logits, relative, successor, page_hw):
 
 
 class DocLayout:
-    def __init__(self, directory, lib, device):
-        self.encoder = NetEngine(str(directory/"ppdoclayout-v4-encoder.bmodel"), lib, device)
+    def __init__(self, directory, lib, device, *, core_list: CoreList = None):
+        import ctypes as c
+        import os
+
+        self._native_lib = None
+        self._native_handle = None
+        self.encoder = None
+        self.decoder = None
+        enc_path = str(directory / "ppdoclayout-v4-encoder.bmodel")
+        dec_path = str(directory / "ppdoclayout-v4-decoder.bmodel")
         try:
-            self.decoder = NetEngine(str(directory/"ppdoclayout-v4-decoder.bmodel"), lib, device)
+            cdll = c.CDLL(lib)
+            open_fn = getattr(cdll, "cv_doclayout_open", None)
+            run_fn = getattr(cdll, "cv_doclayout_run", None)
+            close_fn = getattr(cdll, "cv_doclayout_close", None)
+        except OSError:
+            open_fn = run_fn = close_fn = None
+        if open_fn is not None and run_fn is not None and close_fn is not None:
+            ptr, integer, string = c.c_void_p, c.c_int, c.c_char_p
+            open_fn.argtypes = [string, string, integer, c.POINTER(string)]
+            open_fn.restype = ptr
+            run_fn.argtypes = [ptr, ptr, ptr, ptr, ptr, ptr, c.POINTER(string)]
+            run_fn.restype = integer
+            close_fn.argtypes = [ptr]
+            close_fn.restype = None
+            err = string()
+            handle = open_aux(
+                cdll, "cv_doclayout_open", core_list,
+                os.fsencode(enc_path), os.fsencode(dec_path), int(device), c.byref(err))
+            if handle:
+                self._native_lib = cdll
+                self._native_handle = handle
+                return
+            raise AuxNativeError((err.value or b"DocLayoutV4 open failed").decode(errors="replace"))
+        self.encoder = NetEngine(enc_path, lib, device, **core_kwargs(core_list))
+        try:
+            self.decoder = NetEngine(dec_path, lib, device, **core_kwargs(core_list))
         except BaseException:
             self.encoder.close()
             raise
 
     def close(self):
+        if self._native_handle is not None:
+            self._native_lib.cv_doclayout_close(self._native_handle)
+            self._native_handle = None
+            return
         try:
-            self.decoder.close()
+            if self.decoder is not None:
+                self.decoder.close()
         finally:
-            self.encoder.close()
+            if self.encoder is not None:
+                self.encoder.close()
 
     def detect(self, bgr, cv):
+        import ctypes as c
+
         import numpy as np
 
         pixels = cv.resize(bgr, (800, 800), interpolation=cv.INTER_CUBIC)
         tensor = np.ascontiguousarray(pixels[:, :, ::-1].transpose(2, 0, 1)[None], np.float32)
-        tensor *= 1 / 255.
+        tensor *= np.float32(1.0 / 255.0)
+        if self._native_handle is not None:
+            boxes = np.empty((300, 10), np.float32)
+            logits = np.empty((300, 25), np.float32)
+            relative = np.empty((300, 300), np.float32)
+            successor = np.empty((300, 300), np.float32)
+            err = c.c_char_p()
+            rc = self._native_lib.cv_doclayout_run(
+                self._native_handle, tensor.ctypes.data,
+                boxes.ctypes.data, logits.ctypes.data,
+                relative.ctypes.data, successor.ctypes.data,
+                c.byref(err),
+            )
+            if rc:
+                raise AuxNativeError((err.value or b"DocLayoutV4 run failed").decode(errors="replace"))
+            outputs = (boxes, logits, relative, successor)
+            if any(not np.isfinite(a).all() for a in outputs):
+                raise AuxNativeError("Invalid PP-DocLayoutV4 decoder output")
+            return regions(*outputs, bgr.shape[:2])
         scores, refs, features, memory, warp = self.encoder.run(tensor)
         if not np.isfinite(scores).all():
             raise AuxNativeError("Invalid PP-DocLayoutV4 proposal scores")
