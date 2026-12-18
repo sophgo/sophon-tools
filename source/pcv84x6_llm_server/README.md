@@ -4,17 +4,17 @@
 Web 管理页 + VLM 图片输入 + 多会话并发 + 多模型/Agent 进程管理。推理走自研纯 bmrt C++ 多核静态融合引擎
 （`native/`，不依赖 sail / torch / torchaudio），内置分词、音频前端与图像预处理。
 
-- **模型覆盖**：官方 DFSS 目录已支持 **18 款**零精度妥协静态融合模型，覆盖对话/多模态、文本与图文向量、重排序、语音转写、文档 OCR/版面识别与视觉决策 6 大类（详表见下文），严格遵循硬件厂商不劣化上游权重原则（10 款轻量/专用模型全原生 BF16/F16，6 款权威 INT4 对话模型零二次量化直通解包，全部 8 款对话模型统一原生 BF16 `lm_head` + `embed_bf16.bin` 与静态多档视觉编码器）
+- **模型覆盖**：官方 DFSS 目录已支持 **23 款**零精度妥协静态融合模型，覆盖对话/多模态、文本与图文向量（含 **5 款 CLIP / Chinese-CLIP / SigLIP 2 双塔模型**）、重排序、语音转写、文档 OCR/版面识别与视觉决策 6 大类（详表见下文），严格遵循硬件厂商不劣化上游权重原则（15 款轻量/专用模型全原生 BF16/F16，6 款权威 INT4 对话模型零二次量化直通解包，全部 8 款对话模型统一原生 BF16 `lm_head` + `embed_bf16.bin` 与静态多档视觉编码器）
 - **高并发连续合批与多核隔离**：每个模型独立 worker 进程，全部 8 款对话模型均支持零拷贝多槽并发、Host RAM 前缀缓存与跨会话权重复用合批解码（Continuous Batching `B∈{1..8}`，Dense 8 路总吞吐最高 **`191.47 tok/s`**、倍率最高 **`6.48×`**，35B MoE 8 路总吞吐最高 **`107.32 tok/s`**、倍率最高 **`3.76×`**）；全系支持 **`1-core / 2-core / 4-core`** 编译与加载期物理绑核（`core_list`），满足 **CV + VLM 同板零干扰共存**
 - **轻量零外部 ML 依赖**：板上只需系统 Python 3.10 与 `libsophon`，不安装 torch/sail；`Qwen4-35B-A3B` 默认 `emmc_direct + 256 MiB` 缓存，32 GB 板卡零环境变量开箱直启
 
 设计取舍见 [`docs/DESIGN.md`](docs/DESIGN.md)，面向使用者的完整说明在服务内的「文档」页。
-Qwen4-35B-A3B 的部署与架构说明见[设备接入说明](docs/qwen4.md)，`1/2/4-core` 物理绑核见[静态卷与物理绑核](docs/cv84x6-cores.md)，18 款模型完整编译与升级命令见[模型上游权重源与编译指南](docs/model-compilation.md)。
+Qwen4-35B-A3B 的部署与架构说明见[设备接入说明](docs/qwen4.md)，`1/2/4-core` 物理绑核见[静态卷与物理绑核](docs/cv84x6-cores.md)，23 款模型完整编译与升级命令见[模型上游权重源与编译指南](docs/model-compilation.md)。
 
 ## 安装（arm64 deb）
 
 ```bash
-sudo apt install ./cv84x6-llm-server_0.6.75_arm64.deb
+sudo apt install ./cv84x6-llm-server_0.6.76_arm64.deb
 ```
 
 一条命令完成解包、Python 检查、数据目录初始化、systemd enable 与启动。包内自带 Web 依赖与统一引擎库，
@@ -44,7 +44,7 @@ sudo apt install ./cv84x6-llm-server_0.6.75_arm64.deb
 
 ## 模型支持与实测性能
 
-以下均为 **CV84X6（4 核 NPU，libsophon + 统一静态融合引擎，`v0.6.75` 全系零精度妥协全栈优化目录）** 真机实测数据（测试设备：64 GB EVB / 10160 / 10155 与 32 GB 10157；全系 18 款生产模型均满足 `0` 动态子网、`host mem size = 0`、`addr_mode = 2`、四核均衡、`384 MiB NaN` 投毒门禁与卸载 ION 归 `0 B`）。
+以下均为 **CV84X6（4 核 NPU，libsophon + 统一静态融合引擎，`v0.6.76` 全系零精度妥协全栈优化目录）** 真机实测数据（测试设备：64 GB EVB / 10160 / 10155 与 32 GB 10157；全系 23 款生产模型均满足 `0` 动态子网、`host mem size = 0`、`addr_mode = 2`、四核均衡、`384 MiB NaN` 投毒门禁与卸载 ION 归 `0 B`）。
 
 ### 1. 对话与多模态大模型（`chat`，`/v1/chat/completions`）
 
@@ -128,6 +128,11 @@ sudo apt install ./cv84x6-llm-server_0.6.75_arm64.deb
 | `qwen3-embedding-0.6b` | 纯文本 · 全原生 BF16 · MRL 1024 维（`seq32–2048`） | **12.36 ms**（32 tok，`80.9/s`） | DP 填充合批：32 tok `batch=3` **21.34 ms**（`140.6/s`，`1.79×`）、`batch=8` **226.6 条/s**；512 tok `54.15 ms`；2048 tok `230.11 ms` | 1.35 GiB | 全点位最低余弦 **`0.999748`**（bit-exact） |
 | `wemm-embedding-omni-0.9b` | 图文多模态 · 全原生 F16 · 4 核 PPL GDN · MRL 1024 维（`seq2048`） | **19.97 ms**（9 tok，`50.1/s`） | 405 tok `59.59 ms`；805 tok `120.22 ms`；1705 tok **238.11 ms**（`1.71×`）；图文 `blue` **49.36 ms**；587 tok 全图 `332.92 ms` | 1.93 GiB | 全模态最低余弦 **`0.999838`**（文本 `0.999872` / 视觉 `0.999838`） |
 | `wemm-embedding-omni-3b` | 图文多模态 · 全原生 BF16 · 4 核 PPL GDN · MRL 2048 维（`seq2048`） | **60.48 ms**（9 tok，`16.5/s`） | 405 tok `135.07 ms`；805 tok `275.22 ms`（`2.04×`）；1705 tok **529.75 ms**（**`5.63×`**）；图文 `blue` **111.69 ms**；587 tok 全图 `685.99 ms` | 4.30 GiB | 全模态最低余弦 **`0.999545`**（文本 `0.999568`） |
+| `siglip2-base-patch16-224` | 图文双塔（109 语言 · Sigmoid）· 原生 BF16 · 768 维（`224×224` / `seq64`） | 文本 **3.57 ms** / 图 **7.63 ms** | 图像 `b=4` `17.42 ms` / `b=8` **`26.52 ms`**（**`301.6 img/s`**）；文本 `b=8` **`11.45 ms`**（**`698.9/s`**）；外置 `EMBF v1` 词表 | 0.43 GiB (`436 MiB`) | 图 **`0.999747`** (`min 0.999621`) / 文 **`0.999961`** · Top-1 **6/6** |
+| `siglip2-so400m-patch14-384` | 图文双塔（109 语言 · Sigmoid）· 原生 BF16 · 1152 维（`384×384` / `seq64`） | 文本 **13.46 ms** / 图 **58.82 ms** | 图像 `b=4` `184.06 ms` / `b=8` **`351.18 ms`**（`22.8 img/s`）；文本 `b=8` **`45.84 ms`**（`174.5/s`）；外置 `EMBF v1` 词表 | 2.09 GiB | 图 **`0.999812`** (`min 0.999731`) / 文 **`0.999943`** · Top-1 **6/6** |
+| `chinese-clip-vit-base-patch16` | 中文图文双塔（Softmax）· 原生 BF16 · 512 维（`224×224` / `seq64`） | 文本 **3.28 ms** / 图 **6.39 ms** | 图像 `b=4` `16.34 ms` / `b=8` **`25.09 ms`**（**`318.9 img/s`**）；文本 `b=8` **`10.65 ms`**（**`750.9/s`**）；支持 1/2 核共存 | 0.41 GiB (`422 MiB`) | 图 **`0.999826`** (`min 0.999542`) / 文 **`0.999930`** · Top-1 **6/6** |
+| `clip-vit-large-patch14` | 通用图文双塔（Softmax）· 原生 BF16 · 768 维（`224×224` / `seq77`） | 文本 **3.83 ms** / 图 **23.94 ms** | 图像 `b=4` `77.55 ms` / `b=8` **`101.65 ms`**（`78.7 img/s`）；文本 `b=8` **`13.40 ms`**（`597.1/s`） | 0.92 GiB (`942 MiB`) | 图 **`0.999656`** (`min 0.999442`) / 文 **`0.999887`** · Top-1 **6/6** |
+| `clip-vit-base-patch32` | 轻量高速图文双塔（Softmax）· 原生 BF16 · 512 维（`224×224` / `seq77`） | 文本 **2.48 ms** / 图 **3.44 ms** | 图像 `b=4` `7.22 ms` / `b=8` **`11.56 ms`**（**`692.1 img/s`**）；文本 `b=8` **`7.77 ms`**（**`1,029.4/s`**） | 0.29 GiB (`300 MiB`) | 图 **`0.999658`** (`min 0.999465`) / 文 **`0.999940`** · Top-1 **6/6** |
 
 ### 3. 重排序模型（`rerank`，`/v1/rerank`）
 
@@ -160,7 +165,7 @@ sudo apt install ./cv84x6-llm-server_0.6.75_arm64.deb
 
 ## 模型上游权重源、量化说明与编译方式
 
-### 1. 全系 18 款模型上游权重源与是否额外量化
+### 1. 全系 23 款模型上游权重源与是否额外量化
 
 | 模型 ID | 上游权重源 | 相对权重源是否额外量化 | 静态图与核宽 |
 |---|---|---|---|
@@ -182,6 +187,11 @@ sudo apt install ./cv84x6-llm-server_0.6.75_arm64.deb
 | `ppocrv6-medium` | `PaddlePaddle/PP-OCRv6` + `PaddlePaddle/PP-DocLayoutV4`（飞桨官方原版） | **否（det/rec 原生 F16，版面原生 BF16）** | 4 个 BModel / 15 档（支持 `--num_core 1/2/4`） |
 | `paddleocr-vl-1.8` | `PaddlePaddle/PaddleOCR-VL-1.8`（飞桨官方原版） | **否（全网原生 BF16）** | 21 网 / 105 档（支持 `--num_core 1/2/4`） |
 | `valen-decision-1.5-0.8b` | `Valen-Team/Valen-Decision-1.5-0.8B`（官方原版） | **否（全网原生 BF16 骨干 + 无损 FP16→BF16 ViT）** | 8 网 / 42 档（支持 `--num_core 1/2/4`） |
+| `siglip2-base-patch16-224` | `google/siglip2-base-patch16-224`（Google 官方 Apache-2.0） | **否（全网原生 BF16，视觉 LayerNorm F32，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`b=1/4/8`，支持 `--num_core 1/2/4`） |
+| `siglip2-so400m-patch14-384` | `google/siglip2-so400m-patch14-384`（Google 官方 Apache-2.0） | **否（全网原生 BF16，视觉 LayerNorm F32，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`b=1/4/8`，支持 `--num_core 1/2/4`） |
+| `chinese-clip-vit-base-patch16` | `OFA-Sys/chinese-clip-vit-base-patch16`（阿里达摩院官方 Apache-2.0） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`b=1/4/8`，支持 `--num_core 1/2/4`） |
+| `clip-vit-large-patch14` | `openai/clip-vit-large-patch14`（OpenAI 官方 MIT） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`b=1/4/8`，支持 `--num_core 1/2/4`） |
+| `clip-vit-base-patch32` | `openai/clip-vit-base-patch32`（OpenAI 官方 MIT） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`b=1/4/8`，支持 `--num_core 1/2/4`） |
 
 ### 2. 编译与升级入口速查（`tpu-mlir:1.30.2-38` 容器 + `zzttzzmyswy/tpu-mlir@master`）
 
@@ -208,6 +218,7 @@ python3 -u -m llm.Qwen3AsrFused4Core --checkpoint <HF_DIR> --output <OUT_BMODEL>
 python3 -u tools/fireredasr2/compile_bmodel.py --onnx-dir <ONNX> --build-dir <TMP> --out-bmodel <OUT_BMODEL> --package-dir <OUT> --assets-dir <ASSETS> --chip bm1684x2 --addr-mode io_tag --enc-quantize BF16 --cross-kv-quantize BF16 --dec-quantize BF16 --jobs 2 --num_core 4
 python3 -u -m llm.PPOCRv6 <DET_ONNX> <REC_ONNX> <LAYOUT_ONNX> <OUT> --precision F16 --layout-precision BF16 --num_core 4
 python3 -u -m llm.PaddleOCRVL18 <HF_DIR> <OUT> --prefill BF16 --decoder BF16 --vision BF16 --workers 2 --num_core 4
+python3 -u -m llm.ClipFused4Core <HF_DIR> <OUT> --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp   # 5 款 CLIP / Chinese-CLIP / SigLIP 2 统一入口
 ```
 
 **加载期物理绑核（CV + VLM 共存）**：启动服务时传 `--core-list 2,3`（或 `CV84X6_CORE_LIST`），或按模型在加载接口传 `{"core_list":[2,3]}`（`1-core` 卷传 `[3]`），详见 [`docs/cv84x6-cores.md`](docs/cv84x6-cores.md)。
@@ -279,7 +290,7 @@ deploy/       systemd unit 模板
 |---|---|
 | [`docs/README.md`](docs/README.md) | 文档索引：当前契约 / 研究专题 / 历史评测 |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | 当前架构与关键不变量 |
-| [`docs/model-compilation.md`](docs/model-compilation.md) | 全系 18 款模型上游权重源、量化说明与编译 / 升级命令 |
+| [`docs/model-compilation.md`](docs/model-compilation.md) | 全系 23 款模型上游权重源、量化说明与编译 / 升级命令 |
 | [`docs/cv84x6-cores.md`](docs/cv84x6-cores.md) | CV84X6 `1/2/4-core` 静态卷与物理核心绑定（CV + VLM 共存） |
 | [`docs/admin-api.md`](docs/admin-api.md) | 管理接口 `/api/*` 的对外契约（由代码生成）：admin key 认证、错误码表、每个接口的字段与 curl 示例；离线 Swagger 在 `/api/docs` |
 | [`docs/session-state-contract.md`](docs/session-state-contract.md) | 会话快照/恢复/续算契约 |

@@ -61,7 +61,7 @@ import sys
 from .aux_backend import AuxBusy, AuxRequestError
 from .base import GenerateParams
 from .cores import CoreList, core_kwargs, parse_core_list
-from ..core.models import KINDS, is_firered_asr2, is_vl_embedding
+from ..core.models import KINDS, is_clip_embedding, is_firered_asr2, is_vl_embedding
 from .kv_pool import UNBOUNDED
 from .mock import MockBackend
 from .prefix_cache import PrefixCache
@@ -231,6 +231,10 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
 
             return MockValenBackend(model_id, context_length=context_length)
         if model_kind == "embedding":
+            if is_clip_embedding(model_path):
+                from .mock import MockClipEmbedBackend
+
+                return MockClipEmbedBackend(model_id, seq_len=_seq_len_of(model_path))
             if is_vl_embedding(model_path):
                 from .mock import MockVlEmbedBackend
 
@@ -296,6 +300,11 @@ def _build_aux_backend(kind: str, model_kind: str, model_id: str,
 
             return OcrBackend(model_path, config_path, model_id, lib_path=lib_path,
                               dev_id=dev_id, max_queue=max_queue, **core_args)
+        if model_kind == "embedding" and is_clip_embedding(model_path):
+            from .clip_embed import ClipEmbedBackend
+
+            return ClipEmbedBackend(model_path, config_path, model_id, lib_path=lib_path,
+                                    dev_id=dev_id, max_queue=max_queue, **core_args)
         if model_kind == "embedding" and is_vl_embedding(model_path):
             from .vl_embed import VlEmbedBackend
 

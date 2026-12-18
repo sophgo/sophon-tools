@@ -58,6 +58,14 @@ KIND_PREFIXES: tuple[tuple[str, str], ...] = (
     ("qwen3_vl_embedding", "embedding"),
     ("qwen3-embedding", "embedding"),
     ("qwen3_embedding", "embedding"),
+    ("siglip2-", "embedding"),
+    ("siglip2_", "embedding"),
+    ("siglip-", "embedding"),
+    ("siglip_", "embedding"),
+    ("chinese-clip", "embedding"),
+    ("chinese_clip", "embedding"),
+    ("clip-vit", "embedding"),
+    ("clip_vit", "embedding"),
     ("qwen3-reranker", "rerank"),
     ("qwen3_reranker", "rerank"),
     ("bge-reranker", "rerank"),
@@ -464,6 +472,7 @@ def read_bmodel_meta(path: Path) -> dict:
     # below to find -- the kind is what says it takes images (MYS-3181).
     meta["supports_vision"] = (kind_of_bmodel(name) == "decisions"
                                or is_vl_embedding(name)
+                               or is_clip_embedding(name)
                                or any(k in name for k in ("vl", "vit", "vision")))
     return meta
 
@@ -539,6 +548,14 @@ def kind_of_bmodel(name: str) -> str:
 def is_vl_embedding(name: str) -> bool:
     return Path(name).name.lower().startswith(("qwen3-vl-embedding", "qwen3_vl_embedding",
                                               "wemm-embedding", "wemm_embedding"))
+
+
+def is_clip_embedding(name: str) -> bool:
+    return Path(name).name.lower().startswith((
+        "siglip2-", "siglip2_", "siglip-", "siglip_",
+        "chinese-clip", "chinese_clip",
+        "clip-vit", "clip_vit",
+    ))
 
 
 def is_firered_asr2(name: str) -> bool:
@@ -1059,6 +1076,10 @@ class ModelManager:
             root_dir = Path(info.path)
             if (root_dir / "dict.txt").is_file() and (root_dir / "cmvn.ark").is_file():
                 return root_dir
+            return own
+        if info.kind == "embedding" and any(is_clip_embedding(p) for p in info.bmodel_files):
+            # Dual-tower CLIP/SigLIP volumes carry their own config/clip_config.json
+            # and config/tokenizer.json. Never fall through to Qwen3-Embedding defaults.
             return own
         if info.kind == "embedding" and any(is_vl_embedding(p) for p in info.bmodel_files):
             # This is a different tokenizer/prompt contract from Qwen3-Embedding.

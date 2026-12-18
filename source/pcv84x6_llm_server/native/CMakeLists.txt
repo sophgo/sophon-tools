@@ -17,7 +17,8 @@ add_library(cv84x6_llm SHARED src/llm_engine.cpp src/c_api.cpp src/tokenizer.cpp
                           src/vision.cpp src/embed_engine.cpp src/rerank_engine.cpp
                           src/asr_engine.cpp src/firered_asr2_engine.cpp
                           src/net_engine.cpp src/vl_engine.cpp
-                          src/vl_embed_engine.cpp src/vl_embed_c_api.cpp src/qwen4_runtime.cpp
+                          src/vl_embed_engine.cpp src/vl_embed_c_api.cpp
+                          src/clip_engine.cpp src/clip_c_api.cpp src/qwen4_runtime.cpp
                           src/qwen4_fast_engine.cpp src/qwen35_fast_engine.cpp
                           src/qwen38_fast_engine.cpp
                           src/qwen36_moe_fast_engine.cpp

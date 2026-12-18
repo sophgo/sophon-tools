@@ -320,6 +320,81 @@ WEMM_OMNI_3B_ARTIFACTS = (
      19_990_377, "5a357686a16d9bdb8623819a0b9a906b"),
 )
 
+SIGLIP2_BASE_ID = "siglip2-base-patch16-224"
+SIGLIP2_BASE_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{SIGLIP2_BASE_ID}/"
+SIGLIP2_BASE_ARTIFACTS = (
+    ("siglip2-base-patch16-224-bf16-4core.bmodel",
+     380_338_176, "5c2d54bfa3e859ce46e54e5c419900e4"),
+    ("embed_bf16.bin",
+     393_216_064, "c8e317be417849cc36a6bc7989297f1f"),
+    ("model-manifest.json",
+     272, "9fe0475afadbb42228501923e29dcbb2"),
+    ("config/clip_config.json",
+     910, "15062de93561946e8b5c367ccc6391e3"),
+    ("config/tokenizer.json",
+     34_363_039, "fed59f44a91d7e04ab83350643aabad5"),
+)
+
+SIGLIP2_SO400M_ID = "siglip2-so400m-patch14-384"
+SIGLIP2_SO400M_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{SIGLIP2_SO400M_ID}/"
+SIGLIP2_SO400M_ARTIFACTS = (
+    ("siglip2-so400m-patch14-384-bf16-4core.bmodel",
+     1_782_145_024, "d0b438bdd056471c7fbf8180570ea199"),
+    ("embed_bf16.bin",
+     589_824_064, "a805330fd3b95efcc6efe466d5c195f6"),
+    ("model-manifest.json",
+     275, "75c52a433e0f013cb1e78ae3d581aa90"),
+    ("config/clip_config.json",
+     912, "3f755be4f18631d37892064f3a16e76a"),
+    ("config/tokenizer.json",
+     34_363_039, "fed59f44a91d7e04ab83350643aabad5"),
+)
+
+CHINESE_CLIP_BASE_ID = "chinese-clip-vit-base-patch16"
+CHINESE_CLIP_BASE_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CHINESE_CLIP_BASE_ID}/"
+CHINESE_CLIP_BASE_ARTIFACTS = (
+    ("chinese-clip-vit-base-patch16-bf16-4core.bmodel",
+     364_642_304, "840ac89349409d5268bfbb8314450085"),
+    ("embed_bf16.bin",
+     32_452_672, "f89db79ea864ef247b7b4b8cb4c7d191"),
+    ("model-manifest.json",
+     283, "c15ee6d8b22fc111bc341aed402ecfd6"),
+    ("config/clip_config.json",
+     958, "79992613bcc00e10b2db21866572e462"),
+    ("config/tokenizer.json",
+     438_228, "bb796c4a28a2d1b3b44e6e22436a1dd1"),
+)
+
+CLIP_LARGE_14_ID = "clip-vit-large-patch14"
+CLIP_LARGE_14_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CLIP_LARGE_14_ID}/"
+CLIP_LARGE_14_ARTIFACTS = (
+    ("clip-vit-large-patch14-bf16-4core.bmodel",
+     835_440_640, "e11d130763cf6e6fe8d93ef822181021"),
+    ("embed_bf16.bin",
+     75_890_752, "2b2a001f7f9f76aca2a6832a1db89eba"),
+    ("model-manifest.json",
+     268, "7ba18bb81423efa28f7f22b9eaa6c1cd"),
+    ("config/clip_config.json",
+     944, "bf6bd73cfa0219ca17b11e08c05369e6"),
+    ("config/tokenizer.json",
+     2_224_003, "68ddfbb74477b2bb92711d6743b646bf"),
+)
+
+CLIP_BASE_32_ID = "clip-vit-base-patch32"
+CLIP_BASE_32_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CLIP_BASE_32_ID}/"
+CLIP_BASE_32_ARTIFACTS = (
+    ("clip-vit-base-patch32-bf16-4core.bmodel",
+     276_533_248, "6f8d8895769d7f07306d1299486eddde"),
+    ("embed_bf16.bin",
+     50_593_856, "8da995dca4cd9fffeee6df50f512176e"),
+    ("model-manifest.json",
+     267, "d109a42fda73f1678722b92634d137d6"),
+    ("config/clip_config.json",
+     944, "a475adca9cc362ff822966aec4f4369e"),
+    ("config/tokenizer.json",
+     2_224_041, "6e752903438a2c91818ee57466621634"),
+)
+
 QWEN38_27B_128K_ID = "qwen3.8-27b-128k"
 QWEN38_27B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN38_27B_128K_ID}/"
 QWEN38_27B_128K_ARTIFACTS = (
@@ -458,6 +533,11 @@ REQUIRED_FILES: dict[str, tuple[str, ...]] = {
     QWEN3_RERANKER_ID: ("tokens.bf16", "config/tokenizer.json"),
     WEMM_OMNI_09B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
     WEMM_OMNI_3B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
+    SIGLIP2_BASE_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
+    SIGLIP2_SO400M_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
+    CHINESE_CLIP_BASE_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
+    CLIP_LARGE_14_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
+    CLIP_BASE_32_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
     "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
 }
 
@@ -713,6 +793,96 @@ CATALOG: list[dict] = [
         "context": 2048,
         "prefix_cache": False,
         "vector_family": "tencent/WeMM-Embedding-Omni-3B",
+    },
+    {
+        "id": SIGLIP2_BASE_ID,
+        "kind": "embedding",
+        "title": "SigLIP2-Base-Patch16-224 图文检索双塔 (原生 BF16 四核多批融合, 224x224, 768 维)",
+        "dfss": SIGLIP2_BASE_PREFIX + SIGLIP2_BASE_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": SIGLIP2_BASE_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in SIGLIP2_BASE_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[SIGLIP2_BASE_ID]),
+        "size_bytes": sum(size for _, size, _ in SIGLIP2_BASE_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 64,
+        "prefix_cache": False,
+        "vector_family": "google/siglip2-base-patch16-224",
+    },
+    {
+        "id": SIGLIP2_SO400M_ID,
+        "kind": "embedding",
+        "title": "SigLIP2-SO400M-Patch14-384 高精度图文双塔 (原生 BF16 四核多批融合, 384x384, 1152 维)",
+        "dfss": SIGLIP2_SO400M_PREFIX + SIGLIP2_SO400M_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": SIGLIP2_SO400M_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in SIGLIP2_SO400M_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[SIGLIP2_SO400M_ID]),
+        "size_bytes": sum(size for _, size, _ in SIGLIP2_SO400M_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 64,
+        "prefix_cache": False,
+        "vector_family": "google/siglip2-so400m-patch14-384",
+    },
+    {
+        "id": CHINESE_CLIP_BASE_ID,
+        "kind": "embedding",
+        "title": "Chinese-CLIP-ViT-B/16 中文图文双塔 (原生 BF16 四核多批融合, 224x224, 512 维)",
+        "dfss": CHINESE_CLIP_BASE_PREFIX + CHINESE_CLIP_BASE_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": CHINESE_CLIP_BASE_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in CHINESE_CLIP_BASE_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[CHINESE_CLIP_BASE_ID]),
+        "size_bytes": sum(size for _, size, _ in CHINESE_CLIP_BASE_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 64,
+        "prefix_cache": False,
+        "vector_family": "OFA-Sys/chinese-clip-vit-base-patch16",
+    },
+    {
+        "id": CLIP_LARGE_14_ID,
+        "kind": "embedding",
+        "title": "CLIP-ViT-L/14 图文检索双塔 (原生 BF16 四核多批融合, 224x224, 768 维)",
+        "dfss": CLIP_LARGE_14_PREFIX + CLIP_LARGE_14_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": CLIP_LARGE_14_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in CLIP_LARGE_14_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[CLIP_LARGE_14_ID]),
+        "size_bytes": sum(size for _, size, _ in CLIP_LARGE_14_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 77,
+        "prefix_cache": False,
+        "vector_family": "openai/clip-vit-large-patch14",
+    },
+    {
+        "id": CLIP_BASE_32_ID,
+        "kind": "embedding",
+        "title": "CLIP-ViT-B/32 轻量高速图文双塔 (原生 BF16 四核多批融合, 224x224, 512 维)",
+        "dfss": CLIP_BASE_32_PREFIX + CLIP_BASE_32_ARTIFACTS[0][0],
+        "files": [
+            {"dfss": CLIP_BASE_32_PREFIX + path, "install_as": path,
+             "size_bytes": size, "md5": digest}
+            for path, size, digest in CLIP_BASE_32_ARTIFACTS
+        ],
+        "required_files": list(REQUIRED_FILES[CLIP_BASE_32_ID]),
+        "size_bytes": sum(size for _, size, _ in CLIP_BASE_32_ARTIFACTS),
+        "vision": True,
+        "verified": True,
+        "context": 77,
+        "prefix_cache": False,
+        "vector_family": "openai/clip-vit-base-patch32",
     },
     {
         "id": QWEN3_RERANKER_ID,

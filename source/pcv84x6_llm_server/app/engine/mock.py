@@ -297,6 +297,44 @@ class MockVlEmbedBackend(MockEmbedBackend):
         return await self.embed_multimodal(list(texts), dimensions)
 
 
+class MockClipEmbedBackend(MockEmbedBackend):
+    """Protocol fixture for dual-tower CLIP/SigLIP models (enforces 400 on combined items)."""
+
+    supports_vision = True
+
+    def __init__(self, model_id: str, hidden: int = 512, seq_len: int = 77) -> None:
+        super().__init__(model_id, hidden=hidden, seq_len=seq_len)
+
+    async def embed_multimodal(self, items, dimensions=None, instruction=None):
+        from .aux_backend import AuxRequestError
+        from .clip_embed import validate_clip_items
+
+        try:
+            validated = validate_clip_items(items)
+            if dimensions is not None and dimensions != self.hidden:
+                raise ValueError(
+                    f"CLIP/SigLIP 双塔模型不支持维度截断（固定输出维度 {self.hidden}）"
+                )
+            vectors: list[list[float]] = []
+            counts: list[int] = []
+            for item in validated:
+                if "image" in item:
+                    key = "img:" + hashlib.sha256(item["image"].encode()).hexdigest()[:32]
+                    vecs, _ = await super().embed([key], None)
+                    vectors.append(vecs[0])
+                    counts.append(0)
+                else:
+                    vecs, toks = await super().embed([item["text"]], None)
+                    vectors.append(vecs[0])
+                    counts.append(toks[0])
+            return vectors, counts
+        except ValueError as exc:
+            raise AuxRequestError(str(exc)) from exc
+
+    async def embed(self, texts, dimensions=None):
+        return await self.embed_multimodal([{"text": t} for t in texts], dimensions)
+
+
 class MockRerankBackend:
     """Hashed logits where a document sharing words with the query scores higher.
 

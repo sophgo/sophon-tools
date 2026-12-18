@@ -80,6 +80,26 @@ struct VisionConfig {
 void pil_resize(const uint8_t* src, int src_w, int src_h, int bands,
                 uint8_t* dst, int dst_w, int dst_h);
 
+// Pillow-compatible bilinear resample (support 1.0, triangle filter), used by
+// SigLIP / SigLIP 2 image preprocessing.
+void pil_resize_bilinear(const uint8_t* src, int src_w, int src_h, int bands,
+                         uint8_t* dst, int dst_w, int dst_h);
+
+// Preprocessing parameters for CLIP / Chinese-CLIP / SigLIP 2 dual-tower models.
+struct ClipVisionConfig {
+  int image_size = 224;
+  bool bilinear = false;        // false = Pillow BICUBIC (CLIP/CN-CLIP), true = BILINEAR (SigLIP 2)
+  bool do_center_crop = false;  // true = shortest-edge resize + center crop (OpenAI CLIP)
+  float mean[3] = {0.5f, 0.5f, 0.5f};
+  float std[3] = {0.5f, 0.5f, 0.5f};
+  int64_t max_source_pixels = 16 * 1024 * 1024;
+};
+
+// Decode JPEG/PNG -> Pillow-compatible resize (+ optional center crop) ->
+// double rescale /255 -> float32 (x - mean)/std in CHW [3, H, W] layout.
+bool preprocess_clip_image(const std::string& bytes, const ClipVisionConfig& cfg,
+                           std::vector<float>* chw_out, std::string* err);
+
 // qwen_vl_utils.smart_resize: the (height, width) the image is resized to, so
 // the prompt's <|image_pad|> count and the pixel buffer can never disagree.
 bool smart_resize(int height, int width, int64_t min_pixels, int64_t max_pixels,

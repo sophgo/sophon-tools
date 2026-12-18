@@ -370,12 +370,19 @@ namespace {
 // Pillow's Resample.c constants.
 constexpr int kPrecisionBits = 32 - 8 - 2;  // 22
 constexpr double kBicubicSupport = 2.0;
+constexpr double kBilinearSupport = 1.0;
 
 double bicubic_filter(double x) {
   const double a = -0.5;
   if (x < 0.0) x = -x;
   if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
   if (x < 2.0) return (((x - 5) * x + 8) * x - 4) * a;
+  return 0.0;
+}
+
+double bilinear_filter(double x) {
+  if (x < 0.0) x = -x;
+  if (x < 1.0) return 1.0 - x;
   return 0.0;
 }
 
@@ -388,11 +395,12 @@ struct Coeffs {
   std::vector<int32_t> bounds; // out_size * 2: {xmin, xmax}
 };
 
-Coeffs precompute_coeffs(int in_size, int out_size) {
+Coeffs precompute_coeffs(int in_size, int out_size, double base_support,
+                         double (*filter)(double)) {
   Coeffs c;
   double scale = static_cast<double>(in_size) / out_size;
   double filterscale = scale < 1.0 ? 1.0 : scale;
-  const double support = kBicubicSupport * filterscale;
+  const double support = base_support * filterscale;
   const double inv_filterscale = 1.0 / filterscale;
 
   c.ksize = static_cast<int>(std::ceil(support)) * 2 + 1;
@@ -410,7 +418,7 @@ Coeffs precompute_coeffs(int in_size, int out_size) {
     std::vector<double> w(static_cast<size_t>(xmax), 0.0);
     double ww = 0.0;
     for (int x = 0; x < xmax; ++x) {
-      const double v = bicubic_filter((x + xmin - center + 0.5) * inv_filterscale);
+      const double v = filter((x + xmin - center + 0.5) * inv_filterscale);
       w[x] = v;
       ww += v;
     }
@@ -434,14 +442,13 @@ inline uint8_t clip8(int32_t in) {
   return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-}  // namespace
-
-void pil_resize(const uint8_t* src, int src_w, int src_h, int bands,
-                uint8_t* dst, int dst_w, int dst_h) {
+void pil_resize_impl(const uint8_t* src, int src_w, int src_h, int bands,
+                     uint8_t* dst, int dst_w, int dst_h,
+                     double support, double (*filter)(double)) {
   // Pillow resamples in two passes: horizontal into a 4-byte-per-pixel
   // intermediate, then vertical. Its 8-bit path always works on 4-byte pixels
   // even for 3 bands, so the intermediate is padded the same way here.
-  const Coeffs hc = precompute_coeffs(src_w, dst_w);
+  const Coeffs hc = precompute_coeffs(src_w, dst_w, support, filter);
   std::vector<uint8_t> tmp(static_cast<size_t>(dst_w) * src_h * 4, 0);
   const int32_t half = 1 << (kPrecisionBits - 1);
 
@@ -461,7 +468,7 @@ void pil_resize(const uint8_t* src, int src_w, int src_h, int bands,
     }
   }
 
-  const Coeffs vc = precompute_coeffs(src_h, dst_h);
+  const Coeffs vc = precompute_coeffs(src_h, dst_h, support, filter);
   for (int y = 0; y < dst_h; ++y) {
     uint8_t* line_out = dst + static_cast<size_t>(y) * dst_w * bands;
     const int ymin = vc.bounds[2 * y];
@@ -476,6 +483,94 @@ void pil_resize(const uint8_t* src, int src_w, int src_h, int bands,
       for (int b = 0; b < bands; ++b) line_out[x * bands + b] = clip8(ss[b]);
     }
   }
+}
+
+}  // namespace
+
+void pil_resize(const uint8_t* src, int src_w, int src_h, int bands,
+                uint8_t* dst, int dst_w, int dst_h) {
+  pil_resize_impl(src, src_w, src_h, bands, dst, dst_w, dst_h,
+                  kBicubicSupport, bicubic_filter);
+}
+
+void pil_resize_bilinear(const uint8_t* src, int src_w, int src_h, int bands,
+                         uint8_t* dst, int dst_w, int dst_h) {
+  pil_resize_impl(src, src_w, src_h, bands, dst, dst_w, dst_h,
+                  kBilinearSupport, bilinear_filter);
+}
+
+bool preprocess_clip_image(const std::string& bytes, const ClipVisionConfig& cfg,
+                           std::vector<float>* chw_out, std::string* err) {
+  if (!chw_out || cfg.image_size <= 0) {
+    set_err(err, "preprocess_clip_image: invalid arguments");
+    return false;
+  }
+  Image img;
+  if (!decode_image(bytes, &img, err, cfg.max_source_pixels, false)) return false;
+  if (img.width <= 0 || img.height <= 0) {
+    set_err(err, "preprocess_clip_image: empty decoded image");
+    return false;
+  }
+
+  int rw = cfg.image_size;
+  int rh = cfg.image_size;
+  if (cfg.do_center_crop) {
+    const int short_side = std::min(img.width, img.height);
+    const int long_side = std::max(img.width, img.height);
+    const int new_short = cfg.image_size;
+    const int new_long = static_cast<int>(
+        static_cast<double>(new_short) * static_cast<double>(long_side) /
+        static_cast<double>(short_side));
+    if (img.width <= img.height) {
+      rw = new_short;
+      rh = new_long;
+    } else {
+      rw = new_long;
+      rh = new_short;
+    }
+  }
+
+  std::vector<uint8_t> resized(static_cast<size_t>(rw) * rh * 3, 0);
+  if (rw == img.width && rh == img.height) {
+    resized = img.rgb;
+  } else if (cfg.bilinear) {
+    pil_resize_bilinear(img.rgb.data(), img.width, img.height, 3, resized.data(), rw, rh);
+  } else {
+    pil_resize(img.rgb.data(), img.width, img.height, 3, resized.data(), rw, rh);
+  }
+
+  const int S = cfg.image_size;
+  const int top = cfg.do_center_crop ? (rh - S) / 2 : 0;
+  const int left = cfg.do_center_crop ? (rw - S) / 2 : 0;
+  const size_t plane = static_cast<size_t>(S) * S;
+  chw_out->assign(3 * plane, 0.0f);
+  float* out_r = chw_out->data();
+  float* out_g = out_r + plane;
+  float* out_b = out_g + plane;
+
+  for (int y = 0; y < S; ++y) {
+    const int sy = top + y;
+    const uint8_t* src_row = (sy >= 0 && sy < rh)
+        ? (resized.data() + static_cast<size_t>(sy) * rw * 3)
+        : nullptr;
+    for (int x = 0; x < S; ++x) {
+      const int sx = left + x;
+      uint8_t r = 0, g = 0, b = 0;
+      if (src_row && sx >= 0 && sx < rw) {
+        r = src_row[sx * 3 + 0];
+        g = src_row[sx * 3 + 1];
+        b = src_row[sx * 3 + 2];
+      }
+      const size_t dst_idx = static_cast<size_t>(y) * S + x;
+      const float fr = static_cast<float>(static_cast<double>(r) * (1.0 / 255.0));
+      const float fg = static_cast<float>(static_cast<double>(g) * (1.0 / 255.0));
+      const float fb = static_cast<float>(static_cast<double>(b) * (1.0 / 255.0));
+      out_r[dst_idx] = (fr - cfg.mean[0]) / cfg.std[0];
+      out_g[dst_idx] = (fg - cfg.mean[1]) / cfg.std[1];
+      out_b[dst_idx] = (fb - cfg.mean[2]) / cfg.std[2];
+    }
+  }
+  return true;
 }
 
 // ===========================================================================

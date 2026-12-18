@@ -105,6 +105,14 @@ g++ -std=c++17 -O1 -g -Wall -Wextra \
 "$out/test_vl_embed_engine"
 
 g++ -std=c++17 -O1 -g -Wall -Wextra \
+  -I"$inc" -I"$repo/native/include" -I"$repo/native/src" -I"$here" \
+  "$repo/native/src/clip_engine.cpp" "$repo/native/src/clip_c_api.cpp" "$repo/native/src/vision.cpp" \
+  "$here/fake_bm.cpp" "$here/test_clip_engine.cpp" \
+  -o "$out/test_clip_engine" -lpthread "$jpeg" -lz
+
+"$out/test_clip_engine"
+
+g++ -std=c++17 -O1 -g -Wall -Wextra \
   -I"$inc" -I"$repo/native/include" -I"$here" \
   "$repo/native/src/rerank_engine.cpp" "$here/fake_bm.cpp" "$here/test_rerank_omni.cpp" \
   -o "$out/test_rerank_omni" -lpthread
