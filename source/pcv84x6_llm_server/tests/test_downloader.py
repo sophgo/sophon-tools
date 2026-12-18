@@ -1214,7 +1214,7 @@ def test_v0674_lossless_catalog_contracts():
     )
     assert catalog_entry("qwen3-asr-0.6b")["md5"] == "f1c6e340d8b519fbc37e5036630600cb"
     assert catalog_entry("qwen3-asr-1.7b")["md5"] == "95c3aaf3d14935d583500908f8eda5a1"
-    assert len(CATALOG) == 18
+    assert len(CATALOG) == 23
 
 
 def test_official_qwen4_prefetch_table_checked_when_present(tmp_path):

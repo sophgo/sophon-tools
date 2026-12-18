@@ -318,6 +318,12 @@ def test_catalog_lists_the_release_models(client):
         "qwen3-embedding-0.6b",
         "wemm-embedding-omni-0.9b",
         "wemm-embedding-omni-3b",
+        # MYS-3603: CLIP / Chinese-CLIP / SigLIP 2 dual-tower image+text embeddings.
+        "siglip2-base-patch16-224",
+        "siglip2-so400m-patch14-384",
+        "chinese-clip-vit-base-patch16",
+        "clip-vit-large-patch14",
+        "clip-vit-base-patch32",
         "qwen3-reranker-0.6b",
         "qwen3-asr-0.6b", "qwen3-asr-1.7b", "fireredasr2-aed", "ppocrv6-medium",
         # Not chat (it cannot hold a conversation) and not `ocr` (that kind is
@@ -329,6 +335,17 @@ def test_catalog_lists_the_release_models(client):
     assert aux["qwen3-embedding-0.6b"]["kind"] == "embedding"
     assert aux["wemm-embedding-omni-0.9b"]["kind"] == "embedding"
     assert aux["wemm-embedding-omni-3b"]["kind"] == "embedding"
+    for mid in (
+        "siglip2-base-patch16-224",
+        "siglip2-so400m-patch14-384",
+        "chinese-clip-vit-base-patch16",
+        "clip-vit-large-patch14",
+        "clip-vit-base-patch32",
+    ):
+        assert aux[mid]["kind"] == "embedding"
+        assert aux[mid]["verified"] is True and aux[mid]["size_bytes"]
+        assert aux[mid]["prefix_cache"] is False
+        assert len(aux[mid]["files"]) == 5 and all(f["md5"] for f in aux[mid]["files"])
     assert aux["qwen3-reranker-0.6b"]["kind"] == "rerank"
     assert aux["qwen3-asr-0.6b"]["kind"] == "asr"
     assert aux["qwen3-asr-1.7b"]["kind"] == "asr"

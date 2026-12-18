@@ -1,11 +1,11 @@
-# CV84X6 全系 18 款模型上游权重源与编译 / 升级指南
+# CV84X6 全系 23 款模型上游权重源与编译 / 升级指南
 
-本文档记录 `cv84x6-llm-server` 官方目录全部 **18 款**静态融合模型的上游权重来源、量化说明以及基于 `zzttzzmyswy/tpu-mlir@master`（`tpu-mlir:1.30.2-38` 非 root 容器）的可复现编译与无损升级命令。
+本文档记录 `cv84x6-llm-server` 官方目录全部 **23 款**静态融合模型的上游权重来源、量化说明以及基于 `zzttzzmyswy/tpu-mlir@master`（`tpu-mlir:1.30.2-38` 非 root 容器）的可复现编译与无损升级命令。
 
-- **零精度妥协原则**：全部 10 款轻量/专用模型保持上游原生 `BF16` / `F16` 零量化；全部 6 款拥有官方/权威 INT4 上游的对话模型（`Qwen3.6`、`Huihui-Qwen3.6`、`MiniCPM-V-4.7`、`RedHatAI/Qwen3.8-27B`、`Qwen3.5-9B/4B`）均为零二次量化直通解包并完整保留上游原生 `BF16` 层；仅 `Qwen4-35B-A3B` 与 `Huihui-Qwen4-35B-A3B` 因上游未发布官方 INT4 且原生 `BF16` 主干 + `ple_bf16`（`38.15 GiB`）超出单板硬件物理容量，保留主干 `W4BF16` 与外置 `ple_w4.bin`（`9.83 GiB`），其余头尾与 `Tier-2 BF16 QSA` 均维持原生 `BF16`。
-- **多核宽与物理绑核**：所有 18 款模型均支持 `--num_core 1 | 2 | 4` 参数化静态编译，加载期通过服务参数 `--core-list` / `CV84X6_CORE_LIST` 或 `POST /api/models/{model_id}/load` 请求体 `{"core_list":[2,3]}` 绑定物理 NPU 核心区间，实现 `CV + VLM` 同板零干扰共存（详见 [`cv84x6-cores.md`](cv84x6-cores.md)）。
+- **零精度妥协原则**：全部 15 款轻量/专用模型（含 5 款 CLIP / Chinese-CLIP / SigLIP 2 双塔模型）保持上游原生 `BF16` / `F16` 零量化；全部 6 款拥有官方/权威 INT4 上游的对话模型（`Qwen3.6`、`Huihui-Qwen3.6`、`MiniCPM-V-4.7`、`RedHatAI/Qwen3.8-27B`、`Qwen3.5-9B/4B`）均为零二次量化直通解包并完整保留上游原生 `BF16` 层；仅 `Qwen4-35B-A3B` 与 `Huihui-Qwen4-35B-A3B` 因上游未发布官方 INT4 且原生 `BF16` 主干 + `ple_bf16`（`38.15 GiB`）超出单板硬件物理容量，保留主干 `W4BF16` 与外置 `ple_w4.bin`（`9.83 GiB`），其余头尾与 `Tier-2 BF16 QSA` 均维持原生 `BF16`。
+- **多核宽与物理绑核**：所有 23 款模型均支持 `--num_core 1 | 2 | 4` 参数化静态编译，加载期通过服务参数 `--core-list` / `CV84X6_CORE_LIST` 或 `POST /api/models/{model_id}/load` 请求体 `{"core_list":[2,3]}` 绑定物理 NPU 核心区间，实现 `CV + VLM` 同板零干扰共存（详见 [`cv84x6-cores.md`](cv84x6-cores.md)）。
 
-## 一、18 款模型上游权重源、量化说明与四核静态图规格
+## 一、23 款模型上游权重源、量化说明与四核静态图规格
 
 下表按四核生产构建汇总：**网络数**为 BModel 中 `Net` 数量，**档位数**为全部 `Net` 的 `Parameter` 总数（`PP-OCRv6 medium` 一行汇总 4 个 BModel 文件；两款 `Qwen4` 沿用基卷 29 个单核视觉档位）。
 
@@ -29,6 +29,11 @@
 | 16 | `ppocrv6-medium` | `PaddlePaddle/PP-OCRv6`（det/rec）+ `PaddlePaddle/PP-DocLayoutV4`（飞桨官方原版） | **否（det/rec 原生 F16，版面原生 BF16）** | 4 个 BModel / 15 档（det 736 + 12 档批处理 rec + DocLayoutV4） |
 | 17 | `paddleocr-vl-1.8` | `PaddlePaddle/PaddleOCR-VL-1.8`（飞桨官方原版 BF16） | **否（全网原生 BF16）** | 21 网 / 105 档（视觉 448/560/784 + `seq2048`） |
 | 18 | `valen-decision-1.5-0.8b` | `Valen-Team/Valen-Decision-1.5-0.8B`（官方原版 BF16/FP16） | **否（全网原生 BF16 骨干 + 无损 FP16→BF16 视觉）** | 8 网 / 42 档（4 核 PPL GDN + `seq2048` + 外置 `heads.npz`） |
+| 19 | `siglip2-base-patch16-224` | `google/siglip2-base-patch16-224`（Google 官方 Apache-2.0，rev `75de2d55ec2d`） | **否（全网原生 BF16，视觉 `LayerNorm` F32，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`vision_encoder` + `text_encoder`，`b=1/4/8` 权重共享） |
+| 20 | `siglip2-so400m-patch14-384` | `google/siglip2-so400m-patch14-384`（Google 官方 Apache-2.0，rev `e8e487298228`） | **否（全网原生 BF16，视觉 `LayerNorm` F32，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`vision_encoder` + `text_encoder`，`b=1/4/8` 权重共享） |
+| 21 | `chinese-clip-vit-base-patch16` | `OFA-Sys/chinese-clip-vit-base-patch16`（阿里达摩院官方 Apache-2.0，rev `36e679e65c2a`） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`vision_encoder` + `text_encoder`，`b=1/4/8` 权重共享） |
+| 22 | `clip-vit-large-patch14` | `openai/clip-vit-large-patch14`（OpenAI 官方 MIT，rev `32bd64288804`） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`vision_encoder` + `text_encoder`，`b=1/4/8` 权重共享） |
+| 23 | `clip-vit-base-patch32` | `openai/clip-vit-base-patch32`（OpenAI 官方 MIT，rev `3d74acf9a28c`） | **否（全网原生 BF16，外置 `EMBF v1` 词表）** | 2 网 / 6 档（`vision_encoder` + `text_encoder`，`b=1/4/8` 权重共享） |
 
 ## 二、编译容器与环境变量
 
@@ -138,7 +143,7 @@ python3 -u -m llm.Qwen4Upgrade --checkpoint /hf/Huihui-Qwen4-35B-A3B-abliterated
   --scratch /scratch/run-hh4 --num_core 4 --jobs 2
 ```
 
-## 四、轻量与专项辅助模型（10 款，从 Checkpoint / ONNX 直接构建）
+## 四、轻量与专项辅助模型（15 款，从 Checkpoint / ONNX 直接构建）
 
 以下全部命令均支持将 `--num_core 4` 替换为 `1` 或 `2` 生成对应核宽卷；输出目录需为空目录。
 
@@ -191,6 +196,19 @@ python3 -u -m llm.PPOCRv6 /data/ocr/ppocrv6_medium_det.onnx /data/ocr/ppocrv6_me
 # 18. PaddleOCR-VL-1.8（预填充、解码与视觉全原生 BF16）
 python3 -u -m llm.PaddleOCRVL18 /hf/PaddleOCR-VL-1.8 /job/deliverables/paddleocr-vl-1.8 \
   --prefill BF16 --decoder BF16 --vision BF16 --workers 2 --num_core 4
+
+# 19–23. CLIP / Chinese-CLIP / SigLIP 2 双塔家族（5 款统一入口，全原生 BF16，b=1/4/8 100% 权重共享）
+# 切换 --num_core 1 或 2 即可导出 1 核 / 2 核卷；--scratch 请指向 NVMe SSD 或 /tmp
+python3 -u -m llm.ClipFused4Core /hf/siglip2-base-patch16-224 /job/deliverables/siglip2-base-patch16-224 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+python3 -u -m llm.ClipFused4Core /hf/siglip2-so400m-patch14-384 /job/deliverables/siglip2-so400m-patch14-384 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+python3 -u -m llm.ClipFused4Core /hf/chinese-clip-vit-base-patch16 /job/deliverables/chinese-clip-vit-base-patch16 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+python3 -u -m llm.ClipFused4Core /hf/clip-vit-large-patch14 /job/deliverables/clip-vit-large-patch14 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
+python3 -u -m llm.ClipFused4Core /hf/clip-vit-base-patch32 /job/deliverables/clip-vit-base-patch32 \
+  --num_core 4 --batches 1,4,8 --workers 3 --scratch /tmp
 ```
 
 ## 五、编译后产物核验清单
