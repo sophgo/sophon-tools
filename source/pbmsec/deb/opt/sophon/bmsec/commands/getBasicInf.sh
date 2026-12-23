@@ -7,7 +7,13 @@
 unset seNCtrl_SUB_INFOS
 declare -a seNCtrl_SUB_INFOS
 
-. ${seNCtrl_PWD}/commands/runCmd.sh all "echo -n getbiNO0:;if [ -e /sys/class/bm-tpu/bm-tpu0/device/npu_usage ]; then cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage | grep -oE '[0-9]+' | head -1; else echo "NAN"; fi;\
+# getbiNO0：TPU 使用率（%）。探测顺序：先新版统一驱动 bm-sophon（CV84X6
+# 5.10.4-5b54a0e23 起 /sys/class/bm-sophon/bm-sophon0/device/npu_usage），
+# 不存在回退旧版 /sys/class/bm-tpu/bm-tpu0/device/npu_usage（旧 CV84X6 与
+# bm1684x/bm1688/cv186ah）。节点被门控（npu_usage_enable=0 时输出提示句/空）
+# 时写同目录 npu_usage_enable=1 并重读；重读后仍无 usage: 行（或两代均无节点）
+# 输出 NAN，绝不把门控提示句里的数字当读数。
+. ${seNCtrl_PWD}/commands/runCmd.sh all "echo -n getbiNO0:;npu_file=\"\";for f in /sys/class/bm-sophon/bm-sophon0/device/npu_usage /sys/class/bm-tpu/bm-tpu0/device/npu_usage; do if [ -r \"\$f\" ]; then npu_file=\"\$f\"; break; fi; done;npu_out=NAN;if [ -n \"\$npu_file\" ]; then val=\$(cat \"\$npu_file\" 2>/dev/null);case \"\$val\" in *usage:*) ;; *) if [ -e \"\${npu_file%/*}/npu_usage_enable\" ]; then echo 1 > \"\${npu_file%/*}/npu_usage_enable\" 2>/dev/null; val=\$(cat \"\$npu_file\" 2>/dev/null); fi;; esac;case \"\$val\" in *usage:*) npu_out=\$(echo \"\$val\" | grep -oE '[0-9]+' | head -1);; esac;fi;echo \"\$npu_out\";\
 echo -n getbiNO1:;mpstat -P ALL 1 1 | awk '/Average/ && /all/ {print 100 - \$12}';\
 echo -n getbiNO2:;free -m | awk '/Mem/ {printf \"%.2f\", (1 - (\$7/\$2)) * 100}';echo "";\
 echo -n getbiNO3:;result=\$(sudo cat /sys/kernel/debug/ion/bm_npu_heap_dump/summary 2>/dev/null | sed -n 's/.*rate:\([0-9]*\)%.*/\1/p');if [ -z \"\$result\" ]; then echo NAN; else echo \$result; fi;\

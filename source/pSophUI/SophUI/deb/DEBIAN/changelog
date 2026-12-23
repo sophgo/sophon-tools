@@ -1,3 +1,7 @@
+1.8.4
+
+support CV84X6 unified bm-sophon driver npu_usage path (fallback to legacy bm-tpu path)
+
 1.8.3
 
 read HDMI EDID from i2c bus 12 on cv84x6

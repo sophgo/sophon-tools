@@ -13,6 +13,48 @@ export SOPHON_QT_EN_ENABLE=0
 # 内嵌终端默认登陆用户
 export SOPHON_QT_LOGIN_USER="linaro"
 
+# TPU 使用率 sysfs 节点探测（CV84X6 新旧统一驱动兼容）。
+#   新版统一 bm-sophon 驱动（5.10.4-5b54a0e23 起，纯 SoC 与 SoC+PCIe EP 均切换）：
+#     /sys/class/bm-sophon/bm-sophon0/device/npu_usage
+#   旧版 bm-tpu 驱动（旧 CV84X6 固件与 bm1684x/bm1688/cv186ah）：
+#     /sys/class/bm-tpu/bm-tpu0/device/npu_usage
+# 先新后旧探测，均不存在时返回空串。SOPHON_QT_1 在子 bash 进程里执行，
+# 故辅助函数必须 export -f。
+function sophon_npu_usage_path() {
+        local p
+        for p in /sys/class/bm-sophon/bm-sophon0/device/npu_usage \
+                 /sys/class/bm-tpu/bm-tpu0/device/npu_usage; do
+                if [ -r "$p" ]; then
+                        echo "$p"
+                        return 0
+                fi
+        done
+        return 0
+}
+export -f sophon_npu_usage_path
+
+# [npu_usage 路径] -> 节点内容；CV84X6 门控（npu_usage_enable=0）时节点输出
+# "Please, set [Usage enable] to 1" 或空，此时写同目录 npu_usage_enable=1 并重读。
+function sophon_npu_usage_text() {
+        local p="${1:-}" s d
+        [ -n "$p" ] && [ -r "$p" ] || return 0
+        s=$(cat "$p" 2>/dev/null)
+        case "$s" in
+                *usage:*) ;;
+                *)
+                        d="${p%/*}"
+                        if [ -e "$d/npu_usage_enable" ]; then
+                                echo 1 > "$d/npu_usage_enable" 2>/dev/null
+                                s=$(cat "$p" 2>/dev/null)
+                        fi
+                        ;;
+        esac
+        case "$s" in
+                *usage:*) printf '%s\n' "$s" ;;
+        esac
+}
+export -f sophon_npu_usage_text
+
 # QT程序左下部分内容函数
 function SOPHON_QT_2() {
         if [[ "$SOPHON_QT_EN_ENABLE" == "1" ]]; then
@@ -59,8 +101,8 @@ if [ "$CPU_MODEL" == "bm1688" ] || [ "$CPU_MODEL" == "cv186ah" ] || [ "$CPU_MODE
                         echo "设备信息:"
                 fi
                 bm_get_basic_info | grep -v '\-\-\-';
-                # tpuU=$(cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage | awk '{print $1}' | awk -F':' '{print $2}');
-                tpuU=$(cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage | sed 's/^/\t/');
+                # TPU 使用率：优先 bm-sophon 新路径，回退 bm-tpu 旧路径
+                tpuU=$(sophon_npu_usage_text "$(sophon_npu_usage_path)" | sed 's/^/\t/');
                 cpuU=$(top -bin1 | grep "Cpu(s)" | awk '{print $2 + $4}');
                 echo "TPU(%):$tpuU";
                 echo "CPU(%):$cpuU";
@@ -145,7 +187,8 @@ else
                         echo "设备信息:"
                 fi
                 bm_get_basic_info | grep -v '\-\-\-';
-                tpuU=$(cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage | awk '{print $1}' | awk -F':' '{print $2}');
+                # TPU 使用率：优先 bm-sophon 新路径，回退 bm-tpu 旧路径
+                tpuU=$(sophon_npu_usage_text "$(sophon_npu_usage_path)" | awk '{print $1}' | awk -F':' '{print $2}');
                 cpuU=$(top -bin1 | grep "Cpu(s)" | awk '{print $2 + $4}');
                 chip_reg_flag=$(busybox devmem 0x50010000)
                 if [[ "$chip_reg_flag" == "0x16860000" ]]; then
