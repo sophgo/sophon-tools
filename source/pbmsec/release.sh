@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 cd "$SCRIPT_DIR"   # 相对路径全部以本脚本目录为基准，与其余子项目对齐
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ARCH="${1:-all}"
-BMSEC_PACKAGE_VERSION="${2:-1.6.5}"
+BMSEC_PACKAGE_VERSION="${2:-1.6.6}"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/output/pbmsec}"
 
 export CMD_PANDOC=$(command -v pandoc)

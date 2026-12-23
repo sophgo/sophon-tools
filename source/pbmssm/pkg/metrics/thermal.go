@@ -1,18 +1,31 @@
 package metrics
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+
+	"bmssm/logger"
 )
 
 // 热区 / TPU sysfs 路径常量。
 const (
 	chipTempPath  = "/sys/class/thermal/thermal_zone0/temp" // 芯片温度（milli-celsius）
 	boardTempPath = "/sys/class/thermal/thermal_zone1/temp" // 板温（milli-celsius）
-	npuUsagePath  = "/sys/class/bm-tpu/bm-tpu0/device/npu_usage"
-	tpuMemPath    = "/sys/kernel/debug/ion/bm_npu_heap_dump/total_mem"  // 需 root（bm1684/bm1684x）
-	tpuMemPathV2  = "/sys/kernel/debug/ion/cvi_npu_heap_dump/total_mem" // 需 root（cv 家族：bm1688/cv186ah/cv84x6）
+	// TPU 使用率节点。新版统一 bm-sophon 驱动（5.10.4-5b54a0e23 起，纯 SoC 与
+	// SoC+PCIe EP 均切换）在 /sys/class/bm-sophon/bm-sophon0/device/npu_usage；
+	// 旧版 bm-tpu 驱动在 /sys/class/bm-tpu/bm-tpu0/device/npu_usage（bm1684x /
+	// bm1688 / cv186ah 及旧 CV84X6 固件）。按顺序探测、先新后旧，向下兼容。
+	npuUsagePathBmSophon = "/sys/class/bm-sophon/bm-sophon0/device/npu_usage"
+	npuUsagePathBmTpu    = "/sys/class/bm-tpu/bm-tpu0/device/npu_usage"
+	tpuMemPath           = "/sys/kernel/debug/ion/bm_npu_heap_dump/total_mem"  // 需 root（bm1684/bm1684x）
+	tpuMemPathV2         = "/sys/kernel/debug/ion/cvi_npu_heap_dump/total_mem" // 需 root（cv 家族：bm1688/cv186ah/cv84x6）
 )
+
+// npuUsageCandidates 探测顺序：先新版统一驱动 bm-sophon，不存在时回退旧版 bm-tpu。
+// 变量形式便于单测临时替换为临时目录夹具。
+var npuUsageCandidates = []string{npuUsagePathBmSophon, npuUsagePathBmTpu}
 
 // ChipTemp 读取芯片温度（thermal_zone0），milli-celsius → 整数 ℃。
 // 对齐 pget_info：CHIP_TEMP=$(cat thermal_zone0/temp); /1000。
@@ -49,12 +62,65 @@ func (c *Collector) readTempC(path string) int {
 	return val / 1000
 }
 
+// npuUsageEnableWriter 写 npu_usage_enable 门控开关（测试可替换）。
+var npuUsageEnableWriter = os.WriteFile
+
+// npuUsageText 读取 TPU 使用率节点原文，依次探测候选路径（先 bm-sophon，后 bm-tpu），
+// 返回第一个可读节点的内容。
+// CV84X6 的 npu_usage 被驱动 timer_on 门控：npu_usage_enable 为 0 时节点输出
+// "Please, set [Usage enable] to 1" 而非数字。此时在同目录写 npu_usage_enable=1
+// 后重读一次（bmssm 以 root 运行；写入失败静默降级，不影响读取结果）。
+// 重读后仍不含 "usage:"（仍被门控 / 不可写）时返回空串，避免把提示句当数据。
+// 两代驱动均不可读时返回空串。
+func (c *Collector) npuUsageText() string {
+	if c.fr == nil {
+		return ""
+	}
+	for _, path := range npuUsageCandidates {
+		data, err := c.fr.ReadFile(path)
+		if err != nil {
+			continue // 该代驱动节点不存在，试下一个候选
+		}
+		s := strings.TrimSpace(string(data))
+		if !strings.Contains(s, "usage:") {
+			// 门控中（提示句或空内容）：使能后重读一次
+			c.enableNpuUsage(path)
+			data, err = c.fr.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			s = strings.TrimSpace(string(data))
+		}
+		if strings.Contains(s, "usage:") {
+			return s
+		}
+	}
+	return ""
+}
+
+// enableNpuUsage 对门控中的 npu_usage 节点写 npu_usage_enable=1（同目录）。
+// 同目录下不存在 npu_usage_enable（老驱动 / 非门控设备）时不写。
+func (c *Collector) enableNpuUsage(usagePath string) {
+	if c.fr == nil {
+		return
+	}
+	enablePath := filepath.Join(filepath.Dir(usagePath), "npu_usage_enable")
+	if _, err := c.fr.ReadFile(enablePath); err != nil {
+		return
+	}
+	if err := npuUsageEnableWriter(enablePath, []byte("1"), 0644); err != nil {
+		logger.Warn("metrics: write npu_usage_enable: %v", err)
+	}
+}
+
 // TPUUsage 读取 TPU 利用率。
-// 源：/sys/class/bm-tpu/bm-tpu0/device/npu_usage，内容形如 "usage:0 avusage:0"。
+// 源：/sys/class/bm-sophon/bm-sophon0/device/npu_usage（新版统一驱动）或
+// /sys/class/bm-tpu/bm-tpu0/device/npu_usage（旧版驱动），内容形如
+// "usage:0 avusage:0"（CV84X6 4 核后跟 4 行 coreN npu usage）。
 // 对齐 pget_info：取 "usage:" 后数字（百分比），丢弃 avusage。
 // 失败返 0。
 func (c *Collector) TPUUsage() int {
-	s := c.readStr(npuUsagePath)
+	s := c.npuUsageText()
 	if s == "" {
 		return 0
 	}
@@ -76,7 +142,7 @@ func (c *Collector) TPUUsage() int {
 // 源同 TPUUsage，取 "avusage:" 后数字（百分比）。
 // 失败返 0。
 func (c *Collector) TPUAverageUsage() int {
-	s := c.readStr(npuUsagePath)
+	s := c.npuUsageText()
 	if s == "" {
 		return 0
 	}

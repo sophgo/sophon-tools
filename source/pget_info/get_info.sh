@@ -1,6 +1,6 @@
 #!/bin/bash
 
-GET_INFO_VERSION="1.7.2"
+GET_INFO_VERSION="1.7.3"
 
 shopt -s compat31
 
@@ -50,6 +50,72 @@ function od_read_dec_big() {
 
 function write_to_file() {
     echo "$2" | tee "$1" &>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# TPU 使用率 sysfs 节点探测（CV84X6 新旧统一驱动兼容）
+#
+# 旧版 bm-tpu 驱动（如 5.10.4-ddbb41ac8）：
+#   /sys/class/bm-tpu/bm-tpu{k}/device/npu_usage
+# 新版统一 bm-sophon 驱动（5.10.4-5b54a0e23 起，纯 SoC 与 SoC+PCIe EP 均切换）：
+#   /sys/class/bm-sophon/bm-sophon{k}/device/npu_usage
+#   旧 /sys/class/bm-tpu/ 与 /proc/bmtpu/ 已不存在。
+# 统一「先 bm-sophon、不存在回退 bm-tpu」，保证旧版 CV84X6 固件与
+# BM1684X / BM1688 / CV186AH 零回归。同目录下的 npu_usage_enable /
+# npu_usage_interval 随驱动一起迁移，由 npu_usage 路径推导，不另行硬编码。
+
+# [芯片序号 k，默认 0] -> 可读的 npu_usage 路径；两代驱动均不存在时返回空串
+function get_npu_usage_path() {
+    local k="${1:-0}" p
+    for p in "/sys/class/bm-sophon/bm-sophon${k}/device/npu_usage" \
+             "/sys/class/bm-tpu/bm-tpu${k}/device/npu_usage"; do
+        if [ -r "${p}" ]; then
+            echo "${p}"
+            return 0
+        fi
+    done
+    return 0
+}
+
+# [npu_usage 路径] -> 原始内容（必要时先写 npu_usage_enable=1 再重读）
+# CV84X6 的 npu_usage 被驱动 timer_on 门控：npu_usage_enable 为 0 时节点输出
+# "Please, set [Usage enable] to 1"（或空），而非数字。监测线程 bm_monitor 一直在
+# 后台采样（约 10ms/次），使能后立即可读。仅当内容不含 "usage:"（门控提示/空）时
+# 才写同目录的 npu_usage_enable，已使能的设备不产生多余写操作；文件不存在或
+# 不可写时静默降级（不输出提示句/非数字内容）。
+function read_npu_usage() {
+    local p="${1:-}" s d
+    [ -n "${p}" ] && [ -r "${p}" ] || return 0
+    s=$(cat "${p}" 2>/dev/null)
+    case "${s}" in
+        *usage:*) ;;
+        *)
+            d="${p%/*}"
+            if [ -e "${d}/npu_usage_enable" ]; then
+                write_to_file "${d}/npu_usage_enable" 1
+                s=$(cat "${p}" 2>/dev/null)
+            fi
+            ;;
+    esac
+    case "${s}" in
+        *usage:*) printf '%s\n' "${s}" ;;
+    esac
+}
+
+# [npu_usage 路径] -> 空格分隔的使用率数值（%），读不到返回空串
+# 输出格式各代驱动一致：
+#   usage:0 avusage:2
+#   core0 npu usage : 0        average: 2
+#   ...（CV84X6 4 核共 5 行）
+# 每行取第一个冒号后的第一个数：首行取 usage（丢弃 avusage），各 core 行取即时值。
+# 统一按行取数并以空格连接：单行的 bm1684/bm1684x 输出 "0"，CV84X6 输出
+# "0 0 0 0 0"，不会把多行换行带进 KEY|VALUE| 行格式。
+function parse_npu_usage() {
+    local p="${1:-}" s
+    s=$(read_npu_usage "${p}")
+    [ -n "${s}" ] || return 0
+    printf '%s\n' "${s}" | awk -F':' '{print $2}' | awk '{print $1}' \
+        | tr '\n' ' ' | sed 's/ *$//'
 }
 
 # VPSS 各部件使用率（%），按 vppinfo 中的 id 升序、逗号分隔（形如 `0,0,0`），
@@ -123,10 +189,10 @@ function get_ion_usage()
 # ---------------------------------------------------------------------------
 # /proc/bmtpu —— CV84X6（CV84X2）TPU 运行时状态
 #
-# /proc/bmtpu 由 libsophon 的 bmtpu 驱动在 84x6 的 chip_specific_init 里建
-# （driver/84x6/84x6_debug.c bmdev_test_proc_init / bmdev_scaler_log_init），
-# 只有 84x6、且无论 SOC 还是 PCIE 模式都会建。各文件性质（2026-10-28 于
-# 10.42.0.242 真机 + libsophon 0x4.15 源码逐项核实）：
+# 旧版 bm-tpu 驱动在 /proc/bmtpu 下建；新版统一 bm-sophon 驱动（5.10.4-5b54a0e23 起）
+# 已取消 /proc/bmtpu，改为 /proc/bmsophon/card{i}/bmsophon{k}/（纯 SoC 为
+# card0/bmsophon0）。目录由 get_bmtpu_proc_dir 自动探测，两代驱动都能取到。
+# 各文件性质（2026-10-28 于 10.42.0.242 真机 + libsophon 0x4.15 源码逐项核实）：
 #
 #   scaler_info      0666  固件侧（C906 bmcpu）每核一份共享内存统计的只读快照：
 #                          固件版本/编译时间、running_flag（当前执行到哪一步）、
@@ -267,12 +333,35 @@ function parse_bmtpu_kernel_info() {
 # 汇总成 KEY|VALUE| 行。目录可用 GET_INFO_BMTPU_DIR 覆盖（测试用），
 # 采样窗口用 GET_INFO_BMTPU_INTERVAL 覆盖。
 #
+# 目录探测（新旧驱动兼容）：
+#   旧版 bm-tpu 驱动   → /proc/bmtpu
+#   新版 bm-sophon 驱动 → /proc/bmsophon/card{i}/bmsophon{k}（SoC 为 card0/bmsophon0）
+# 只探测白名单文件 scaler_info / kernel_info 所在目录，绝不触碰 bmdi_api_info。
+function get_bmtpu_proc_dir() {
+    local d
+    if [ -d /proc/bmtpu ]; then
+        echo "/proc/bmtpu"
+        return 0
+    fi
+    # 新版统一驱动：SoC 芯片为 card0/bmsophon0，优先取它，避免双芯机误采 PCIe EP
+    for d in /proc/bmsophon/card0/bmsophon0 /proc/bmsophon/card*/bmsophon*; do
+        [ -d "${d}" ] || continue
+        if [ -r "${d}/scaler_info" ] || [ -r "${d}/kernel_info" ]; then
+            echo "${d}"
+            return 0
+        fi
+    done
+    return 0
+}
+
 # 速率窗口默认 1.0s：LLM 推理单次 launch 约 90ms 且成批出现（真机 bmrt_test 实测），
 # 窗口太短会频繁落在两批之间的空档里读出 0，让人误判成 TPU 停了。1s 能覆盖约 10 次
 # launch，读数稳定；相对 get_info 自身的耗时（CPU 采样已占 0.5s）也可接受。
 function collect_bmtpu_metrics() {
     local dir interval rows rows2 sum1 sum2 st line idx _f _b rf uf _r _p rate q t1 t2
-    dir="${GET_INFO_BMTPU_DIR:-/proc/bmtpu}"
+    dir="${GET_INFO_BMTPU_DIR:-}"
+    [ -n "${dir}" ] || dir=$(get_bmtpu_proc_dir)
+    [ -n "${dir}" ] || return 0
     interval="${GET_INFO_BMTPU_INTERVAL:-1.0}"
 
     rows=$(parse_bmtpu_scaler_info "${dir}/scaler_info")
@@ -1262,35 +1351,32 @@ if [[ "${WORK_MODE}" == "SOC" ]]; then
         fi
 fi
 
-# TPU_RUNTIME —— 来自 /proc/bmtpu（仅 CV84X6）
+# TPU_RUNTIME —— 来自 /proc/bmtpu 或 /proc/bmsophon/...（仅 CV84X6）
 # 与后面 TPU_USAGE 互补：TPU_USAGE 是内核采样出来的利用率百分比，反映"有多忙"；
 # 这一段补的是"TPU 到底在不在正常工作"：固件版本、每核跑到了哪一步、下发队列有没有积压。
 # 利用率 0% 既可能是真空闲，也可能是固件崩了/卡死，只有这段能区分。
 # 输出条目不固定（4 核机型 4 条、异常时才出现的 key 不输出到空行），故单独成段。
 TPU_BMTPU_LINES=""
 if [[ "${WORK_MODE}" == "SOC" ]] && [[ "${CPU_MODEL}" == "cv84x6" ]]; then
-    # /proc/bmtpu 及其下 0444/0666 文件非 root 也可读（实测 linaro 用户可读），
-    # 但驱动没起来时整个目录不存在 —— collect 内部判空后返回空，不报错。
-    if [ -d /proc/bmtpu ]; then
+    # 新版统一 bm-sophon 驱动下 /proc/bmtpu 已不存在，改在
+    # /proc/bmsophon/card{i}/bmsophon{k}（SoC 为 card0/bmsophon0）；旧驱动仍为
+    # /proc/bmtpu。两者都只读 scaler_info / kernel_info，且非 root 可读（实测
+    # linaro 用户可读）；驱动没起来时目录不存在 —— collect 内部判空后返回空，不报错。
+    if [ -n "$(get_bmtpu_proc_dir)" ]; then
         TPU_BMTPU_LINES=$(collect_bmtpu_metrics)
     fi
 fi
 
 # TPU_USAGE
+# 探测顺序：先新版统一驱动 /sys/class/bm-sophon/bm-sophon0，不存在回退旧版
+# /sys/class/bm-tpu/bm-tpu0（兼容旧 CV84X6 固件与 BM1684X/BM1688/CV186AH）。
 TPU_USAGE=""
 if [[ "${WORK_MODE}" == "SOC" ]]; then
-    if [[ "${CPU_MODEL}" == "cv84x6" ]]; then
-        # CV84X6 的 npu_usage 被 driver 的 timer_on 门控（libsophon bm_attr.c npu_usage_show：
-        # timer_on==0 时输出 "Please, set [Usage enable] to 1"，默认 0）→ 直接读恒为空。
-        # 监测线程 bm_monitor 一直在后台采样（约 10ms/次），使能后立即可读：
-        #   echo 1 > /sys/class/bm-tpu/bm-tpu0/device/npu_usage_enable
-        write_to_file /sys/class/bm-tpu/bm-tpu0/device/npu_usage_enable 1
+    _npu_usage_path=$(get_npu_usage_path 0)
+    if [[ -n "${_npu_usage_path}" ]]; then
+        TPU_USAGE=$(parse_npu_usage "${_npu_usage_path}")
     fi
-    if [[ "${SOC_FAMILY}" == "cv" ]]; then
-        TPU_USAGE=$(cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage 2>/dev/null| awk -F':' '{print $2}' | awk '{print $1}' | tr '\n' ' ' | sed 's/ *$//')
-    else
-        TPU_USAGE=$(cat /sys/class/bm-tpu/bm-tpu0/device/npu_usage 2>/dev/null| awk -F':' '{print $2}' | awk '{print $1}')
-    fi
+    unset _npu_usage_path
 fi
 
 # VPU_USAGE
@@ -1464,7 +1550,14 @@ if [[ "${WORK_MODE}" == "PCIE" ]]; then
             CARD_DATA["${i}_TPU_FREQ"]+="$(cat /proc/bmsophon/card${i}/bmsophon${k}/clk | grep ^tpu: | awk '{print $2}') "
             CARD_DATA["${i}_VPU_FREQ"]+="$(cat /proc/bmsophon/card${i}/bmsophon${k}/clk | grep ^vpu: | awk '{print $2}') "
             CARD_DATA["${i}_DDR_FREQ"]+="$(cat /proc/bmsophon/card${i}/bmsophon${k}/clk | grep ^ddr: | awk '{print $2}') "
-            CARD_DATA["${i}_TPU_USAGE"]+="$(cat /sys/class/bm-sophon/bm-sophon${k}/device/npu_usage | awk -F':' '{print $2}' | awk '{print $1}') "
+            _npu_usage_path=$(get_npu_usage_path "${k}")
+            if [[ -n "${_npu_usage_path}" ]]; then
+                # 每芯片取首个 usage 值（CV84X6 为 5 行多核格式，取首行 usage:）
+                CARD_DATA["${i}_TPU_USAGE"]+="$(parse_npu_usage "${_npu_usage_path}" | awk '{print $1}') "
+            else
+                CARD_DATA["${i}_TPU_USAGE"]+=" "
+            fi
+            unset _npu_usage_path
             CARD_DATA["${i}_VPU_USAGE"]+="$(cat /proc/bmsophon/card${i}/bmsophon${k}/media | tr -d '\n' | grep -ao ':[0-9]*%' | tr -d ':' | tr '\n' ',' | tr -d '%' | sed 's/,$//'; echo ' ')"
             CARD_DATA["${i}_JPU_USAGE"]+="$(cat /proc/bmsophon/card${i}/bmsophon${k}/jpu | tr -d '\n' | grep -ao ':[0-9]*%' | tr -d ':' | tr '\n' ',' | tr -d '%' | sed 's/,$//'; echo ' ')"
         done

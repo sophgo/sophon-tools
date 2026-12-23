@@ -86,7 +86,8 @@ VDDC_VOLTAGE(mV)|980|
 
 CV84X6 的 `TPU_USAGE(%)` 是内核采样出的利用率，只说明"有多忙"，不说明"还活着没有"：
 利用率 0% 既可能是真空闲，也可能是 TPU 固件崩了、或某次 kernel 卡住不返回。
-`/proc/bmtpu/` 提供的就是后者，脚本在 `TPU_USAGE` 之后输出以下字段（仅 CV84X6）：
+驱动提供的运行时状态目录（旧版 `/proc/bmtpu/`，新版统一 bm-sophon 驱动改为
+`/proc/bmsophon/card0/bmsophon0/`）提供的就是后者，脚本在 `TPU_USAGE` 之后输出以下字段（仅 CV84X6）：
 
 | 字段 | 含义 | 来源 |
 | --- | --- | --- |
@@ -118,6 +119,27 @@ at virtual address 0000000000002014`，实测复现两次）。`shmpacket` / `tx
 
 `GET_INFO_BMTPU_INTERVAL` 可覆盖速率采样窗口（默认 `1.0` 秒，单位秒）。
 窗口太短会在突发式推理的两批之间读出 0，容易被误判成 TPU 停了。
+
+#### CV84X6 TPU 使用率路径（新旧统一驱动兼容）
+
+CV84X6 新版统一 `bm-sophon` 驱动（5.10.4-5b54a0e23 起，纯 SoC 与 SoC+PCIe EP 均切换）
+取消了 `/sys/class/bm-tpu/` 与 `/proc/bmtpu/`，节点整体迁移：
+
+| 内容 | 旧版 bm-tpu 驱动 | 新版 bm-sophon 驱动 |
+| --- | --- | --- |
+| TPU 使用率 | `/sys/class/bm-tpu/bm-tpu0/device/npu_usage` | `/sys/class/bm-sophon/bm-sophon0/device/npu_usage` |
+| 门控开关 | 同目录 `npu_usage_enable` | 同目录 `npu_usage_enable` |
+| 运行时 proc | `/proc/bmtpu/` | `/proc/bmsophon/card{i}/bmsophon{k}/`（SoC 为 `card0/bmsophon0`） |
+| 字符设备 | `/dev/bm-tpu0` | `/dev/bm-sophon0`（SoC）、`/dev/bm-sophon1`（PCIe EP） |
+
+脚本统一「先探测 `bm-sophon`，不存在时回退 `bm-tpu`」：旧版 CV84X6 固件与
+BM1684X / BM1688 / CV186AH 零回归。`npu_usage` 内容格式两代一致（CV84X6 4 核为 5 行：
+`usage:0 avusage:2` + `core0..3 npu usage`），`TPU_USAGE(%)` 解析为
+`usage core0 core1 core2 core3`（空格分隔，单行的 bm1684x/bm1688 仍为单值）。
+`npu_usage_enable` 仅当节点输出门控提示句（`Please, set [Usage enable] to 1`）或空内容时才写 `1`，
+已使能设备不产生多余写操作。
+
+回归测试：`bash source/pget_info/tests/check_npu_usage_path.sh`（无需开发板）。
 
 ``` bash
 root@cv84x6:~$ sudo bash get_info.sh | grep -E "^TPU_"

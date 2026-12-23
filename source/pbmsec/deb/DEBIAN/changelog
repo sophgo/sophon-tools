@@ -1,5 +1,8 @@
 bmsec
 
+1.6.6:
+  * getBasicInfo: support CV84X6 unified bm-sophon driver npu_usage path (fallback to legacy bm-tpu path)
+
 1.6.5:
   * bundle socbak 1.6.1 with the OTA 1.5.9 firmware write and recovery fixes
 
