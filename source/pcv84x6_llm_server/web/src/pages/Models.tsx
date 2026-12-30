@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   api, anyModelBusy, fmtBytes, kindOf, OPERATION_POLL_MS, operationElapsed,
-  type CatalogModel, type DownloadJob, type Model,
+  type CatalogModel, type DownloadJob, type LegacyBModel, type Model, type ReservedPlugin,
 } from '../api'
-import { KIND_LABEL, KIND_ROUTE, KIND_TABS, tabOfModel, type KindTab } from '../components/kinds'
+import { KIND_ROUTE, KIND_TABS, tabOfModel, type KindTab } from '../components/kinds'
 import ModelSettings from '../components/ModelSettings'
 
 const TAB_KEY = 'cv84x6.models.tab'
@@ -13,33 +13,53 @@ function initialTab(): KindTab {
   return KIND_TABS.some((t) => t.id === saved) ? (saved as KindTab) : 'chat'
 }
 
-/** The rows of a model card's spec table that mean something for its kind.
- *  `context_length` is a different limit per kind (a chat window, an input
- *  cap, the OCR detector's side), so its label says which. */
+/** Format hardware placement badge (core_list + multi_mode). */
+function placementLabel(m: Model): string {
+  const mode = m.effective?.multi_mode ?? m.multi_mode ?? 'none'
+  const devs = m.effective?.multi_devices ?? m.multi_devices
+  const cores = m.effective?.core_list ?? m.core_list
+  const parts: string[] = []
+  if (mode && mode !== 'none') {
+    parts.push(`${mode.toUpperCase()}=${devs?.length ?? 2}${devs ? ` [${devs.join(',')}]` : ''}`)
+  } else {
+    parts.push('单芯')
+  }
+  if (cores && cores.length) parts.push(`${cores.length} 核 [${cores.join(',')}]`)
+  else parts.push('默认 4 核')
+  return parts.join(' · ')
+}
+
+/** The rows of a model card's spec table that mean something for its kind. */
 function specRows(m: Model): [string, string][] {
   const kind = kindOf(m)
-  const ctx = m.context_length
+  const ctx = m.effective?.context_length ?? m.context_length
+  const rows: [string, string][] = []
+  if (m.architecture || m.quant) {
+    rows.push(['格式 / 量化', [m.architecture || 'GGUF', m.quant].filter(Boolean).join(' · ')])
+  }
   switch (kind) {
     case 'chat':
-      return [['上下文', ctx ? `${ctx} token` : '未知']]
+      rows.push(['上下文', ctx ? `${ctx} token` : '默认'])
+      break
     case 'embedding':
-      return [
-        ['单条最长', ctx ? `${ctx} token` : '未知'],
-        ['向量维度', m.hidden_size ? String(m.hidden_size) : m.loaded ? '未知' : '加载后可知'],
-      ]
+      rows.push(['单条最长', ctx ? `${ctx} token` : '默认'])
+      rows.push(['向量维度', m.hidden_size ? String(m.hidden_size) : m.loaded ? '未知' : '加载后可知'])
+      break
     case 'rerank':
-      return [['每对最长', ctx ? `${ctx} token（查询 + 文档）` : '未知']]
+      rows.push(['每对最长', ctx ? `${ctx} token（查询 + 文档）` : '默认'])
+      break
     case 'asr':
-      return [['单段音频', '≤ 30 秒，长音频自动切段']]
+      rows.push(['推理引擎', m.runtime_plugin === 'whisper' ? 'whisper.cpp' : 'llama.cpp (Qwen3-ASR)'])
+      break
     case 'ocr':
-      return [['网络文件', `${m.bmodel_files?.length ?? 1} 个（检测 + 识别）`]]
-    case 'ocr_vl':
-      return [['上下文', ctx ? `${ctx} token` : '未知']]
-    case 'decisions':
-      // One forward answers the whole request: `context` is the prompt window,
-      // not a conversation length, and there is no output to cap.
-      return [['单次请求', ctx ? `≤ ${ctx} token` : '未知']]
+      rows.push(['视觉管线', m.mmproj_file ? `VLM-OCR (${m.mmproj_file})` : 'VLM-OCR'])
+      break
   }
+  if (m.mmproj_file && kind !== 'ocr') {
+    rows.push(['多模态投影', m.mmproj_file])
+  }
+  rows.push(['核组 / 多芯', placementLabel(m)])
+  return rows
 }
 
 /** Independent operations can overlap (two models may load at once, and a
@@ -90,6 +110,8 @@ function untilText(epoch: number): string {
 
 export default function Models() {
   const [models, setModels] = useState<Model[]>([])
+  const [legacyBmodels, setLegacyBmodels] = useState<LegacyBModel[]>([])
+  const [reservedPlugins, setReservedPlugins] = useState<ReservedPlugin[]>([])
   const [err, setErr] = useState('')
   // Which row the operator just clicked. Cleared as soon as the backend
   // reports the operation, or when the request settles -- never the source of
@@ -130,6 +152,8 @@ export default function Models() {
     try {
       const r = await api.models()
       setModels(r.models)
+      setLegacyBmodels(r.legacy_bmodels ?? [])
+      setReservedPlugins(r.reserved_plugins ?? [])
       setErr('')
     } catch (e) {
       setErr(e instanceof Error ? e.message : '读取失败')
@@ -287,11 +311,13 @@ export default function Models() {
   const current = KIND_TABS.find((t) => t.id === tab) ?? KIND_TABS[0]
   const inTab = (m: { kind?: string | null }) => tabOfModel(m) === tab
   const tabModels = models.filter(inTab)
-  const tabCatalog = catalog.filter(inTab)
+  const activeCatalog = catalog.filter((c) => !c.reserved)
+  const reservedCatalog = catalog.filter((c) => !!c.reserved)
+  const tabCatalog = activeCatalog.filter(inTab)
   // A job is shown on the tab of the catalogue entry it downloads. A URL
   // download has no entry, and its kind is only known once the file lands, so
   // it is shown on every tab rather than on none.
-  const catalogTab = new Map(catalog.map((c) => [c.id, tabOfModel(c)]))
+  const catalogTab = new Map(activeCatalog.map((c) => [c.id, tabOfModel(c)]))
   const tabJobs = jobs.filter((j) => (catalogTab.get(j.name) ?? tab) === tab)
   const isChat = tab === 'chat'
 
@@ -299,9 +325,41 @@ export default function Models() {
     <>
       <h1>模型</h1>
       <p className="sub">
-        从模型目录扫描到 {models.length} 个模型，共 {fmtBytes(totalModels)}；已加载 {loadedCount} 个。
-        加载会把权重映射进设备内存（NPU 与 VPP）：加载前按两个堆的剩余量和最大连续块检查，放不下会说明差多少；每个模型还可以在「设置」里配置内存上限。
+        从模型目录扫描到 {models.length} 个 GGUF 模型，共 {fmtBytes(totalModels)}；已加载 {loadedCount} 个。
+        v1.0.0 全量采用 <code>llama.cpp + libggml-cv84x6.so</code> 架构，免编译直挂任意 <code>.gguf</code>（单文件/分片 + 可选 <code>mmproj</code>），支持真实采样、1/2/4 核组与多芯并行。
       </p>
+
+      {legacyBmodels.length > 0 && (
+        <div className="card" style={{ marginBottom: 'var(--s-4)', borderColor: 'var(--warn-line)', background: 'var(--warn-bg)' }}
+             data-testid="legacy-bmodels-banner">
+          <div className="row" style={{ marginBottom: 'var(--s-2)' }}>
+            <span className="pill warn"><span className="dot" />旧版 BModel 只读提示</span>
+            <strong style={{ fontSize: 'var(--t-sm)' }}>
+              扫描到 {legacyBmodels.length} 个遗留 <code>.bmodel</code> 目录（已保留原文件，绝不自动删除）
+            </strong>
+          </div>
+          <p className="note" style={{ marginBottom: 'var(--s-2)' }}>
+            {legacyBmodels[0]?.message || 'v1.0.0 已切换 GGUF 架构，旧 .bmodel 不再加载，请拉取对应 GGUF 模型或手工清理'}
+          </p>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr><th>旧目录名</th><th>文件数</th><th className="num">占用空间</th><th>状态</th></tr>
+              </thead>
+              <tbody>
+                {legacyBmodels.map((b) => (
+                  <tr key={b.id} data-testid={`legacy-bmodel-${b.id}`}>
+                    <td className="mono">{b.id}</td>
+                    <td>{b.bmodel_files.length} 个 .bmodel</td>
+                    <td className="num">{fmtBytes(b.size_bytes)}</td>
+                    <td className="muted">只读保留 · 不再加载</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* One tab per family. The badge is the loaded count -- the number an
           operator scans for -- and a spinner marks a tab with work in flight,
@@ -345,30 +403,34 @@ export default function Models() {
           <button className="btn ghost sm" onClick={() => void refresh()}>重新扫描目录</button>
         </div>
         <p className="note" style={{ marginBottom: 'var(--s-3)' }}>
-          设备平时离线，下载需要临时连通。dfss 是 sophon-demo 使用的官方分发通道；
-          内网制品服务器请选 URL。
+          官方 DFSS GGUF 目录覆盖全量已验证模型，支持一键下载与 SHA-256 校验；也可手工放入任意 <code>.gguf</code>（含分片与可选 <code>mmproj</code>）至 <code>models/&lt;模型名&gt;/</code> 自动发现。
         </p>
         {tabCatalog.length > 0 ? (
           <div className="table-wrap" style={{ marginBottom: 'var(--s-3)' }}>
           <table className="catalog" data-testid="catalog-table">
             {isChat ? (
-              <thead><tr><th>本版本支持的模型</th><th className="num">上下文</th><th>前缀缓存</th><th className="num">大小</th><th>视觉</th><th></th></tr></thead>
+              <thead><tr><th>官方 DFSS GGUF 模型</th><th>量化</th><th className="num">上下文</th><th className="num">大小</th><th>能力</th><th></th></tr></thead>
             ) : (
-              <thead><tr><th>本版本支持的模型</th><th>接口</th><th className="num">大小</th><th></th></tr></thead>
+              <thead><tr><th>官方 DFSS GGUF 模型</th><th>量化</th><th>接口</th><th className="num">大小</th><th></th></tr></thead>
             )}
             <tbody>
               {tabCatalog.map((c) => (
                 <tr key={c.id} data-testid={`catalog-row-${c.id}`}>
                   <td>
                     {c.title}
-                    {!c.verified && <span className="note" style={{ display: 'inline' }}>（同结构，未在板上实测）</span>}
+                    {c.sha256 && <span className="pill tiny" style={{ marginLeft: 6 }} title={`SHA-256: ${c.sha256}`}>SHA-256</span>}
                   </td>
+                  <td className="mono" style={{ whiteSpace: 'nowrap' }}>{c.quant || 'GGUF'}</td>
                   {isChat ? (
                     <>
                       <td className="num">{c.context ?? '—'}</td>
-                      <td>{c.prefix_cache ? '支持' : '—'}</td>
                       <td className="num" style={{ whiteSpace: 'nowrap' }}>{c.size_bytes ? fmtBytes(c.size_bytes) : '—'}</td>
-                      <td>{c.vision ? '支持' : '—'}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        {c.vision && <span className="pill tiny">视觉</span>}
+                        {c.audio && <span className="pill tiny" style={{ marginLeft: 4 }}>音频</span>}
+                        {c.moe && <span className="pill tiny" style={{ marginLeft: 4 }}>MoE</span>}
+                        {!c.vision && !c.audio && !c.moe && '文本'}
+                      </td>
                     </>
                   ) : (
                     <>
@@ -442,8 +504,8 @@ export default function Models() {
           </select>
           <input
             placeholder={dlKind === 'dfss'
-              ? 'open@sophgo.com:/ext_model_information/LLM/LLM-TPU/xxx.bmodel'
-              : 'http://192.168.1.10/models/xxx.bmodel'}
+              ? 'open@sophgo.com:/ext_model_information/LLM/GGUF/qwen3.5/Qwen3.5-9B-Q4_K_M.gguf'
+              : 'http://192.168.1.10/models/model.gguf'}
             value={dlUrl}
             onChange={(e) => setDlUrl(e.target.value)}
             aria-label="模型地址"
@@ -456,7 +518,7 @@ export default function Models() {
                   disabled={!dlUrl.trim() || !dlName.trim()}>开始下载</button>
         </div>
         <p className="note" style={{ marginTop: 'var(--s-2)' }}>
-          模型类型由 bmodel 文件名自动识别，下载完成后出现在对应的页签里。
+          模型架构、模态与上下文长度直接从 GGUF 头部元数据自动识别，无需手动提供 tokenizer / config 目录。
         </p>
         {orphanBytes > 0 && (
           <p className="note" style={{ marginTop: 'var(--s-3)' }}>
@@ -512,10 +574,10 @@ export default function Models() {
       {tabModels.length === 0 ? (
         <div className="card" data-testid="model-empty">
           <div className="empty">
-            <strong>{models.length === 0 ? '模型目录里还没有模型' : `还没有${current.label}模型`}</strong>
+            <strong>{models.length === 0 ? '模型目录里还没有 GGUF 模型' : `还没有${current.label}模型`}</strong>
             {tabCatalog.some((c) => c.dfss)
-              ? <>点上面目录里的「dfss 下载」一键获取；也可以把 bmodel 放到 <code>models/&lt;模型名&gt;/</code> 下，再点「重新扫描目录」。</>
-              : <>把 bmodel 和它的 config 目录放到 <code>models/&lt;模型名&gt;/</code> 下，然后点「重新扫描目录」。</>}
+              ? <>点上面目录里的「dfss 下载」一键获取；也可以把任意 <code>.gguf</code>（含分片或 <code>mmproj</code>）放到 <code>models/&lt;模型名&gt;/</code> 下，再点「重新扫描目录」。</>
+              : <>把 <code>.gguf</code>（或 Whisper <code>.bin</code>）放到 <code>models/&lt;模型名&gt;/</code> 下，然后点「重新扫描目录」。</>}
           </div>
         </div>
       ) : (
@@ -548,7 +610,7 @@ export default function Models() {
                   <span className="note">已 {operationElapsed(m.operation_since)}</span>
                 )}
                 {m.supports_vision && kindOf(m) === 'chat' && <span className="pill">VLM</span>}
-                {kindOf(m) === 'ocr_vl' && <span className="pill">{KIND_LABEL.ocr_vl}</span>}
+                {m.supports_audio && <span className="pill">Audio</span>}
               </div>
 
               <table className="kv">
@@ -558,7 +620,7 @@ export default function Models() {
                     <tr key={k}><th>{k}</th><td className="num">{v}</td></tr>
                   ))}
                   <tr><th>接口</th><td className="num mono">{KIND_ROUTE[kindOf(m)]}</td></tr>
-                  <tr><th>配置</th><td className="num">{m.has_config ? '有 config/' : <span className="err-text">缺 config/</span>}</td></tr>
+                  <tr><th>权重文件</th><td className="num">{m.has_config ? `${m.gguf_files?.length ?? 1} 个完整` : <span className="err-text">缺少分片</span>}</td></tr>
                   {m.loaded && m.port && <tr><th>worker 端口</th><td className="num mono">{m.port}</td></tr>}
                   {m.load_seconds !== null && <tr><th>加载耗时</th><td className="num">{m.load_seconds}s</td></tr>}
                   {m.loaded && m.last_used_at && (
@@ -657,7 +719,9 @@ export default function Models() {
               </div>
               {!m.has_config && (
                 <p className="note" style={{ marginTop: 'var(--s-3)' }}>
-                  缺少配置目录（tokenizer / 预处理配置），无法加载。
+                  {m.missing_shards?.length
+                    ? `缺少分片文件：${m.missing_shards.join('、')}，无法加载。`
+                    : '模型权重文件不完整，无法加载。'}
                 </p>
               )}
               {settingsFor === m.id && (
@@ -666,6 +730,42 @@ export default function Models() {
             </div>
             )
           })}
+        </div>
+      )}
+
+      {(reservedPlugins.length > 0 || reservedCatalog.length > 0) && (
+        <div className="card" style={{ marginTop: 'var(--s-4)' }} data-testid="reserved-plugins">
+          <h2 style={{ marginBottom: 'var(--s-2)' }}>架构预留插件位</h2>
+          <p className="note" style={{ marginBottom: 'var(--s-2)' }}>
+            进程监督器已预留以下模态扩展接口（当前版本端点返回 501，预留目录仅作只读展示、不提供下载），将在后续版本接入：
+          </p>
+          <div className="row" style={{ gap: 'var(--s-2)', flexWrap: 'wrap', marginBottom: reservedCatalog.length > 0 ? 'var(--s-3)' : 0 }}>
+            {reservedPlugins.map((p) => (
+              <span key={p.name} className="pill" title={p.description}>
+                {p.name} · <span className="mono">{p.endpoint}</span>（预留）
+              </span>
+            ))}
+          </div>
+          {reservedCatalog.length > 0 && (
+            <div className="table-wrap">
+              <table className="catalog" data-testid="reserved-catalog-table">
+                <thead>
+                  <tr><th>预留目录模型（只读参考）</th><th>类型</th><th>量化</th><th className="num">大小</th><th>状态</th></tr>
+                </thead>
+                <tbody>
+                  {reservedCatalog.map((c) => (
+                    <tr key={c.id} data-testid={`reserved-row-${c.id}`}>
+                      <td>{c.title}</td>
+                      <td className="mono">{c.kind}</td>
+                      <td className="mono">{c.quant || 'GGUF'}</td>
+                      <td className="num" style={{ whiteSpace: 'nowrap' }}>{c.size_bytes ? fmtBytes(c.size_bytes) : '—'}</td>
+                      <td className="muted" style={{ whiteSpace: 'nowrap' }}>预留（只读）</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

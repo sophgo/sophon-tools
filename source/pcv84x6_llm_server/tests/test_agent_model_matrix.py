@@ -339,25 +339,14 @@ def _entry_for(spec, cfg, model_id: str) -> dict:
 @pytest.mark.parametrize("spec", SPECS, ids=SPEC_IDS)
 @pytest.mark.parametrize(
     "model_id",
-    # Chat models only: an embedding or rerank model is not a choice an agent may
-    # be configured with (it cannot answer a chat turn), so `model_choices()`
-    # deliberately omits it and there is no config to inspect.
-    [c["id"] for c in CATALOG if c.get("kind", "chat") == "chat"])
+    [c["id"] for c in CATALOG if c.get("kind", "chat") == "chat" and c.get("vision")])
 def test_an_installed_but_unloaded_catalogue_model_still_declares_images(
         spec, model_id, tmp_path):
-    """The regression: a 35B model on disk but not loaded is still a VLM.
-
-    Most file names say nothing about vision, so the local scan reports False.
-    The catalogue knows these models take images, and that knowledge is what the
-    agent's config has to be written from -- otherwise opencode greys out the
-    attachment button and OpenClaw refuses to send an image, on a model that
-    would have accepted it.
-    """
+    """Installed-but-unloaded VLM catalogue models declare vision capability to agents."""
     mgr, models = _manager(tmp_path, model_ids=(model_id,))
     info = models.get(model_id)
-    # Only the Qwen3.8 filename contains an explicit _vit_ marker.
     assert info is not None and info.loaded is False
-    assert info.supports_vision is (model_id == "qwen3.8-27b-128k"), _bmodel_name(model_id)
+    assert info.supports_vision is True, _bmodel_name(model_id)
 
     cfg, choice = _config_from_manager(spec, mgr, model_id, tmp_path)
     assert choice.vision is True

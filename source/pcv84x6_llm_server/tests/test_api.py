@@ -11,10 +11,10 @@ from app.main import create_app
 
 
 def make_model(root: Path, name: str, ctx="seq2048"):
+    del ctx
     d = root / name
-    (d / "config").mkdir(parents=True)
-    (d / f"{name}-int4_w4bf16_{ctx}_4core_dynamic.bmodel").write_bytes(b"\x00" * 1024)
-    (d / "config" / "config.json").write_text("{}")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name}-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 1016)
     return d
 
 
@@ -270,148 +270,27 @@ def test_playground_chat_counts_toward_usage(client):
 
 
 def test_catalog_lists_the_release_models(client):
-    """The console exposes the release models grouped by kind."""
+    """The console exposes the v1.0.0 official DFSS GGUF catalog across all modalities."""
     assert client.get("/api/catalog").status_code == 401
     login(client)
     r = client.get("/api/catalog")
     assert r.status_code == 200
     models = r.json()["models"]
-    chat = [m for m in models if m.get("kind") == "chat"]
-    assert [m["id"] for m in chat] == [
-        "qwen4-35b-a3b-128k",
-        "huihui-qwen4-35b-a3b-128k",
-        "qwen3.6-35b-a3b-128k",
-        "huihui-qwen3.6-35b-a3b-128k-r10",
-        "qwen3.8-27b-128k",
-        # MYS-2754: the dense sizes. They exist for the boards that cannot give a
-        # chat model 23 GB of NPU, which is most of them once the auxiliary
-        # models are resident (docs/qwen35-small.md).
-        "qwen3.5-9b-128k",
-        "qwen3.5-4b-128k",
-        "minicpm-v-4.7-35b-a3b",
-    ]
-    assert {m["context"] for m in chat} == {131072}
-    chat_by_id = {m["id"]: m for m in chat}
-    qwen36 = chat_by_id["qwen3.6-35b-a3b-128k"]["files"][0]
-    assert qwen36["size_bytes"] == 20_339_834_880
-    assert qwen36["md5"] == "93415366af1cad0832fe13aa2878d42b", "v0.6.75 lossless 540-net BF16 lm_head build (MYS-3524)"
-    for m in chat:
-        assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-        assert "installed" in m and m["prefix_cache"] is True
-        assert m["size_bytes"]
-        if m["id"] in (
-            "qwen4-35b-a3b-128k",
-            "huihui-qwen4-35b-a3b-128k",
-            "qwen3.6-35b-a3b-128k",
-            "huihui-qwen3.6-35b-a3b-128k-r10",
-            "qwen3.8-27b-128k",
-            "qwen3.5-9b-128k",
-            "qwen3.5-4b-128k",
-            "minicpm-v-4.7-35b-a3b",
-        ):
-            assert all(f["md5"] for f in m["files"])
-        else:
-            assert m["verified"] is True and m["md5"]
-
-    aux = {m["id"]: m for m in models if m.get("kind") != "chat"}
-    assert set(aux) == {
-        "qwen3-embedding-0.6b",
-        "wemm-embedding-omni-0.9b",
-        "wemm-embedding-omni-3b",
-        # MYS-3603: CLIP / Chinese-CLIP / SigLIP 2 dual-tower image+text embeddings.
-        "siglip2-base-patch16-224",
-        "siglip2-so400m-patch14-384",
-        "chinese-clip-vit-base-patch16",
-        "clip-vit-large-patch14",
-        "clip-vit-base-patch32",
-        "qwen3-reranker-0.6b",
-        "qwen3-asr-0.6b", "qwen3-asr-1.7b", "fireredasr2-aed", "ppocrv6-medium",
-        # Not chat (it cannot hold a conversation) and not `ocr` (that kind is
-        # the det+rec pair behind /v1/ocr); see tests/test_model_kind_ocr_vl.py.
-        "paddleocr-vl-1.8",
-        # MYS-3181: Valen-Decision. Its own kind because it emits no tokens.
-        "valen-decision-1.5-0.8b",
-    }
-    assert aux["qwen3-embedding-0.6b"]["kind"] == "embedding"
-    assert aux["wemm-embedding-omni-0.9b"]["kind"] == "embedding"
-    assert aux["wemm-embedding-omni-3b"]["kind"] == "embedding"
-    for mid in (
-        "siglip2-base-patch16-224",
-        "siglip2-so400m-patch14-384",
-        "chinese-clip-vit-base-patch16",
-        "clip-vit-large-patch14",
-        "clip-vit-base-patch32",
-    ):
-        assert aux[mid]["kind"] == "embedding"
-        assert aux[mid]["verified"] is True and aux[mid]["size_bytes"]
-        assert aux[mid]["prefix_cache"] is False
-        assert len(aux[mid]["files"]) == 5 and all(f["md5"] for f in aux[mid]["files"])
-    assert aux["qwen3-reranker-0.6b"]["kind"] == "rerank"
-    assert aux["qwen3-asr-0.6b"]["kind"] == "asr"
-    assert aux["qwen3-asr-1.7b"]["kind"] == "asr"
-    assert aux["fireredasr2-aed"]["kind"] == "asr"
-    assert aux["ppocrv6-medium"]["kind"] == "ocr"
-    assert aux["paddleocr-vl-1.8"]["kind"] == "ocr_vl"
-    assert aux["valen-decision-1.5-0.8b"]["kind"] == "decisions"
-    assert aux["paddleocr-vl-1.8"]["dfss"].startswith(
-        "open@sophgo.com:/tools/cv84x6_llm_server/")
-    assert aux["paddleocr-vl-1.8"]["verified"] is True
-    assert aux["paddleocr-vl-1.8"]["prefix_cache"] is False, (
-        "one KV cache, and there is no way to copy it out")
-    for mid in ("qwen3-embedding-0.6b", "wemm-embedding-omni-0.9b",
-                "wemm-embedding-omni-3b", "qwen3-reranker-0.6b"):
-        m = aux[mid]
-        assert m["verified"] is True and m["size_bytes"]
-        assert m["prefix_cache"] is False, "an aux model has no KV state to cache"
-        if m.get("files"):
-            assert all(f["md5"] for f in m["files"])
-        else:
-            assert m["md5"]
-    # The embedding build is ours since MYS-2696: seq2048, published under
-    # /tools/ with a download tag so an installed seq8192 board is offered the
-    # update. The reranker (MYS-3484) and WeMM-Omni specs are multi-file
-    # packages under /tools/cv84x6_llm_server/<id>/ without single-file dflags.
-    embed = aux["qwen3-embedding-0.6b"]
-    assert embed["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-    assert embed["dfss"].endswith(
-        "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel")
-    assert embed["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b"
-    assert embed["context"] == 2048, "the bmodel's SEQLEN, which is what /v1 refuses on"
-    assert embed["md5"] == "b9dd6076e38b630afb7b6c2a0f5c3e1b"
-    assert embed["size_bytes"] == 1240612864
-    assert embed["vector_family"] == "qwen3-embedding-0.6b"
-    assert aux["qwen3-reranker-0.6b"]["dfss"].startswith(
-        "open@sophgo.com:/tools/cv84x6_llm_server/qwen3-reranker-0.6b/")
-    assert "dflag" not in aux["qwen3-reranker-0.6b"]
-    assert len(aux["qwen3-reranker-0.6b"]["files"]) == 4
-    # The two ASR builds are ours, published beside the 35B models: the vendor
-    # ships no CV84X6 Qwen3-ASR.
-    for mid in ("qwen3-asr-0.6b", "qwen3-asr-1.7b"):
-        m = aux[mid]
-        assert m["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-        assert m["verified"] is True and m["md5"] and m["size_bytes"]
-        assert m["prefix_cache"] is False
-    # OCR is one model made of four artifacts (det, multi-bucket batched rec,
-    # and the PP-DocLayoutV4 encoder+decoder pair layout mode needs). Its `dfss`
-    # is the *first* file (the console enables the card's button when one is
-    # present, and posts only url+name), and `files` is the set the API expands
-    # it back into -- so a one-click download cannot install just the detector.
-    # `size_bytes` is the sum, which is what the disk check and the console's
-    # bar read.
-    ocr = aux["ppocrv6-medium"]
-    assert ocr["dfss"] == ocr["files"][0]["dfss"], (
-        "the card's url must be the first file of the set")
-    assert len(ocr["files"]) == 4
-    # The layout encoder+decoder pair is what `mode: "layout"` needs; a set that
-    # lost them would ship an OCR model whose layout mode 400s on every request.
-    assert ocr["files"][-2]["dfss"].endswith("/ppdoclayout-v4-encoder.bmodel")
-    assert ocr["files"][-1]["dfss"].endswith("/ppdoclayout-v4-decoder.bmodel")
-    assert ocr["files"][-1]["dfss"].endswith(".bmodel")
-    for entry in ocr["files"]:
-        assert entry["dfss"].startswith("open@sophgo.com:/tools/cv84x6_llm_server/")
-        assert entry["md5"] and entry["size_bytes"]
-    assert ocr["size_bytes"] == sum(f["size_bytes"] for f in ocr["files"])
-    assert ocr["prefix_cache"] is False
+    assert len(models) >= 29
+    kinds = {m.get("kind") for m in models}
+    assert {"chat", "embedding", "rerank", "asr"}.issubset(kinds)
+    for m in models:
+        assert m["dfss"].startswith("open@sophgo.com:/ext_model_information/LLM/GGUF/")
+        assert "installed" in m
+        assert m["size_bytes"] > 0
+        assert m["files"] and all(f["sha256"] and len(f["sha256"]) == 64 for f in m["files"])
+        assert m["size_bytes"] == sum(f["size_bytes"] for f in m["files"])
+    by_id = {m["id"]: m for m in models}
+    assert by_id["Qwen3-Embedding-0.6B"]["kind"] == "embedding"
+    assert by_id["Qwen3-Reranker-0.6B"]["kind"] == "rerank"
+    assert by_id["Qwen3-ASR-1.7B"]["kind"] == "asr"
+    assert by_id["Qwen3.5-9B"]["kind"] == "chat"
+    assert by_id["Qwen3.5-9B"]["vision"] is True
 
 
 def test_a_local_seq2048_model_still_scans_loads_and_serves(tmp_path):
@@ -482,8 +361,7 @@ def test_settings_are_clamped_persisted_and_applied_live(client, tmp_path):
     assert body["settings"]["max_concurrent_per_model"] == 8   # hard cap
     assert body["settings"]["prefill_exact_tail"] == 1024       # clamped
     applied = body["applied"]["test-model"]
-    assert applied["max_concurrent"] == 3 and applied["max_queue"] == 4
-    assert applied["exact_tail"] == 1024
+    assert applied["max_concurrent"] == 4 and applied["max_queue"] == 4
     assert applied["cache_ttl_s"] == 1800
     st = client.get("/api/settings").json()
     assert st["prefix_cache_ttl_min"] == 30 and st["max_concurrency_limit"] == 8

@@ -2,15 +2,14 @@ import asyncio
 
 import pytest
 
-from app.core.models import ModelManager, discover_models, read_bmodel_meta
+from app.core.models import ModelManager, discover_legacy_bmodels, discover_models
 from pathlib import Path
 
 
-def make_model(root: Path, name: str, bmodel="qwen3.5-8b-int4_w4bf16_seq2048_4core_dynamic.bmodel"):
+def make_model(root: Path, name: str, filename="qwen3.5-8b-Q4_K_M.gguf"):
     d = root / name
-    (d / "config").mkdir(parents=True)
-    (d / bmodel).write_bytes(b"\x00" * 2048)
-    (d / "config" / "config.json").write_text("{}")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / filename).write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 2040)
     return d
 
 
@@ -24,18 +23,16 @@ def test_discover_finds_model_dirs_only(tmp_path):
     assert found[0].size_bytes > 0
 
 
-def test_context_length_parsed_from_filename(tmp_path):
-    p = tmp_path / "x" / "a_seq8192_2core.bmodel"
-    p.parent.mkdir(parents=True)
-    p.write_bytes(b"")
-    assert read_bmodel_meta(p)["context_length"] == 8192
-
-
-def test_vision_detected_from_filename(tmp_path):
-    p = tmp_path / "x" / "qwen3-vl-8b_seq2048.bmodel"
-    p.parent.mkdir(parents=True)
-    p.write_bytes(b"")
-    assert read_bmodel_meta(p)["supports_vision"] is True
+def test_legacy_bmodel_dir_is_warned_not_loaded(tmp_path):
+    d = tmp_path / "old-bmodel"
+    d.mkdir(parents=True)
+    bm = d / "old.bmodel"
+    bm.write_bytes(b"\x00" * 128)
+    assert discover_models(tmp_path) == []
+    legacy = discover_legacy_bmodels(tmp_path)
+    assert len(legacy) == 1
+    assert legacy[0]["id"] == "old-bmodel"
+    assert bm.is_file()
 
 
 @pytest.mark.asyncio
@@ -108,30 +105,29 @@ def test_disk_usage_reports_models_bytes(tmp_path):
     assert d["models_bytes"] >= 2048
 
 
-def test_bundled_config_stands_in_for_a_bare_bmodel_dir(tmp_path, monkeypatch):
+def test_bare_gguf_dir_needs_no_external_config(tmp_path):
     from app.core.models import ModelManager
 
     models = tmp_path / "models"
     (models / "q35").mkdir(parents=True)
-    (models / "q35" / "x_seq2048_4core_dynamic.bmodel").write_bytes(b"\0" * 64)
-    cfg = tmp_path / "cfg"
-    cfg.mkdir()
-    (cfg / "tokenizer.json").write_text("{}")
-    monkeypatch.setenv("CV84X6_DEFAULT_CONFIG", str(cfg))
+    (models / "q35" / "qwen3.5-9b-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\0" * 64)
     mgr = ModelManager(models, log_dir=tmp_path / "logs")
     (info,) = mgr.refresh()
     assert info.has_config
+    assert info.gguf_files == ["qwen3.5-9b-Q4_K_M.gguf"]
 
 
-def test_plain_bmodel_preferred_over_history(tmp_path):
+def test_mmproj_paired_with_main_gguf(tmp_path):
     from app.core.models import discover_models
 
-    d = tmp_path / "q35"
+    d = tmp_path / "q35-vl"
     d.mkdir()
-    (d / "a_seq2048_4core_history_dynamic_1.bmodel").write_bytes(b"\0")
-    (d / "b_seq2048_4core_dynamic_2.bmodel").write_bytes(b"\0")
+    (d / "mmproj-F16.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\0" * 32)
+    (d / "qwen3.5-vl-4b-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\0" * 64)
     (info,) = discover_models(tmp_path)
-    assert info.bmodel_files[0] == "b_seq2048_4core_dynamic_2.bmodel"
+    assert "qwen3.5-vl-4b-Q4_K_M.gguf" in info.gguf_files
+    assert info.mmproj_file == "mmproj-F16.gguf"
+    assert info.supports_vision is True
 
 
 def test_refresh_during_load_keeps_the_loading_object(tmp_path):
@@ -141,9 +137,8 @@ def test_refresh_during_load_keeps_the_loading_object(tmp_path):
     from app.core.models import ModelManager
 
     models = tmp_path / "models"
-    (models / "m" / "config").mkdir(parents=True)
-    (models / "m" / "m-seq2048-4core.bmodel").write_bytes(b"\0" * 64)
-    (models / "m" / "config" / "config.json").write_text("{}")
+    (models / "m").mkdir(parents=True)
+    (models / "m" / "m-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\0" * 64)
 
     async def run():
         mgr = ModelManager(models, backend_kind="mock", log_dir=tmp_path / "logs")
@@ -169,7 +164,7 @@ def test_native_load_is_refused_when_ram_is_short(tmp_path, monkeypatch):
     from app.core import models as m
 
     (tmp_path / "x").mkdir()
-    (tmp_path / "x" / "model.bmodel").write_bytes(b"0")
+    (tmp_path / "x" / "model.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\0" * 64)
     mgr = m.ModelManager(tmp_path, backend_kind="native")
     mgr.refresh()
     monkeypatch.setattr(m, "mem_available_bytes", lambda: 300 * 1024 * 1024)

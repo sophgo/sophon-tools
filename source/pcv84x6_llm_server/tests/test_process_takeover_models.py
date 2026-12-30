@@ -73,7 +73,7 @@ def free_port() -> int:
 def make_model(root: Path, name: str = "m") -> Path:
     d = root / name
     (d / "config").mkdir(parents=True, exist_ok=True)
-    (d / f"{name}_int4_w4bf16_seq2048_4core_dynamic.bmodel").write_bytes(b"\x00" * 1024)
+    (d / f"{name}_int4_w4bf16_seq2048_4core_dynamic.gguf").write_bytes(b"\x00" * 1024)
     (d / "config" / "config.json").write_text("{}")
     return d
 
@@ -131,7 +131,7 @@ def spawn_worker(models_root: Path, model_id: str = "m", port: int | None = None
     """
     port = port or free_port()
     model = models_root / model_id
-    bmodel = next(model.glob("*.bmodel"))
+    bmodel = next(model.glob("*.gguf"))
     log = open(os.devnull if track is None else os.devnull, "wb")
     env = dict(os.environ)
     if pythonpath:
@@ -321,7 +321,7 @@ async def test_a_process_that_only_mentions_the_worker_is_not_adopted(tmp_path, 
     """
     models = tmp_path / "models"
     make_model(models)
-    bmodel = next((models / "m").glob("*.bmodel"))
+    bmodel = next((models / "m").glob("*.gguf"))
     port = free_port()
     decoy = (track or subprocess.Popen)(
         [sys.executable, "-c", "import time; time.sleep(120)",
@@ -356,7 +356,7 @@ async def test_a_binary_that_is_not_the_interpreter_is_not_adopted(tmp_path, tra
     """
     models = tmp_path / "models"
     make_model(models)
-    bmodel = next((models / "m").glob("*.bmodel"))
+    bmodel = next((models / "m").glob("*.gguf"))
     port = free_port()
     impostor = tmp_path / "bin" / "worker"
     impostor.parent.mkdir(parents=True)

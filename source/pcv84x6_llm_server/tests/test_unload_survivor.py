@@ -70,7 +70,7 @@ def _manager(tmp_path) -> ModelManager:
     models = tmp_path / "models"
     d = models / "chat"
     d.mkdir(parents=True)
-    with open(d / "chat.bmodel", "wb") as f:
+    with open(d / "chat.gguf", "wb") as f:
         f.truncate(1024)
     mgr = ModelManager(models, backend_kind="mock", log_dir=tmp_path / "logs")
     mgr.refresh()

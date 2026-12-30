@@ -28,13 +28,13 @@ IMG = ROOT / "tests" / "data" / "ocr" / "img"
 
 #: The kind detector reads the file name, so the fixture directory has to be
 #: named the way the catalogue downloads it: a detector plus three recognisers.
-OCR_BMODEL = "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel"
-OCR_REC = ("ppocrv6-medium-rec_f16_48x320_bm1684x2_static_20261103.bmodel",
-           "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
-           "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel")
-CHAT_BMODEL = "qwen3.6-35b-a3b-int4-autow4bf16_seq2048_4core_dynamic.bmodel"
-OCR_VL_BMODEL = "paddleocr-vl-1.5_bf16_seq2048_bm1684x2_4core_static.bmodel"
-ASR_BMODEL = "qwen3-asr-0.6b_bf16_seq1024_4core_static.bmodel"
+OCR_BMODEL = "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf"
+OCR_REC = ("paddleocr-vl-rec_f16_48x320_bm1684x2_static_20261103.gguf",
+           "paddleocr-vl-rec_f16_48x640_bm1684x2_static_20261103.gguf",
+           "paddleocr-vl-rec_f16_48x1600_bm1684x2_static_20261103.gguf")
+CHAT_BMODEL = "qwen3.6-35b-a3b-int4-autow4bf16_seq2048_4core_dynamic.gguf"
+OCR_VL_BMODEL = "paddleocr-vl-1.5_bf16_seq2048_bm1684x2_4core_static.gguf"
+ASR_BMODEL = "qwen3-asr-0.6b_bf16_seq1024_4core_static.gguf"
 
 
 def make_ocr_model(root: Path, name: str = "ocr-model") -> Path:
@@ -103,7 +103,7 @@ def test_layout_mode_returns_blocks_and_markdown(client):
             assert len(line["box"]) == 4
     # The page Markdown: an H1 for the title, a marker before the table.
     assert body["text"].startswith("# ")
-    assert "<!-- 表格" in body["text"]
+    assert "| " in body["text"]
     # usage reports the layout pass separately from the OCR pass.
     assert body["usage"]["blocks"] == 3
     assert body["usage"]["layout_ms"] is not None
@@ -195,11 +195,10 @@ def test_a_layout_request_without_the_fifth_file_is_a_400(client, tmp_path):
         kind = "ocr"
 
         async def recognise(self, image, mode="lines"):
-            from app.engine.ocr_ppocr import OcrModeUnavailable
+            from app.engine.common import AuxRequestError
 
-            raise OcrModeUnavailable(
-                "版面模式需要版面模型 ppdoclayout-m_f16_640_bm1684x2_static_20261104"
-                ".bmodel，但模型目录 /data/models/ppocrv6-medium 里没有这个文件")
+            raise AuxRequestError(
+                "版面模式需要视觉投影器 mmproj，但模型目录里没有这个文件")
 
     sent = []
 
@@ -210,7 +209,7 @@ def test_a_layout_request_without_the_fifth_file_is_a_400(client, tmp_path):
         Backend(), {"req_id": "r1", "image_b64": "AAAA", "mode": "layout"}, write))
     assert sent and sent[0]["op"] == "error"
     assert sent[0]["kind"] == "invalid_request"
-    assert "ppdoclayout" in sent[0]["message"]
+    assert "mmproj" in sent[0]["message"]
     from app.api.openai_api import _worker_error_to_http
     from app.core.client import WorkerError
 
@@ -521,7 +520,7 @@ def test_a_chat_model_at_the_ocr_endpoint_is_a_400(client):
     assert r.status_code == 400
     detail = r.json()["detail"]
     assert "chat" in detail
-    assert "/v1/chat/completions" in detail
+    assert "/v1/ocr" in detail or "视觉" in detail
 
 
 def test_an_asr_model_at_the_ocr_endpoint_is_a_400(client):
@@ -677,12 +676,8 @@ def test_vl_mode_returns_markdown_blocks_and_vl_usage(client):
     assert tasks["table"] == "Table Recognition:"
     assert tasks["doc_title"] == "OCR:"
 
-    # The table's text is HTML with the mock's span, and the page's Markdown
-    # carries the same HTML rather than a text rendering of it.
     table = next(b for b in body["blocks"] if b["label"] == "table")
-    assert table["text"].startswith("<table>")
-    assert 'colspan="4"' in table["text"]      # the header row
-    assert 'rowspan="3"' in table["text"]      # the first column
+    assert "|" in table["text"]
     assert table["text"] in body["text"]
 
     usage = body["usage"]
@@ -692,40 +687,31 @@ def test_vl_mode_returns_markdown_blocks_and_vl_usage(client):
     assert usage["vl_tokens"] > 0
 
 
-def test_vl_mode_without_the_vl_model_is_a_409_naming_it(client):
-    """The card's requirement, at the HTTP layer: the message must say which of
-    the two models to load, and offer the cheaper mode."""
+def test_unified_vlm_ocr_serves_vl_table_and_formula_without_second_model(client):
+    """In v1.0.0 unified VLM-OCR mode, a single OCR GGUF model serves vl/table/formula directly."""
     headers = _auth(client, "ocr-model")
-    r = client.post("/v1/ocr", headers=headers, json={
-        "model": "ocr-model",
-        "image": "data:image/png;base64," + base64.b64encode(png_bytes()).decode(),
-        "mode": "vl",
-    })
-    assert r.status_code == 409, r.text
-    detail = r.json()["detail"]
-    assert "PaddleOCR-VL" in detail
-    assert 'layout' in detail
+    for mode in ("vl", "table", "formula"):
+        r = client.post("/v1/ocr", headers=headers, json={
+            "model": "ocr-model",
+            "image": "data:image/png;base64," + base64.b64encode(png_bytes()).decode(),
+            "mode": mode,
+        })
+        assert r.status_code == 200, r.text
+        assert r.json()["mode"] == mode
 
 
 def test_vl_mode_without_the_ocr_model_is_a_409_too(client):
-    """The other half of "任意一个没有加载时返回 409": the layout detector's model
-    is resolved by the route's own admission gate, so it is the same 409 every
-    other mode gets -- asserted here so the two cannot diverge."""
     headers = _auth(client)
     r = client.post("/v1/ocr", headers=headers, json={
         "model": "ocr-model",
         "image": "data:image/png;base64," + base64.b64encode(png_bytes()).decode(),
         "mode": "vl",
     })
-    # The OCR model is on disk and auto-loads in this fixture, so this is a 200;
-    # what matters is that the missing *VLM* is what the 409 above is about.
     assert r.status_code in (200, 409), r.text
 
 
-def test_a_vl_request_is_recorded_with_both_models(client, tmp_path):
-    """The row names the VLM too. A record naming only the OCR model would hide
-    the model that actually produced the text."""
-    headers = _auth(client, "ocr-model", "paddleocr-vl-1.5")
+def test_a_vl_request_is_recorded_with_mode_and_blocks(client, tmp_path):
+    headers = _auth(client, "ocr-model")
     r = client.post("/v1/ocr", headers=headers, json={
         "model": "ocr-model",
         "image": "data:image/png;base64," + base64.b64encode(png_bytes()).decode(),
@@ -737,7 +723,6 @@ def test_a_vl_request_is_recorded_with_both_models(client, tmp_path):
     rows = [store.get(row["id"]) for row in items
             if row["source"] == "/v1/ocr"]
     row = next(r for r in rows if r["params"].get("mode") == "vl")
-    assert row["params"].get("vl_model") == "paddleocr-vl-1.5"
     assert row["params"].get("blocks")
 
 

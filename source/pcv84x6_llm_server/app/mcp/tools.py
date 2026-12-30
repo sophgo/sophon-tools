@@ -796,37 +796,18 @@ async def ocr_read(request, args: dict, ctx: dict) -> tuple[str, dict]:
     if not path_arg:
         raise ToolError("path 不能为空")
     mode = str(args.get("mode") or "lines").strip().lower()
-    if mode not in ("lines", "layout", "vl"):
-        raise ToolError(f'mode 只能是 "lines" / "layout" / "vl"（收到 {mode!r}）')
+    if mode not in ("lines", "layout", "vl", "table", "formula"):
+        raise ToolError(f'mode 只能是 "lines" / "layout" / "vl" / "table" / "formula"（收到 {mode!r}）')
     with HEAVY.slot("OCR "):
         read, kind, total_pages = await _read_validated(request, path_arg)
         if kind in ("txt", "md"):
             raise ToolError("ocr_read 只处理图片和 PDF；纯文本文件可以直接读取，不需要 OCR")
 
-        # On demand: an MCP caller asking to read a page is asking for the OCR
-        # result, not for a lecture about which model is loaded. The load is
-        # awaited here rather than inside the parse thread (see ``_OcrBridge``),
-        # and the slot above is already held, so the heavy-work bound counts the
-        # load too -- which is right: it holds the NPU for a couple of seconds.
         ocr_model = await kb_models.resolve_or_load(request, "ocr")
         ocr_available = bool(ocr_model)
-        # ``vl`` needs the VLM too, and it is *not* auto-loaded: loading 3.3 GB
-        # because a tool was called would be a surprise the operator pays for.
-        # So a missing VLM is a refused call with a reason, not a silent
-        # downgrade to ``layout`` -- the caller asked for table structure.
-        vl_model = None
-        if ocr_available and mode == "vl":
-            vl_model = kb_models.resolve(request, "ocr_vl")
-            if not vl_model:
-                raise ToolError(
-                    'mode="vl" 需要 PaddleOCR-VL 模型已加载（它不会被自动加载，'
-                    f"因为要占 3.3 GB 显存）：{vl_model.reason}；"
-                    '可以在控制台的「模型」页加载它，或改用 mode="layout"'
-                    "（表格只给文字）")
         bridge = None
         if ocr_available:
-            bridge = _OcrBridge(ctx, ocr_model, mode, _event_loop(request),
-                                vl_model=vl_model)
+            bridge = _OcrBridge(ctx, ocr_model, mode, _event_loop(request))
 
         if kind == "image":
             return await _read_image(read, bridge, ocr_available, mode, bridge)
@@ -852,7 +833,7 @@ async def _read_image(read: LocalFile, run_ocr, ocr_available: bool,
     text = (page.text if page else "") or ""
     if not ocr_available:
         message = ("图片里的文字需要 OCR 模型，但当前没有加载。"
-                   "请在控制台的模型页加载 PP-OCR 后重试。")
+                   "请在控制台的模型页加载 OCR 或多模态 VLM（GGUF）模型后重试。")
         return message, {"path": str(read.path), "kind": "image", "ocr": False,
                          "text": "", "warnings": list(doc.warnings)}
     if mode in ("layout", "vl"):
@@ -1168,10 +1149,6 @@ class _OcrBridge:
     async def _ocr_page(self, png: bytes):
         from ..apps.kb.retrieval import ocr_image
 
-        if self._mode == "vl":
-            reply = await _vl_page(self._ctx, self._model, self._vl_model, png)
-            self._markdown.append(reply.get("text") or "")
-            return []
         reply = await ocr_image(self._ctx["shim"], self._model, png,
                                 mode=self._mode)
         lines: list[kb_parse.OcrLine] = []
@@ -1183,7 +1160,7 @@ class _OcrBridge:
                 text=line.get("text") or "",
                 box=[[float(p[0]), float(p[1])] for p in box],
             ))
-        if self._mode == "layout":
+        if self._mode in ("layout", "vl", "table", "formula"):
             self._markdown.append(reply.get("text") or "")
         return lines
 
@@ -1193,56 +1170,6 @@ class _OcrBridge:
         if 0 <= index < len(self._markdown):
             return self._markdown[index]
         return ""
-
-
-async def _vl_page(ctx: dict, ocr_model, vl_model, png: bytes) -> dict:
-    """One scanned page through both models, recorded as this tool's inference.
-
-    The record is built here rather than inside ``run_vl_page`` for the same
-    reason ``ocr_image`` builds its own: the caller owns the attribution, and
-    the shared helper stays free of the platform's logging shapes.
-
-    ``vl_model`` is a :class:`Resolved`, so a client that went away between the
-    resolution and this call is reported as the reason rather than as a
-    ``NoneType`` error.
-    """
-    import uuid as _uuid
-
-    from ..apps.kb.retrieval import RECORD_ACTOR, RECORD_SOURCE
-    from ..core.inference_log import STATUS_ERROR, STATUS_OK, build_context
-    from ..engine.ocr_vl_page import run_vl_page
-
-    request = ctx["shim"]
-    req_id = f"mcpvl-{_uuid.uuid4().hex}"
-    log = build_context(
-        request.app.state.inference_log,
-        req_id=req_id,
-        source=RECORD_SOURCE,
-        model=ocr_model.model_id,
-        actor=RECORD_ACTOR,
-        params={"return_boxes": True, "mode": "vl",
-                "vl_model": vl_model.model_id},
-        messages=[{"role": "user", "content": json.dumps(
-            {"image": {"bytes": len(png)}}, ensure_ascii=False)}],
-    )
-    try:
-        reply = await run_vl_page(ocr_model.client, vl_model.client,
-                                  base64.b64encode(png).decode("ascii"),
-                                  req_id)
-    except WorkerError as exc:
-        if log is not None:
-            log.finish(status=STATUS_ERROR, error=exc)
-        raise RuntimeError(str(exc)) from None
-    if log is not None:
-        log.params = {**(log.params or {}),
-                      "width": int(reply.get("width") or 0),
-                      "height": int(reply.get("height") or 0),
-                      "lines": 0, "blocks": len(reply.get("blocks") or []),
-                      "vl_ms": reply.get("vl_ms"),
-                      "vl_tokens": reply.get("vl_tokens")}
-        log.finish(status=STATUS_OK, output_text=reply.get("text") or "",
-                   prompt_tokens=0, completion_tokens=0)
-    return reply
 
 
 async def _ocr_lines(ctx: dict, ocr_model, png: bytes, mode: str = "lines"):

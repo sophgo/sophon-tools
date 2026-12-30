@@ -22,7 +22,7 @@ from app.main import create_app
 def make_model(root: Path, name: str, ctx="seq2048"):
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{name}_int4_w4bf16_{ctx}_4core_dynamic.bmodel").write_bytes(b"\x00" * 1024)
+    (d / f"{name}_int4_w4bf16_{ctx}_4core_dynamic.gguf").write_bytes(b"\x00" * 1024)
     (d / "config" / "config.json").write_text("{}")
     return d
 
@@ -351,7 +351,7 @@ def test_a_refused_unload_leaves_the_worker_and_its_socket_alone(app_and_client,
 
 
 def test_delete_is_refused_while_a_model_is_loading(app_and_client, monkeypatch):
-    """Deleting the directory mid-load pulls the .bmodel out from under the worker.
+    """Deleting the directory mid-load pulls the .gguf out from under the worker.
 
     Same class of bug as unloading mid-load: `loaded` is false the whole time,
     so a check on it alone lets the delete through.
@@ -383,17 +383,17 @@ def test_download_is_refused_for_a_model_in_use(app_and_client):
     """A download unpacks into models/<name>: never over a live worker.
 
     `name` is the directory name, so downloading "m" while m is loaded would
-    write over the .bmodel a live worker is running from.
+    write over the .gguf a live worker is running from.
     """
     _, c = app_and_client
     assert c.post("/api/models/m/load").status_code == 200
     r = c.post("/api/downloads", json={
-        "url": "http://127.0.0.1:1/nope.bmodel", "name": "m", "kind": "url"})
+        "url": "http://127.0.0.1:1/nope.gguf", "name": "m", "kind": "url"})
     assert r.status_code == 409, r.text
     assert "卸载" in r.json()["detail"]
     # A different name is still accepted (the guard is per model, not global).
     r = c.post("/api/downloads", json={
-        "url": "http://127.0.0.1:1/other.bmodel", "name": "other", "kind": "url"})
+        "url": "http://127.0.0.1:1/other.gguf", "name": "other", "kind": "url"})
     assert r.status_code == 200, r.text
 
 
@@ -407,25 +407,25 @@ def test_download_guard_checks_the_directory_the_job_will_write(app_and_client):
     assert c.post("/api/models/m/load").status_code == 200
     for alias in ("m.", "m-", " m"):
         r = c.post("/api/downloads", json={
-            "url": "http://127.0.0.1:1/nope.bmodel", "name": alias, "kind": "url"})
+            "url": "http://127.0.0.1:1/nope.gguf", "name": alias, "kind": "url"})
         assert r.status_code == 409, (alias, r.text)
     # A name that cannot be a directory at all is a 400, not a 500.
     r = c.post("/api/downloads", json={
-        "url": "http://127.0.0.1:1/nope.bmodel", "name": "../m", "kind": "url"})
+        "url": "http://127.0.0.1:1/nope.gguf", "name": "../m", "kind": "url"})
     assert r.status_code == 400, r.text
 
 def _fake_download(app, name: str, state: str = "running"):
     """Register a job writing into models/<name> without running a transfer."""
     from app.core.downloader import DownloadJob
 
-    job = DownloadJob(id=f"job-{name}", kind="dfss", target="open@sophgo.com:/x.bmodel",
+    job = DownloadJob(id=f"job-{name}", kind="dfss", target="open@sophgo.com:/x.gguf",
                       name=name, state=state)
     app.state.downloads.jobs[job.id] = job
     return job
 
 
 def test_a_model_being_downloaded_cannot_be_loaded_or_deleted(app_and_client):
-    """dfss writes the .bmodel into models/<name> in place: the model is on disk
+    """dfss writes the .gguf into models/<name> in place: the model is on disk
     long before the file is complete, and loading it then maps a truncated file.
     """
     app, c = app_and_client
@@ -443,7 +443,7 @@ def test_a_model_being_downloaded_cannot_be_loaded_or_deleted(app_and_client):
     assert (app.state.models.models_root / "m").is_dir()
     # A second job into the same directory would interleave two writers.
     r = c.post("/api/downloads", json={
-        "url": "http://127.0.0.1:1/m.bmodel", "name": "m", "kind": "url"})
+        "url": "http://127.0.0.1:1/m.gguf", "name": "m", "kind": "url"})
     assert r.status_code == 409, r.text
     assert "已在下载中" in r.json()["detail"]
     # /api/stats carries the same flag (the overview reads models from it).

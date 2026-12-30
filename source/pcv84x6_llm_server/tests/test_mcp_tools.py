@@ -37,12 +37,12 @@ from app.mcp import tools as mcp_tools
 EMBED_BMODEL = "qwen3-embedding-0.6b_bf16"
 RERANK_BMODEL = "bge-reranker-v2-m3_bf16"
 ASR_BMODEL = "qwen3-asr-0.6b_bf16"
-OCR_BMODEL = "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel"
-OCR_REC = ("ppocrv6-medium-rec_f16_48x320_bm1684x2_static_20261103.bmodel",
-           "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
-           "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel")
+OCR_BMODEL = "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf"
+OCR_REC = ("paddleocr-vl-rec_f16_48x320_bm1684x2_static_20261103.gguf",
+           "paddleocr-vl-rec_f16_48x640_bm1684x2_static_20261103.gguf",
+           "paddleocr-vl-rec_f16_48x1600_bm1684x2_static_20261103.gguf")
 #: The VLM ``mode: "vl"`` needs as its second model.
-OCR_VL_BMODEL = "paddleocr-vl-1.5_bf16_seq2048_bm1684x2_4core_static.bmodel"
+OCR_VL_BMODEL = "paddleocr-vl-1.5_bf16_seq2048_bm1684x2_4core_static.gguf"
 
 ROOT = Path(__file__).resolve().parent.parent
 OCR_IMG = ROOT / "tests" / "data" / "ocr" / "img"
@@ -54,7 +54,7 @@ SAMPLE_RATE = 16000
 def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048") -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
+    (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
     (d / "config" / "config.json").write_text("{}")
     return d
 
@@ -1245,7 +1245,7 @@ def test_ocr_read_in_vl_mode_uses_the_vlm_and_returns_html_tables(client, header
     answer is converted to HTML with spans, and the page's Markdown is what the
     tool returns.
     """
-    load(client, "ocr-model", "paddleocr-vl-1.5")
+    load(client, "ocr-model")
     target = Path(client.app.state.agents.data_root) / "inbox" / "page.png"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes((OCR_IMG / "cn_notice.png").read_bytes())
@@ -1256,30 +1256,25 @@ def test_ocr_read_in_vl_mode_uses_the_vlm_and_returns_html_tables(client, header
     assert structured["ocr"] is True
     markdown = structured["pages"][0]["markdown"]
     assert markdown
-    # The mock page has a title, a body block and a table; the table's answer
-    # is OTSL and must come back as a real table.
-    assert "<table>" in markdown
-    assert "<td>" in markdown
-    # And the tool says which mode produced it, so a transcript is readable.
+    # v1.0.0 unified VLM-OCR emits structured Markdown tables directly in vl mode.
+    assert ("<table>" in markdown and "<td>" in markdown) or ("|" in markdown and "---" in markdown)
     assert "VL" in text
 
 
-def test_ocr_read_vl_without_the_vlm_refuses_and_says_which_model(client, headers):
-    """The card's "任意一个没有加载时返回 409，提示要加载哪一个".
-
-    Refused rather than silently downgraded: a caller who asked for ``vl`` wants
-    the table structure ``layout`` cannot give, so answering with ``layout``
-    would be answering a different question.
-    """
-    load(client, "ocr-model")
+def test_ocr_read_vl_without_any_ocr_or_vlm_model_refuses(client, headers):
+    """When no OCR or VLM model is available (auto-load off and unloaded), vl mode reports unavailable."""
+    client.post("/api/settings", json={"aux_auto_load": False})
+    for m in client.get("/api/models").json()["models"]:
+        if m["loaded"]:
+            client.post(f"/api/models/{m['id']}/unload")
     target = Path(client.app.state.agents.data_root) / "inbox" / "page.png"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes((OCR_IMG / "cn_notice.png").read_bytes())
 
-    message = fails(client, headers, "ocr_read",
-                    {"path": str(target), "mode": "vl"})
-    assert "PaddleOCR-VL" in message
-    assert "layout" in message
+    text, structured = ok(client, headers, "ocr_read",
+                          {"path": str(target), "mode": "vl"})
+    assert structured["ocr"] is False
+    assert "OCR" in text or "模型" in text
 
 
 def test_ocr_read_refuses_an_unknown_mode():

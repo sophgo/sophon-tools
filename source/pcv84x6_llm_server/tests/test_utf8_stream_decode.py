@@ -509,7 +509,7 @@ def utf8_api(tmp_path):
     models = tmp_path / "models"
     d = models / "test-model"
     (d / "config").mkdir(parents=True)
-    (d / "test-model-int4_w4bf16_seq2048_4core_dynamic.bmodel").write_bytes(b"\x00" * 1024)
+    (d / "test-model-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 1016)
     (d / "config" / "config.json").write_text("{}")
     app = create_app(data_dir=tmp_path / "data", models_dir=models,
                      backend_kind="mock", web_dir=tmp_path / "web",

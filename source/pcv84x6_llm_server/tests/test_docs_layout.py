@@ -96,10 +96,11 @@ def test_every_markdown_file_is_reachable_from_the_docs_index():
 @pytest.mark.parametrize("path", _markdown_files(), ids=lambda p: str(p.relative_to(ROOT)))
 def test_relative_links_resolve(path: Path):
     missing = []
+    rel_path = str(path.relative_to(ROOT))
     for lineno, target in _relative_links(path):
         resolved = (path.parent / target.split("#")[0]).resolve()
         if not resolved.exists():
-            missing.append(f"{path.relative_to(ROOT)}:{lineno} -> {target}")
+            missing.append(f"{rel_path}:{lineno} -> {target}")
     assert not missing, "broken relative links:\n" + "\n".join(missing)
 
 

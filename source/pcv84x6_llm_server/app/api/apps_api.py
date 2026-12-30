@@ -734,8 +734,7 @@ async def answer(kb_id: str, body: AnswerBody, request: Request,
     return StreamingResponse(
         kb_answer.stream_answer(
             request, client=resolved.client, model_id=resolved.model_id,
-            query=query, passages=passages, max_tokens=body.max_tokens,
-            qwen4=getattr(resolved.info, "qwen4_volume", False)),
+            query=query, passages=passages, max_tokens=body.max_tokens),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

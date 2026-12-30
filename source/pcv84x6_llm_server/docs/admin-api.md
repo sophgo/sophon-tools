@@ -1,7 +1,7 @@
 # 管理 API 文档
 
 本文件由 `tools/gen_admin_api_doc.py` 从服务的 OpenAPI 文档生成（当前服务版本
-`0.6.76`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
+`1.0.0`），**不要手改**：改接口后重新生成，`tests/test_admin_api_docs.py` 会检查
 两者是否一致。手写的几节（本节的约定、错误码、分页与时间格式、`/v1` 的文档）写在生成
 脚本里，其余全部来自 `app/api/*.py` 的注解与 `app/api/admin_schemas.py` 的模型。
 
@@ -218,7 +218,6 @@ API key 的增删查与吊销。key 分 `inference`（只能调 `/v1`）和 `adm
 | POST | `/api/chat/stream` | 控制台的对话（SSE 流式） |
 | POST | `/api/test/audio/transcriptions` | 控制台测试面板：语音转写 |
 | POST | `/api/test/chat/completions` | 控制台测试面板：OpenAI 对话（含视觉） |
-| POST | `/api/test/decisions` | 控制台测试面板：Valen 决策 |
 | POST | `/api/test/embeddings` | 控制台测试面板：embedding |
 | POST | `/api/test/ocr` | 控制台测试面板：OCR |
 | POST | `/api/test/rerank` | 控制台测试面板：rerank |
@@ -403,7 +402,9 @@ curl -s -X GET http://<板子>:8000/api/stats \
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `models` | object[] | 必填 | models/ 下的全部模型，含未加载的 |
+| `models` | object[] | 必填 | models/ 下的全部 GGUF/Whisper 模型，含未加载的 |
+| `legacy_bmodels` | object[] | 可选 | 扫描到的旧版 .bmodel 目录（只读告警，绝不自动删除） |
+| `reserved_plugins` | object[] | 可选 | 架构预留插件位列表（audio.cpp / stable-diffusion.cpp） |
 
 可能的状态码：`401`, `403`（错误体见「错误格式」）
 
@@ -445,14 +446,25 @@ curl -s -X DELETE http://<板子>:8000/api/models/{model_id} \
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `core_list` | int[] | 可选 | 连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。 |
+| `core_list` | int[] | 可选 | 物理核编号（1/2/4 核组，范围 0–3）。省略或 null 沿用模型或服务默认设置。 |
+| `multi_mode` | string | 可选 | 多芯模式：none（单芯）/ tp（张量并行）/ pp（流水线并行）。 |
+| `multi_devices` | int[] | 可选 | 多芯设备 ID 列表（如 [0, 1] 或 [0, 1, 2, 3]）。 |
+| `pp_split` | string | 可选 | PP 分层比例（可选，如 '50,50'）。 |
+| `context_length` | int | 可选 | 覆盖上下文长度（token）。 |
 
 ```json
 {
   "core_list": [
-    2,
-    3
-  ]
+    0,
+    1
+  ],
+  "multi_mode": "tp",
+  "multi_devices": [
+    0,
+    1
+  ],
+  "pp_split": "50,50",
+  "context_length": 8192
 }
 ```
 
@@ -469,7 +481,7 @@ curl -s -X DELETE http://<板子>:8000/api/models/{model_id} \
 curl -s -X POST http://<板子>:8000/api/models/{model_id}/load \
   -H "Authorization: Bearer $CV84X6_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"core_list": [2, 3]}'
+  -d '{"core_list": [0, 1], "multi_mode": "tp", "multi_devices": [0, 1], "pp_split": "50,50", "context_length": 8192}'
 ```
 
 #### `GET /api/models/{model_id}/log`
@@ -543,6 +555,11 @@ curl -s -X GET http://<板子>:8000/api/models/{model_id}/settings \
 | `idle_unload_min` | int | 可选 |  |
 | `auto_load` | bool | 可选 |  |
 | `mem_limit_mb` | int | 可选 |  |
+| `core_list` | int[] | 可选 |  |
+| `multi_mode` | string | 可选 |  |
+| `multi_devices` | int[] | 可选 |  |
+| `pp_split` | string | 可选 |  |
+| `context_length` | int | 可选 |  |
 
 响应 `200 application/json`：
 
@@ -633,7 +650,7 @@ curl -s -X GET http://<板子>:8000/api/downloads \
 
 **启动一个模型下载任务**
 
-`kind: "dfss"` 走 dfss，`kind: "url"` 走 http(s)。多文件模型（OCR 是四个 bmodel）用 `files` 给出清单；`kind: dfss` 且省略时用本版本登记的清单展开，这样「一键下载」不会只装一个碎片。目标模型正在运行、正在加载或已在下载时返回 409。
+`kind: "dfss"` 走 dfss，`kind: "url"` 走 http(s)。多文件模型（如 VLM 权重 + mmproj 或分片 GGUF）用 `files` 给出清单；`kind: dfss` 且省略时用本版本登记的清单展开，并按 SHA-256 逐文件校验。目标模型正在运行、正在加载或已在下载时返回 409。
 
 请求体 `application/json`：
 
@@ -1079,7 +1096,7 @@ curl -s -X GET http://<板子>:8000/api/inference-records/{record_id} \
 
 **控制台的对话（非流式）**
 
-与 `/v1/chat/completions` 走同一条推理路径，但用控制台凭据而不是 API key，因此操作者不必先申请 key 才能在界面上试一句话。只服务 chat / ocr_vl 两类模型；别的类型请用 `/api/test/*`。
+与 `/v1/chat/completions` 走同一条推理路径，但用控制台凭据而不是 API key，因此操作者不必先申请 key 才能在界面上试一句话。只服务 chat 模型；别的类型请用 `/api/test/*`。
 
 请求体 `application/json`：
 
@@ -1089,6 +1106,10 @@ curl -s -X GET http://<板子>:8000/api/inference-records/{record_id} \
 | `prompt` | string | 可选 |  |
 | `max_tokens` | int | 可选 |  |
 | `temperature` | float | 可选 |  |
+| `top_p` | float | 可选 |  |
+| `top_k` | int | 可选 |  |
+| `repetition_penalty` | float | 可选 |  |
+| `seed` | int | 可选 |  |
 | `images` | string[] | 可选 |  |
 | `enable_thinking` | bool | 可选 |  |
 | `messages` | object[] | 可选 |  |
@@ -1126,6 +1147,10 @@ curl -s -X POST http://<板子>:8000/api/chat \
 | `prompt` | string | 可选 |  |
 | `max_tokens` | int | 可选 |  |
 | `temperature` | float | 可选 |  |
+| `top_p` | float | 可选 |  |
+| `top_k` | int | 可选 |  |
+| `repetition_penalty` | float | 可选 |  |
+| `seed` | int | 可选 |  |
 | `images` | string[] | 可选 |  |
 | `enable_thinking` | bool | 可选 |  |
 | `messages` | object[] | 可选 |  |
@@ -1197,23 +1222,6 @@ curl -s -X POST http://<板子>:8000/api/test/chat/completions \
   -H "Authorization: Bearer $CV84X6_KEY"
 ```
 
-#### `POST /api/test/decisions`
-
-**控制台测试面板：Valen 决策**
-
-直接调用 `/v1/decisions` 的处理函数：请求体是官方 Valen 的 `{"model", "input", "questions"}` 契约，图片用 `data:` URL 内联；响应是一题一条的类型化答案。字段与错误码见 `/v1/openapi.json` 的 `POST /v1/decisions`。
-
-响应 `200 application/json`：
-
-（无字段）
-
-可能的状态码：`400`, `401`, `403`, `409`, `429`, `503`（错误体见「错误格式」）
-
-```bash
-curl -s -X POST http://<板子>:8000/api/test/decisions \
-  -H "Authorization: Bearer $CV84X6_KEY"
-```
-
 #### `POST /api/test/embeddings`
 
 **控制台测试面板：embedding**
@@ -1245,7 +1253,7 @@ curl -s -X POST http://<板子>:8000/api/test/embeddings \
 
 **控制台测试面板：OCR**
 
-`multipart/form-data`（`file` + `model`）或 JSON（`{"model", "image"}`），由 `/v1/ocr` 的处理函数读取，含 `mode=vl` 的两模型编排。
+`multipart/form-data`（`file` + `model`）或 JSON（`{"model", "image"}`），由 `/v1/ocr` 的处理函数读取，基于 VLM GGUF 统一视觉管线支持 lines / layout / table / formula。
 
 响应 `200 application/json`：
 
@@ -2163,6 +2171,10 @@ One card of the download catalogue, with its update state.
 | `prompt` | string | 可选 |  |
 | `max_tokens` | int | 可选 |  |
 | `temperature` | float | 可选 |  |
+| `top_p` | float | 可选 |  |
+| `top_k` | int | 可选 |  |
+| `repetition_penalty` | float | 可选 |  |
+| `seed` | int | 可选 |  |
 | `images` | string[] | 可选 |  |
 | `enable_thinking` | bool | 可选 |  |
 | `messages` | object[] | 可选 |  |
@@ -2303,92 +2315,6 @@ One API key as the console and a script see it. Never the key itself.
 | `completion_tokens` | int | 可选 | 累计输出 token |
 | `cached_tokens` | int | 可选 | 累计命中前缀缓存的 token |
 | `requests` | int | 可选 | 累计请求数 |
-
-#### `DecisionBboxAnswer`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `name` | string | 必填 |  |
-| `type` | string | 必填 |  |
-| `bbox` | float[] | 必填 |  |
-| `point` | float[] | 必填 |  |
-| `confidence` | float | 必填 |  |
-
-#### `DecisionChoiceAnswer`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `name` | string | 必填 |  |
-| `type` | string | 必填 |  |
-| `choice` | string | 必填 |  |
-| `probabilities` | object[] | 必填 |  |
-| `confidence` | float | 必填 |  |
-
-#### `DecisionChoiceProbability`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `value` | string | 必填 |  |
-| `probability` | float | 必填 |  |
-
-#### `DecisionLevelProbability`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `label` | string | 必填 |  |
-| `value` | int | 必填 |  |
-| `probability` | float | 必填 |  |
-
-#### `DecisionPredicateAnswer`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `name` | string | 必填 |  |
-| `type` | string | 必填 |  |
-| `probability` | float | 必填 |  |
-
-#### `DecisionResponse`
-
-One answer per question, in the order the request asked them.
-
-The official answer block (``model`` / ``answers`` / ``usage`` /
-``internal_usage``) plus the two fields every other route in this service
-carries -- an ``id`` an operator can quote and a ``created`` stamp. Declared
-rather than left to an "extra fields" allowance: this model is what
-``/v1/openapi.json`` publishes, so a field that is not here is a field the
-document would not show a client.
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `id` | string | 可选 |  |
-| `object` | string | 可选 |  |
-| `created` | int | 可选 |  |
-| `model` | string | 必填 |  |
-| `answers` | object[] | 必填 |  |
-| `usage` | object | 必填 |  |
-| `internal_usage` | object | 可选 |  |
-
-#### `DecisionUsage`
-
-Valen consumes tokens and produces none: it is not a generative model.
-
-``output_tokens`` is stated as 0 rather than omitted because the official
-response carries the field, and a client that sums it should add nothing.
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `input_tokens` | int | 可选 |  |
-| `output_tokens` | int | 可选 |  |
-
-#### `DecisionScoreAnswer`
-
-| 字段 | 类型 | | 说明 |
-|---|---|---|---|
-| `name` | string | 必填 |  |
-| `type` | string | 必填 |  |
-| `score` | float | 必填 |  |
-| `probabilities` | object[] | 必填 |  |
-| `confidence` | float | 必填 |  |
 
 #### `DeviceHeapOut`
 
@@ -2544,11 +2470,27 @@ The one error shape of the management API (MYS-2676).
 |---|---|---|---|
 | `keys` | object[] | 必填 | 全部 key，含已吊销的 |
 
+#### `LegacyBModelOut`
+
+Read-only warning entry for a legacy ``.bmodel`` directory (never auto-deleted).
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `id` | string | 必填 | 旧模型目录名 |
+| `path` | string | 必填 | 目录路径 |
+| `size_bytes` | int | 必填 | 目录总大小（字节） |
+| `bmodel_files` | string[] | 必填 | 遗留的 .bmodel 文件列表 |
+| `message` | string | 必填 | 只读迁移提示 |
+
 #### `LoadOptions`
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `core_list` | int[] | 可选 | 连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。 |
+| `core_list` | int[] | 可选 | 物理核编号（1/2/4 核组，范围 0–3）。省略或 null 沿用模型或服务默认设置。 |
+| `multi_mode` | string | 可选 | 多芯模式：none（单芯）/ tp（张量并行）/ pp（流水线并行）。 |
+| `multi_devices` | int[] | 可选 | 多芯设备 ID 列表（如 [0, 1] 或 [0, 1, 2, 3]）。 |
+| `pp_split` | string | 可选 | PP 分层比例（可选，如 '50,50'）。 |
+| `context_length` | int | 可选 | 覆盖上下文长度（token）。 |
 
 #### `LogLineOut`
 
@@ -2605,23 +2547,32 @@ The one error shape of the management API (MYS-2676).
 
 #### `ModelOut`
 
-One model on disk, with its live state and its memory accounting.
+One GGUF/Whisper model on disk, with its live state and its memory accounting.
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
 | `id` | string | 必填 | 模型 id，即 models/ 下的目录名 |
 | `display_name` | string | 必填 | 给人看的名字 |
 | `path` | string | 必填 | 模型目录的绝对路径 |
-| `kind` | `chat` \| `embedding` \| `rerank` \| `asr` \| `ocr` \| `ocr_vl` | 必填 | 模型类型，决定它能服务哪个接口 |
+| `kind` | `chat` \| `embedding` \| `rerank` \| `asr` \| `ocr` | 必填 | 模型类型，决定它能服务哪个接口 |
 | `size_bytes` | int | 必填 | 目录总大小（字节） |
-| `bmodel_files` | string[] | 必填 | 目录里的 .bmodel 文件 |
-| `has_config` | bool | 必填 | 目录里是否有 tokenizer/processor 配置 |
-| `context_length` | int | 必填 | 上下文长度（token） |
+| `gguf_files` | string[] | 必填 | 目录里的 .gguf / .bin 权重文件 |
+| `mmproj_file` | string | 可选 | 视觉/音频多模态投影器 GGUF 文件 |
+| `architecture` | string | 可选 | GGUF 模型架构名 |
+| `quant` | string | 可选 | 量化类型（如 Q4_K_M / Q8_0 / BF16） |
+| `runtime_plugin` | string | 可选 | 监督器运行的后端引擎插件 |
+| `missing_shards` | string[] | 可选 | 缺失的分片文件列表 |
+| `has_config` | bool | 必填 | 权重分片是否完整可加载 |
+| `context_length` | int | 可选 | 上下文长度（token） |
 | `supports_vision` | bool | 必填 | 是否接受图片输入 |
-| `hidden_size` | int | 必填 | hidden size，用于推算 embedding 维度 |
-| `supports_sampling` | bool | 必填 | bmodel 的 lm_head 是否支持采样；false 表示只能返回 argmax |
-| `num_core` | `1` \| `2` \| `4` | 可选 | BModel 的逻辑核数，清单未声明且无法推断时为 null |
-| `core_list` | int[] | 可选 | 当前 worker 请求绑定的物理核，未指定时为 null |
+| `supports_audio` | bool | 可选 | 是否接受音频输入 |
+| `hidden_size` | int | 可选 | hidden size，用于推算 embedding 维度 |
+| `supports_sampling` | bool | 必填 | 是否支持真实采样参数（temperature/top_p/top_k）；GGUF 架构默认 true |
+| `num_core` | `1` \| `2` \| `4` | 可选 | 核数提示（可选） |
+| `core_list` | int[] | 可选 | 当前 worker 绑定的物理核组，未指定时默认 4 核 |
+| `multi_mode` | string | 可选 | 多芯模式：none / tp / pp |
+| `multi_devices` | int[] | 可选 | 多芯设备 ID 列表 |
+| `pp_split` | string | 可选 | PP 分层比例 |
 | `loaded` | bool | 必填 | 是否已加载并可以服务请求 |
 | `port` | int | 可选 | worker 的 RPC 端口（未加载时为 null） |
 | `pid` | int | 可选 | worker 进程号（未加载时为 null） |
@@ -2651,6 +2602,11 @@ What an operator configured for one model; ``null`` means "follow the default".
 | `idle_unload_min` | int | 可选 | 空闲多少分钟自动卸载；0 = 不自动卸载；null = 跟随全局设置 |
 | `auto_load` | bool | 可选 | 是否按需自动加载；null = 跟随全局设置 |
 | `mem_limit_mb` | int | 可选 | 该模型的内存上限（MiB）；null = 用推算的默认值 |
+| `core_list` | int[] | 可选 | 物理核绑定（1/2/4 核组，如 [0,1]）；null = 默认 4 核 |
+| `multi_mode` | string | 可选 | 多芯模式：none / tp / pp；null = 单芯 |
+| `multi_devices` | int[] | 可选 | 多芯设备 ID 列表（如 [0,1] 或 [0,1,2,3]） |
+| `pp_split` | string | 可选 | PP 分层比例（如 '50,50'） |
+| `context_length` | int | 可选 | 上下文长度覆盖（token）；null = 使用 GGUF 默认值 |
 
 #### `ModelEffective`
 
@@ -2661,6 +2617,11 @@ The values in force right now (the fallbacks already resolved).
 | `idle_unload_min` | int | 必填 | 当前生效的空闲卸载阈值（分钟），0 = 不自动卸载 |
 | `auto_load` | bool | 必填 | 当前生效的按需自动加载开关 |
 | `mem_limit_bytes` | int | 必填 | 当前生效的内存上限（字节） |
+| `core_list` | int[] | 可选 | 当前生效的物理核组 |
+| `multi_mode` | string | 可选 | 当前生效的多芯模式 |
+| `multi_devices` | int[] | 可选 | 当前生效的多芯设备列表 |
+| `pp_split` | string | 可选 | 当前生效的 PP 分层比例 |
+| `context_length` | int | 可选 | 当前生效的上下文长度 |
 
 #### `ModelCard`
 
@@ -2683,35 +2644,24 @@ The values in force right now (the fallbacks already resolved).
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
-| `models` | object[] | 必填 | models/ 下的全部模型，含未加载的 |
+| `models` | object[] | 必填 | models/ 下的全部 GGUF/Whisper 模型，含未加载的 |
+| `legacy_bmodels` | object[] | 可选 | 扫描到的旧版 .bmodel 目录（只读告警，绝不自动删除） |
+| `reserved_plugins` | object[] | 可选 | 架构预留插件位列表（audio.cpp / stable-diffusion.cpp） |
 
 #### `ModelSettingsBody`
 
 What ``PUT /api/models/{id}/settings`` accepts.
-
-Every field is optional **and nullable**, and the two mean different things,
-which is why they cannot share FastAPI's usual "absent leaves it alone":
-
-  * absent -- leave this field alone (a console that sends only the switch
-    the operator moved patches exactly that field);
-  * ``null`` -- reset this field to its default (the global setting for the
-    two idle switches, the derived figure for the memory limit).
-
-pydantic v2 distinguishes the two through ``model_fields_set``, which is what
-``update_model_settings`` reads; a plain ``None`` default cannot tell them
-apart and would make resetting a field impossible.
-
-Bounds are **refused**, not clamped, unlike ``/api/settings``: there the
-value comes from a spinner and a stale number should not fail the save, but
-here a memory limit is the thing an operator uses to protect a board, and
-silently accepting 0 for "32 MiB" would defeat it. ``null`` is how you ask
-for the default; an out-of-range number is a mistake worth reporting.
 
 | 字段 | 类型 | | 说明 |
 |---|---|---|---|
 | `idle_unload_min` | int | 可选 |  |
 | `auto_load` | bool | 可选 |  |
 | `mem_limit_mb` | int | 可选 |  |
+| `core_list` | int[] | 可选 |  |
+| `multi_mode` | string | 可选 |  |
+| `multi_devices` | int[] | 可选 |  |
+| `pp_split` | string | 可选 |  |
+| `context_length` | int | 可选 |  |
 
 #### `ModelSettingsOut`
 
@@ -2830,6 +2780,18 @@ Cohere's own clients send the second.
 | `documents` | any[] | 必填 |  |
 | `top_n` | int | 可选 |  |
 | `return_documents` | bool | 可选 |  |
+
+#### `ReservedPluginOut`
+
+A reserved runtime plugin slot for upcoming modalities.
+
+| 字段 | 类型 | | 说明 |
+|---|---|---|---|
+| `name` | string | 必填 | 插件名（如 audio.cpp / stable-diffusion.cpp） |
+| `kind` | string | 必填 | 模态名（如 tts / image） |
+| `endpoint` | string | 必填 | 预留 OpenAI 端点 |
+| `status` | string | 必填 | 状态（reserved） |
+| `description` | string | 必填 | 说明 |
 
 #### `RetryDocOut`
 

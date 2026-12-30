@@ -51,7 +51,7 @@ def make_data_root(root: Path) -> Path:
     """A data root in the layout the installer produces, with content in it."""
     ensure_layout(root)
     (root / "models" / "demo").mkdir(parents=True)
-    (root / "models" / "demo" / "demo-seq2048.bmodel").write_bytes(b"\x00" * 4096)
+    (root / "models" / "demo" / "demo-seq2048.gguf").write_bytes(b"\x00" * 4096)
     (root / "models" / "demo" / "config").mkdir()
     (root / "models" / "demo" / "config" / "config.json").write_text("{}")
     (root / "state" / "state.json").write_text('{"keys": []}')
@@ -186,7 +186,7 @@ def test_move_success(client, app, tmp_path):
     assert job["total_bytes"] >= job["copied_bytes"] > 0
 
     # Content survived, and the layout is intact.
-    assert (target / "models" / "demo" / "demo-seq2048.bmodel").read_bytes() == b"\x00" * 4096
+    assert (target / "models" / "demo" / "demo-seq2048.gguf").read_bytes() == b"\x00" * 4096
     assert (target / "state" / "state.json").read_text() == '{"keys": []}'
     assert (target / "state" / "session.key").read_bytes() == b"secret"
     assert (target / "state" / "logs" / "worker-demo.log").read_text() == "hello\n"
@@ -372,7 +372,7 @@ def test_copy_failure_rolls_back(client, app, tmp_path, monkeypatch):
     assert not target.exists()          # we created it, so rollback removes it
     assert (tmp_path / "etc" / "server.env").read_text() == before_env
     # The service still points at the original place, with its data intact.
-    assert (root / "models" / "demo" / "demo-seq2048.bmodel").exists()
+    assert (root / "models" / "demo" / "demo-seq2048.gguf").exists()
     assert (root / "state" / "state.json").read_text() == '{"keys": []}'
     assert app.state.storage.root == root
     assert client.get("/api/storage").json()["data_dir"] == str(root)
@@ -539,8 +539,8 @@ def test_old_directory_without_marker_is_kept(tmp_path):
     asyncio.run(go())
     assert mgr.job.state == "done"
     assert root.is_dir()                 # not ours to delete
-    assert (root / "models" / "demo" / "demo-seq2048.bmodel").exists()
-    assert (tmp_path / "moved" / "models" / "demo" / "demo-seq2048.bmodel").exists()
+    assert (root / "models" / "demo" / "demo-seq2048.gguf").exists()
+    assert (tmp_path / "moved" / "models" / "demo" / "demo-seq2048.gguf").exists()
 
 
 def test_legacy_layout_never_deletes_its_root(tmp_path):
@@ -551,7 +551,7 @@ def test_legacy_layout_never_deletes_its_root(tmp_path):
     (prefix / "data" / "logs").mkdir()
     (prefix / "data" / "logs" / "worker.log").write_text("log\n")
     (prefix / "models").mkdir()
-    (prefix / "models" / "demo.bmodel").write_bytes(b"\x00" * 16)
+    (prefix / "models" / "demo.gguf").write_bytes(b"\x00" * 16)
     (prefix / "app").mkdir()
     (prefix / "app" / "main.py").write_text("# program")
     # What create_app builds for a v0.5 install: root is the prefix, the state
@@ -569,7 +569,7 @@ def test_legacy_layout_never_deletes_its_root(tmp_path):
     # Everything landed at the canonical place under the new root.
     assert (target / "state" / "state.json").read_text() == "{}"
     assert (target / "state" / "logs" / "worker.log").read_text() == "log\n"
-    assert (target / "models" / "demo.bmodel").read_bytes() == b"\x00" * 16
+    assert (target / "models" / "demo.gguf").read_bytes() == b"\x00" * 16
     assert (target / "agents").is_dir()
     assert (target / "downloads").is_dir()
     # The program tree survives -- it is not data.
@@ -680,7 +680,7 @@ def test_failure_after_the_switch_never_deletes_the_only_copy(tmp_path, monkeypa
     asyncio.run(go())
     assert mgr.job.state == "failed"
     # The copy is intact and usable, and the report says where it is.
-    assert (target / "models" / "demo" / "demo-seq2048.bmodel").read_bytes() == b"\x00" * 4096
+    assert (target / "models" / "demo" / "demo-seq2048.gguf").read_bytes() == b"\x00" * 4096
     assert (target / "state" / "state.json").read_text() == '{"keys": []}'
     assert "未完全删除" in mgr.job.message
 

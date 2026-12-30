@@ -116,988 +116,23 @@ class DownloadJob:
         }
 
 
-#: The vector family the two Qwen3-Embedding builds share (MYS-2706).
-#:
-#: ``vector_family`` answers one question: **are two embedding models' vectors
-#: comparable?** Two catalogue entries can be different files -- seq512 and
-#: seq2048 are different compiled graphs, 1.21 vs 1.23 GB -- and still produce
-#: the same vector for the same text, because the only difference is how many
-#: positions the static graph computes and padding is masked. Measured on
-#: `.157`: min cosine 0.99963 between the seq2048 and seq8192 builds over 24
-#: texts, and seq512 vs seq2048 identical to seven decimals on every text both
-#: accept (``docs/research/aux-dynamic-seq.md`` §7).
-#:
-#: So a knowledge base built with one build stays usable with the other: append
-#: with whichever is loaded, search with whichever is loaded. Rebuilding is only
-#: required across *families*.
-EMBED_FAMILY = "qwen3-embedding-0.6b"
+from .gguf_catalog import (
+    CATALOG as CATALOG,
+    DFSS_GGUF_PREFIX as DFSS_GGUF_PREFIX,
+    EMBED_FAMILY as EMBED_FAMILY,
+    REQUIRED_FILES as REQUIRED_FILES,
+    missing_required as missing_required,
+)
 
 
-# Models this release is built and tested for. The four 35B builds are our own
-# (tpu-mlir 1.30.2, ``--use_history_kv``), published on dfss under
-# /tools/cv84x6_llm_server/; the two auxiliary models are the vendor's official
-# CV84X6 builds from LLM-TPU. The tokenizer config ships with the service, so a
-# dfss pull of the bmodel alone is a complete model directory.
-#
-# Every entry declares its ``kind``. It is the same value the scan derives from
-# the bmodel file name (see ``models.kind_of_bmodel``); stating it here means the
-# console can label a model before it is downloaded, and a catalogue entry whose
-# name and kind disagree is caught by tests/test_model_kind.py instead of at
-# request time.
-#
-# Only the Qwen3.6 128k build was offered for download until 2026-11-04
-# (MYS-2293): the Qwen3.5 builds and the 32k build were dropped from the list.
-# Any of them placed in the models directory by hand still scans, loads and
-# serves. MYS-2754 puts the two dense Qwen3.5 sizes back (below): 9B and 4B are
-# a different weight class from the 35B-A3B, and a board that cannot give a
-# chat model 23 GB of NPU is the case they exist for.
-#
-# **Download tags.** Our own builds carry a ``dflag``: the dfss download tag that
-# currently points at the file, plus a ``<tag>.md5`` tag beside it whose target
-# is a sidecar holding ``<md5>  <file name>``. Fetching the sidecar first is what
-# tells us the *real* file name, and therefore which local file is stale -- the
-# whole mechanism behind "有新版本" and one-click update (see ``update_status``
-# and ``DownloadManager.start_update``). Both keep the fixed ``dfss`` URL as the
-# fallback for an older dfss, a missing tag or no route to the server.
-#
-# The two vendor models (embedding, rerank) are not ours to republish, so they
-# have no tag and keep downloading by URL only.
-#
-# sophon-demo's own seq2048 builds are deliberately *not* listed any more
-# (MYS-2411): 2k context cannot hold the prompts this service is for, and the
-# 32k/128k builds are the same weights. A seq2048 bmodel an operator drops into
-# the models directory by hand still scans, loads and serves -- being absent
-# from this download list is a catalogue decision, not an engine restriction.
 def install_incomplete(model_id: str | None, directory: Path) -> list[str]:
-    """Pieces a finished download failed to place, for either transport.
-
-    The digest check proves the *bytes* are right; this proves the *set* is
-    whole. They are different questions and the second one is what a retry
-    needs: a job that installed two of three files downloaded everything
-    correctly and still left a model that cannot load.
-    """
+    """Pieces a finished download failed to place, for either transport."""
     if not model_id:
         return []
     entry = catalog_entry(model_id)
     if entry is None:
         return []
     return missing_required(model_id, directory)
-
-
-QWEN4_128K_ID = "qwen4-35b-a3b-128k"
-QWEN4_128K_PREFIX = "open@sophgo.com:/tools/cv84x6_llm_server/qwen4-35b-a3b-128k-v2/"
-# Optional on existing installations. New downloads always fetch and verify it.
-_QWEN4_PREFETCH = ("ple_trans_v1.bin", 11_959_744, "17f36938842e4a1c15975646cb38845b")
-QWEN4_128K_ARTIFACTS = (
-    ("qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
-     19_937_890_304, "09498079850db49469e2a54b51b890f4"),
-    ("ple_w4.bin",
-     10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
-    ("embed_bf16.bin",
-     1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
-    _QWEN4_PREFETCH,
-    ("model-manifest.json",
-     4_582, "82ced3a5ee7ba0e2e2fe0b4ef99143db"),
-    ("config/config.json",
-     3_831, "26ec0111195549914e65e7157cadc425"),
-    ("config/generation_config.json",
-     201, "6fd4e50913d37ccb06f93946aafe57f3"),
-    ("config/preprocessor_config.json",
-     476, "8c363c14c9da5fc25477ae0bf89d5c5d"),
-    ("config/tiktoken.model",
-     4_827_458, "905ca683887a9c8350078b739b0eddb2"),
-    ("config/tokenizer_config.json",
-     7_334, "81bbb432d1a7708fc38eb273a14a5c78"),
-)
-
-HUIHUI_QWEN4_128K_ID = "huihui-qwen4-35b-a3b-128k"
-HUIHUI_QWEN4_128K_PREFIX = (
-    f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_QWEN4_128K_ID}/"
-)
-HUIHUI_QWEN4_128K_ARTIFACTS = (
-    ("huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel",
-     19_937_890_304, "026734d7102418ee4e2389ace1dd5718"),
-    ("ple_w4.bin",
-     10_560_203_932, "a923f2c67864b124d99be01e21d47f25"),
-    ("embed_bf16.bin",
-     1_017_118_784, "17e93344ef86de7354338bc3431d4f25"),
-    _QWEN4_PREFETCH,
-    ("model-manifest.json",
-     4_589, "e1937efcc1598d9ab9f915ab0d827e1c"),
-    ("config/config.json",
-     3_831, "26ec0111195549914e65e7157cadc425"),
-    ("config/generation_config.json",
-     201, "6fd4e50913d37ccb06f93946aafe57f3"),
-    ("config/preprocessor_config.json",
-     476, "8c363c14c9da5fc25477ae0bf89d5c5d"),
-    ("config/tiktoken.model",
-     4_827_458, "905ca683887a9c8350078b739b0eddb2"),
-    ("config/tokenizer_config.json",
-     8_645, "9e2a651a956032e4cbfd3bbdc076c4d7"),
-)
-
-HUIHUI_ID = "huihui-qwen3.6-35b-a3b-128k-r10"
-HUIHUI_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{HUIHUI_ID}/"
-# The manifest selects Qwen36MoeBackend. The CPU BF16 embedding lives beside the BModel.
-HUIHUI_ARTIFACTS = (
-    ("huihui-qwen3.6-35b-a3b-abliterated-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     20_339_834_880, "4648ca79c98dbaf58929d16e1811555e"),
-    ("embed_bf16.bin",
-     1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
-    ("model-manifest.json",
-     6_520, "4e378db83818df7d84606d1edf1ea655"),
-    ("config/config.json",
-     42_811, "89a60343c310a396061f97381272ccf4"),
-    ("config/generation_config.json",
-     213, "427931158f0430035054d2904f246327"),
-    ("config/preprocessor_config.json",
-     443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
-    ("config/processor_config.json",
-     1_191, "0c49ac5889183510aa4a1ad947d302f8"),
-    ("config/chat_template.jinja",
-     7_764, "52b6d51ae5b203cb67e64b648494dad2"),
-    ("config/tokenizer_config.json",
-     1_139, "521eb6311f10b85de948df27524495fe"),
-    ("config/tokenizer.json",
-     19_989_343, "8439b77c1caca73b57280e363c83b334"),
-)
-
-FIRERED_ASR2_ID = "fireredasr2-aed"
-FIRERED_ASR2_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{FIRERED_ASR2_ID}/"
-FIRERED_ASR2_ARTIFACTS = (
-    ("fireredasr2-aed_bf16_buckets5-30s_bm1684x2_4core_static.bmodel",
-     2_359_050_240, "b37ff1db04563134a31d6fb159fbf974"),
-    ("cmvn.ark",
-     1_311, "c628616668d6f596daebb964910df15b"),
-    ("dict.txt",
-     79_172, "cf0784b54e61658fc7888190aa1058bf"),
-    ("train_bpe1000.model",
-     251_707, "0796b591b25cb2beeb0674d85bd765d8"),
-    ("model-manifest.json",
-     1_846, "88d18f1b531406b1dd5cead559b2075c"),
-)
-
-QWEN3_RERANKER_ID = "qwen3-reranker-0.6b"
-QWEN3_RERANKER_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN3_RERANKER_ID}/"
-QWEN3_RERANKER_ARTIFACTS = (
-    ("qwen3-reranker-0.6b_bm1684x2_4core_fused4.bmodel",
-     1_055_305_728, "a351ebd1c48ba0fc5312f54c5fc744cb"),
-    ("tokens.bf16",
-     310_618_112, "647c3e8d2e98170ca2e670c3aa73c145"),
-    ("model-manifest.json",
-     806, "027e57d1625b3209e209eaa47a5882e6"),
-    ("config/tokenizer.json",
-     11_422_654, "6423133b9cc1a2077b57822c30c211aa"),
-)
-
-WEMM_OMNI_09B_ID = "wemm-embedding-omni-0.9b"
-WEMM_OMNI_09B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_09B_ID}/"
-WEMM_OMNI_09B_ARTIFACTS = (
-    ("wemm-embedding-omni-0.9b_bm1684x2_4core_fused4.bmodel",
-     1_319_473_152, "3588b1b8c21afdb8c980aef665bfda06"),
-    ("tokens.bf16",
-     508_063_744, "ca1dbb5c64de1f35ea9f89a79ec7e98c"),
-    ("model-manifest.json",
-     841, "3257c7c49eab4fdd0d01214f9f34f486"),
-    ("config/embedding_config.json",
-     205, "4a9e27a39155b96235375c4d1044c5f8"),
-    ("config/tokenizer.json",
-     19_990_378, "b7667dee2fc4c40677674f84ba2ac88e"),
-)
-
-WEMM_OMNI_3B_ID = "wemm-embedding-omni-3b"
-WEMM_OMNI_3B_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{WEMM_OMNI_3B_ID}/"
-WEMM_OMNI_3B_ARTIFACTS = (
-    ("wemm-embedding-omni-3b_bm1684x2_4core_fused4.bmodel",
-     3_609_673_728, "546aa6208ba474b298f65b3423ac456d"),
-    ("tokens.bf16",
-     1_016_127_488, "082b6378a302192f5dbc799dad30d69c"),
-    ("model-manifest.json",
-     860, "f4fa140be7a374e3abed6c8f8a357722"),
-    ("config/embedding_config.json",
-     215, "369badbe84ae5a6c89608e8fc3256bc1"),
-    ("config/tokenizer.json",
-     19_990_377, "5a357686a16d9bdb8623819a0b9a906b"),
-)
-
-SIGLIP2_BASE_ID = "siglip2-base-patch16-224"
-SIGLIP2_BASE_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{SIGLIP2_BASE_ID}/"
-SIGLIP2_BASE_ARTIFACTS = (
-    ("siglip2-base-patch16-224-bf16-4core.bmodel",
-     380_338_176, "5c2d54bfa3e859ce46e54e5c419900e4"),
-    ("embed_bf16.bin",
-     393_216_064, "c8e317be417849cc36a6bc7989297f1f"),
-    ("model-manifest.json",
-     272, "9fe0475afadbb42228501923e29dcbb2"),
-    ("config/clip_config.json",
-     910, "15062de93561946e8b5c367ccc6391e3"),
-    ("config/tokenizer.json",
-     34_363_039, "fed59f44a91d7e04ab83350643aabad5"),
-)
-
-SIGLIP2_SO400M_ID = "siglip2-so400m-patch14-384"
-SIGLIP2_SO400M_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{SIGLIP2_SO400M_ID}/"
-SIGLIP2_SO400M_ARTIFACTS = (
-    ("siglip2-so400m-patch14-384-bf16-4core.bmodel",
-     1_782_145_024, "d0b438bdd056471c7fbf8180570ea199"),
-    ("embed_bf16.bin",
-     589_824_064, "a805330fd3b95efcc6efe466d5c195f6"),
-    ("model-manifest.json",
-     275, "75c52a433e0f013cb1e78ae3d581aa90"),
-    ("config/clip_config.json",
-     912, "3f755be4f18631d37892064f3a16e76a"),
-    ("config/tokenizer.json",
-     34_363_039, "fed59f44a91d7e04ab83350643aabad5"),
-)
-
-CHINESE_CLIP_BASE_ID = "chinese-clip-vit-base-patch16"
-CHINESE_CLIP_BASE_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CHINESE_CLIP_BASE_ID}/"
-CHINESE_CLIP_BASE_ARTIFACTS = (
-    ("chinese-clip-vit-base-patch16-bf16-4core.bmodel",
-     364_642_304, "840ac89349409d5268bfbb8314450085"),
-    ("embed_bf16.bin",
-     32_452_672, "f89db79ea864ef247b7b4b8cb4c7d191"),
-    ("model-manifest.json",
-     283, "c15ee6d8b22fc111bc341aed402ecfd6"),
-    ("config/clip_config.json",
-     958, "79992613bcc00e10b2db21866572e462"),
-    ("config/tokenizer.json",
-     438_228, "bb796c4a28a2d1b3b44e6e22436a1dd1"),
-)
-
-CLIP_LARGE_14_ID = "clip-vit-large-patch14"
-CLIP_LARGE_14_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CLIP_LARGE_14_ID}/"
-CLIP_LARGE_14_ARTIFACTS = (
-    ("clip-vit-large-patch14-bf16-4core.bmodel",
-     835_440_640, "e11d130763cf6e6fe8d93ef822181021"),
-    ("embed_bf16.bin",
-     75_890_752, "2b2a001f7f9f76aca2a6832a1db89eba"),
-    ("model-manifest.json",
-     268, "7ba18bb81423efa28f7f22b9eaa6c1cd"),
-    ("config/clip_config.json",
-     944, "bf6bd73cfa0219ca17b11e08c05369e6"),
-    ("config/tokenizer.json",
-     2_224_003, "68ddfbb74477b2bb92711d6743b646bf"),
-)
-
-CLIP_BASE_32_ID = "clip-vit-base-patch32"
-CLIP_BASE_32_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{CLIP_BASE_32_ID}/"
-CLIP_BASE_32_ARTIFACTS = (
-    ("clip-vit-base-patch32-bf16-4core.bmodel",
-     276_533_248, "6f8d8895769d7f07306d1299486eddde"),
-    ("embed_bf16.bin",
-     50_593_856, "8da995dca4cd9fffeee6df50f512176e"),
-    ("model-manifest.json",
-     267, "d109a42fda73f1678722b92634d137d6"),
-    ("config/clip_config.json",
-     944, "a475adca9cc362ff822966aec4f4369e"),
-    ("config/tokenizer.json",
-     2_224_041, "6e752903438a2c91818ee57466621634"),
-)
-
-QWEN38_27B_128K_ID = "qwen3.8-27b-128k"
-QWEN38_27B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN38_27B_128K_ID}/"
-QWEN38_27B_128K_ARTIFACTS = (
-    ("qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel", 17_965_281_280, "cb4b10d060264ff0be87411ff27eadcb"),
-    ("config/chat_template.jinja", 9_004, "fce7ef69dfbda713a4aac215f48cbf7e"),
-    ("config/config.json", 20_952, "c55819bc8ed54a6a9753cfd36d344a79"),
-    ("config/generation_config.json", 214, "455246b7737aa9201b308890bf77d8af"),
-    ("config/merges.txt", 3_353_259, "bc43d7e04aa9cbafa49f74301bfcad93"),
-    ("config/preprocessor_config.json", 390, "7bcaedf726a05924595b0302d0dd4dc7"),
-    ("config/recipe.yaml", 1_449, "0823ae440f321135a05294c2a2c0afde"),
-    ("config/tokenizer.json", 12_809_320, "085e10165f24499bb9d8fcee7e17f9ee"),
-    ("config/tokenizer_config.json", 9_984, "67a44043633ad1859afb31ba6da1fed5"),
-    ("config/video_preprocessor_config.json", 385, "41bc84d7aa7087995e0b8fd3c0a29dfa"),
-    ("config/vocab.json", 6_722_759, "4e976260d822eb1335417fe34309be3f"),
-    ("embed_bf16.bin", 2_542_796_864, "6eb3f909da2cc33cf764d1d42a4c8ba6"),
-    ("model-manifest.json", 5_108, "d9efb2488e0584d330180c059f71a1e2"),
-    ("mtp_norm.bin", 20_480, "3ba11bead0e3ab28654d979378803e6e"),
-)
-
-QWEN35_9B_128K_ID = "qwen3.5-9b-128k"
-QWEN35_9B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_9B_128K_ID}/"
-QWEN35_9B_128K_ARTIFACTS = (
-    ("qwen3.5-9b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     7_387_627_520, "73d6f552f3ec6ee9a834bd3af2f8b636"),
-    ("embed_bf16.bin",
-     2_034_237_504, "febd8055f0aa6aa2a6acda45531e6e23"),
-    ("model-manifest.json",
-     4_867, "39bfa4244950489d7baa9483b63062a3"),
-    ("config/chat_template.jinja",
-     7_756, "94f89e03284d911fc65d06422439fd79"),
-    ("config/config.json",
-     3_110, "4ad0cefd9f43030fee3c2eae174d28f5"),
-    ("config/generation_config.json",
-     136, "bc2e41458ccd456201afa85adcb3dfa5"),
-    ("config/tokenizer_config.json",
-     1_139, "521eb6311f10b85de948df27524495fe"),
-    ("config/tokenizer.json",
-     19_989_343, "8439b77c1caca73b57280e363c83b334"),
-)
-
-QWEN35_4B_128K_ID = "qwen3.5-4b-128k"
-QWEN35_4B_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN35_4B_128K_ID}/"
-QWEN35_4B_128K_ARTIFACTS = (
-    ("qwen3.5-4b-int4_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     4_560_699_392, "7bbc78e3c604df9d53e4c5652aaeb450"),
-    ("embed_bf16.bin",
-     1_271_398_464, "f9200ecdd57fdba89ef7261d4a0b3e84"),
-    ("model-manifest.json",
-     4_865, "be29c328a87032e1ee1b8479523d787c"),
-    ("config/chat_template.jinja",
-     7_756, "94f89e03284d911fc65d06422439fd79"),
-    ("config/config.json",
-     3_107, "211f5e3726e9d24b370b9c7267aa8cff"),
-    ("config/generation_config.json",
-     136, "bc2e41458ccd456201afa85adcb3dfa5"),
-    ("config/tokenizer_config.json",
-     1_139, "521eb6311f10b85de948df27524495fe"),
-    ("config/tokenizer.json",
-     19_989_343, "8439b77c1caca73b57280e363c83b334"),
-)
-
-QWEN36_128K_ID = "qwen3.6-35b-a3b-128k"
-QWEN36_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{QWEN36_128K_ID}/"
-QWEN36_128K_ARTIFACTS = (
-    ("qwen3.6-35b-a3b-int4-autoround_w4bf16_seq131072_cv84x6_4core_fused4.bmodel",
-     20_339_834_880, "93415366af1cad0832fe13aa2878d42b"),
-    ("embed_bf16.bin",
-     1_017_118_784, "cdf4a6d5156968791e0af1239c9940bf"),
-    ("model-manifest.json",
-     6_501, "d1bd2998489b972f34a43690f2d6b050"),
-    ("config/config.json",
-     16_544, "fa2db2122d9c6212f399e8f04ce544d4"),
-    ("config/generation_config.json",
-     213, "f6aa7cef0237338ae6ca61241465ab85"),
-    ("config/preprocessor_config.json",
-     443, "59f4d6ea0d3ce891ce33d8b6b385e0b7"),
-    ("config/processor_config.json",
-     1_191, "0c49ac5889183510aa4a1ad947d302f8"),
-    ("config/chat_template.jinja",
-     7_764, "52b6d51ae5b203cb67e64b648494dad2"),
-    ("config/tokenizer_config.json",
-     1_139, "521eb6311f10b85de948df27524495fe"),
-    ("config/tokenizer.json",
-     19_989_343, "8439b77c1caca73b57280e363c83b334"),
-)
-
-MINICPMV47_128K_ID = "minicpm-v-4.7-35b-a3b"
-MINICPMV47_128K_PREFIX = f"open@sophgo.com:/tools/cv84x6_llm_server/{MINICPMV47_128K_ID}/"
-MINICPMV47_128K_ARTIFACTS = (
-    ("minicpm-v-4.7-35b-a3b_w4bf16_seq131072_cv84x6_4core_fused.bmodel",
-     22_159_429_632, "c4f19550b2bfc268358dcb65aa0f6734"),
-    ("embed_bf16.bin",
-     1_016_397_888, "904ba80cce3887fdb530b913bcdcc57f"),
-    ("model-manifest.json",
-     5_800, "b2029d627ca6d935c56da4a29f96c15b"),
-    ("config/config.json",
-     42_143, "f97865c3534a1eae6885aaeab9214f31"),
-    ("config/generation_config.json",
-     188, "cc0d71558e77e376c4f21daef7a9f701"),
-    ("config/preprocessor_config.json",
-     149, "f8a5f5a2cc1ef5a79c4773f6983cee85"),
-    ("config/processor_config.json",
-     3, "8a80554c91d9fca8acb82f023de02f11"),
-    ("config/chat_template.jinja",
-     7_249, "4435cfb08cbd098461e731d0b5ef708d"),
-    ("config/tokenizer_config.json",
-     1_623, "bbd531d0ace5ce96749540d3ec07b5e8"),
-    ("config/tokenizer.json",
-     20_001_935, "515fd7c1505d6f483ef4a313476a8918"),
-)
-
-
-#: What a catalogue entry needs on disk before it counts as installed, beyond
-#: the bmodel the scanner already requires. Keyed by catalogue id; a path is
-#: relative to ``models/<id>/``. This is the "three pieces or none" rule for a
-#: model whose artifacts are not interchangeable with a bare bmodel: Valen
-#: without ``heads.npz`` maps 1.6 GB of weights and then has nothing to read the
-#: decision out of, and without its tokenizer it cannot build the prompt.
-#:
-#: Declared here rather than derived from ``files`` because the *presence*
-#: question is asked by the console and the load path, which see a directory,
-#: not a job. ``tests/test_downloader.py`` pins that every entry with a
-#: ``required_files`` list also declares matching ``install_as`` paths, so the
-#: two cannot disagree about where a file lands.
-REQUIRED_FILES: dict[str, tuple[str, ...]] = {
-    QWEN4_128K_ID: tuple(path for path, _, _ in QWEN4_128K_ARTIFACTS
-                         if path != _QWEN4_PREFETCH[0]),
-    HUIHUI_QWEN4_128K_ID: tuple(path for path, _, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
-    QWEN36_128K_ID: tuple(path for path, _, _ in QWEN36_128K_ARTIFACTS),
-    HUIHUI_ID: tuple(path for path, _, _ in HUIHUI_ARTIFACTS),
-    QWEN38_27B_128K_ID: tuple(path for path, _, _ in QWEN38_27B_128K_ARTIFACTS),
-    QWEN35_9B_128K_ID: tuple(path for path, _, _ in QWEN35_9B_128K_ARTIFACTS),
-    QWEN35_4B_128K_ID: tuple(path for path, _, _ in QWEN35_4B_128K_ARTIFACTS),
-    MINICPMV47_128K_ID: tuple(path for path, _, _ in MINICPMV47_128K_ARTIFACTS),
-    FIRERED_ASR2_ID: ("cmvn.ark", "dict.txt"),
-    QWEN3_RERANKER_ID: ("tokens.bf16", "config/tokenizer.json"),
-    WEMM_OMNI_09B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
-    WEMM_OMNI_3B_ID: ("tokens.bf16", "config/embedding_config.json", "config/tokenizer.json"),
-    SIGLIP2_BASE_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
-    SIGLIP2_SO400M_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
-    CHINESE_CLIP_BASE_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
-    CLIP_LARGE_14_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
-    CLIP_BASE_32_ID: ("embed_bf16.bin", "config/clip_config.json", "config/tokenizer.json"),
-    "valen-decision-1.5-0.8b": ("heads.npz", "config/tokenizer.json"),
-}
-
-
-def missing_required(model_id: str, directory: Path) -> list[str]:
-    """Which of ``model_id``'s required pieces are absent from ``directory``.
-
-    Empty for entries without a pinned installation layout.
-    Returned rather than raised so both the catalogue row and
-    the load refusal can say what is missing instead of "not installed".
-    """
-    required = REQUIRED_FILES.get(model_id) or ()
-    root = Path(directory)
-    return [rel for rel in required if not (root / rel).is_file()]
-
-
-CATALOG: list[dict] = [
-    {
-        "id": QWEN4_128K_ID,
-        "kind": "chat",
-        "title": "Qwen4-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
-        "dfss": QWEN4_128K_PREFIX + QWEN4_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": QWEN4_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN4_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN4_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN4_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    {
-        "id": HUIHUI_QWEN4_128K_ID,
-        "kind": "chat",
-        "title": "Huihui-Qwen4-35B-A3B Abliterated 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Tier-2 QSA, 视觉)",
-        # huihui-ai/Huihui-Qwen4-35B-A3B-abliterated (MYS-3521, rev ab982bc9):
-        # 169-net 4-core static fused Tier-2 QSA + native BF16 lm_head
-        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
-        # + CPU PLE W4 (`ple_w4.bin` + `ple_trans_v1.bin` speculative prefetch).
-        "dfss": HUIHUI_QWEN4_128K_PREFIX + HUIHUI_QWEN4_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": HUIHUI_QWEN4_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in HUIHUI_QWEN4_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[HUIHUI_QWEN4_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in HUIHUI_QWEN4_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    {
-        "id": QWEN36_128K_ID,
-        "kind": "chat",
-        "title": "Qwen3.6-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Split-K FA, 静态 6 档 ViT)",
-        "dfss": QWEN36_128K_PREFIX + QWEN36_128K_ARTIFACTS[0][0],
-        "dflag": "cv84x6_llm_qwen3.6-35b-a3b-128k",
-        "files": [
-            {"dfss": QWEN36_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN36_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN36_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN36_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    {
-        "id": HUIHUI_ID,
-        "kind": "chat",
-        "title": "Huihui Qwen3.6-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, 4core 静态融合, Split-K FA, 静态 6 档 ViT)",
-        "dfss": HUIHUI_PREFIX + HUIHUI_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": HUIHUI_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in HUIHUI_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[HUIHUI_ID]),
-        "size_bytes": sum(size for _, size, _ in HUIHUI_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    # -- the dense Qwen3.5 sizes (MYS-2754) ---------------------------------
-    {
-        "id": QWEN38_27B_128K_ID,
-        "kind": "chat",
-        "title": "Qwen3.8-27B 长上下文 128k (RedHatAI INT4 + 原生 BF16 lm_head/embed, 4core 静态融合, 静态 6 档 ViT, 无损 MTP-1/2)",
-        "dfss": QWEN38_27B_128K_PREFIX + QWEN38_27B_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": QWEN38_27B_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN38_27B_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN38_27B_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN38_27B_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    # Same `qwen3_5` architecture as the 35B-A3B above but *dense*: no MoE, and
-    # 32 layers of which 8 are full attention. Compiled with the identical
-    # parameter set (128k, ``--use_history_kv``, ``--chunk_length 2048``,
-    # ``--max_pixels 768,768``, ``--dynamic``, 4 core) and the same MASK_SIZE
-    # tpu-mlir patch, so a board that serves the 35B needs no new engine.
-    #
-    # They exist because the 35B-A3B leaves ~1 GB of NPU: a board that has to
-    # keep auxiliary models resident (embedding + rerank + ASR + OCR is ~5.5 GB)
-    # cannot take it at all. 9B w4 is 9.7 GB and 4B w4 is 4.8 GB, which is what
-    # makes those combinations possible -- ``docs/qwen35-small.md`` has the
-    # measured arithmetic.
-    #
-    # `context` is 131072 for all three because that is what was compiled and
-    # measured, not because it is the architectural maximum (the family is
-    # natively 262144).
-    {
-        "id": QWEN35_9B_128K_ID,
-        "kind": "chat",
-        "title": "Qwen3.5-9B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, 静态 6 档 ViT)",
-        # 9.65B dense, Intel AutoRound int4 (g128) + native BF16 lm_head
-        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
-        # + 6-bucket static BF16 ViT + 128K lazy ION KV (MYS-3520).
-        "dfss": QWEN35_9B_128K_PREFIX + QWEN35_9B_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": QWEN35_9B_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN35_9B_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN35_9B_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN35_9B_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    {
-        "id": QWEN35_4B_128K_ID,
-        "kind": "chat",
-        "title": "Qwen3.5-4B 长上下文 128k (int4 AutoRound + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, 静态 6 档 ViT)",
-        # 4.66B dense, Intel AutoRound int4 (g128) + native BF16 lm_head
-        # (right_transpose=True) + native BF16 CPU embedding (`embed_bf16.bin`)
-        # + 6-bucket static BF16 ViT + 128K lazy ION KV (MYS-3520).
-        "dfss": QWEN35_4B_128K_PREFIX + QWEN35_4B_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": QWEN35_4B_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN35_4B_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN35_4B_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN35_4B_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    {
-        "id": MINICPMV47_128K_ID,
-        "kind": "chat",
-        "title": "MiniCPM-V-4.7-35B-A3B 长上下文 128k (W4BF16 + 原生 BF16 lm_head/embed, seq131072, 4core 静态融合, Split-K FA, 4x/16x 静态 SigLIP ViT)",
-        # 35B-A3B MoE VLM (40L = 30 GDN + 10 FA, 256 experts top-8, SigLIP 4x/16x
-        # static ViT, native BF16 lm_head right_transpose=True + native BF16 CPU
-        # embedding `embed_bf16.bin`, Split-K FA, B in {1,2,4}, MYS-3520).
-        "dfss": MINICPMV47_128K_PREFIX + MINICPMV47_128K_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": MINICPMV47_128K_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in MINICPMV47_128K_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[MINICPMV47_128K_ID]),
-        "size_bytes": sum(size for _, size, _ in MINICPMV47_128K_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 131072,
-        "prefix_cache": True,
-    },
-    # The 4B bf16 build (qwen3.5-4b-bf16-128k) was offered in v0.6.31 and
-    # dropped in v0.6.32 at the user's request: at 13.3 GiB and 7.2 tok/s it
-    # costs what the 9B w4 costs, runs at half its speed and agreed with its
-    # reference less (83.8% vs 88.1%, docs/qwen35-small.md). A copy placed in the
-    # models directory by hand still scans and serves.
-    # -- auxiliary models ---------------------------------------------------
-    # Not chat models: `kind` is what the console greys out and what the API
-    # uses to refuse a request sent to the wrong endpoint. Both are the
-    # vendor's official CV84X6 builds, and both are much smaller than a 35B --
-    # which is the point: they are meant to be loaded *beside* a chat model on
-    # boards where the NPU heap has room (the loader checks it, see
-    # ModelManager._check_npu_admission).
-    {
-        "id": "qwen3-embedding-0.6b",
-        "kind": "embedding",
-        "title": "Qwen3-Embedding-0.6B 文本向量 (BF16 四核多桶融合, seq32–2048 + 批处理, 1024 维)",
-        # 1024 dims, last-token pooling + L2, MRL truncation down to 32.
-        #
-        # 4-core static multi-bucket fused build (MYS-3481, tpu-mlir 1.30.2,
-        # addr_mode=2, host_mem=0) covering seq 32..2048 with native batch 1/4/8
-        # for <=128 tokens in a single weight-shared bmodel, replacing both the
-        # legacy seq2048 and seq512 single-bucket builds in place on DFSS.
-        # EVB 10.42.0.63 A/B: 32-tok single 13.16 ms (21.93x vs legacy seq2048,
-        # 6.39x vs legacy seq512), 32-tok batch=8 222.96 texts/s; min cosine
-        # 0.999387 >= 0.999 vs PyTorch FP32 across 7 lengths x 3 batches x 993
-        # MRL prefixes, so existing knowledge bases need no rebuild.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel",
-        "dflag": "cv84x6_llm_qwen3-embedding-0.6b",
-        "md5": "b9dd6076e38b630afb7b6c2a0f5c3e1b",
-        "size_bytes": 1240612864,
-        "vision": False,
-        "verified": True,
-        "context": 2048,
-        "prefix_cache": False,
-        "vector_family": EMBED_FAMILY,
-    },
-    {
-        "id": WEMM_OMNI_09B_ID,
-        "kind": "embedding",
-        "title": "WeMM-Embedding-Omni-0.9B 图文向量 (F16 四核多桶融合, seq2048, MRL 1024 维)",
-        "dfss": WEMM_OMNI_09B_PREFIX + WEMM_OMNI_09B_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": WEMM_OMNI_09B_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in WEMM_OMNI_09B_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[WEMM_OMNI_09B_ID]),
-        "size_bytes": sum(size for _, size, _ in WEMM_OMNI_09B_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 2048,
-        "prefix_cache": False,
-        "vector_family": "tencent/WeMM-Embedding-Omni-0.9B",
-    },
-    {
-        "id": WEMM_OMNI_3B_ID,
-        "kind": "embedding",
-        "title": "WeMM-Embedding-Omni-3B 图文向量 (原生 BF16 四核多桶融合, seq2048, MRL 2048 维)",
-        "dfss": WEMM_OMNI_3B_PREFIX + WEMM_OMNI_3B_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": WEMM_OMNI_3B_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in WEMM_OMNI_3B_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[WEMM_OMNI_3B_ID]),
-        "size_bytes": sum(size for _, size, _ in WEMM_OMNI_3B_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 2048,
-        "prefix_cache": False,
-        "vector_family": "tencent/WeMM-Embedding-Omni-3B",
-    },
-    {
-        "id": SIGLIP2_BASE_ID,
-        "kind": "embedding",
-        "title": "SigLIP2-Base-Patch16-224 图文检索双塔 (原生 BF16 四核多批融合, 224x224, 768 维)",
-        "dfss": SIGLIP2_BASE_PREFIX + SIGLIP2_BASE_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": SIGLIP2_BASE_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in SIGLIP2_BASE_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[SIGLIP2_BASE_ID]),
-        "size_bytes": sum(size for _, size, _ in SIGLIP2_BASE_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 64,
-        "prefix_cache": False,
-        "vector_family": "google/siglip2-base-patch16-224",
-    },
-    {
-        "id": SIGLIP2_SO400M_ID,
-        "kind": "embedding",
-        "title": "SigLIP2-SO400M-Patch14-384 高精度图文双塔 (原生 BF16 四核多批融合, 384x384, 1152 维)",
-        "dfss": SIGLIP2_SO400M_PREFIX + SIGLIP2_SO400M_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": SIGLIP2_SO400M_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in SIGLIP2_SO400M_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[SIGLIP2_SO400M_ID]),
-        "size_bytes": sum(size for _, size, _ in SIGLIP2_SO400M_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 64,
-        "prefix_cache": False,
-        "vector_family": "google/siglip2-so400m-patch14-384",
-    },
-    {
-        "id": CHINESE_CLIP_BASE_ID,
-        "kind": "embedding",
-        "title": "Chinese-CLIP-ViT-B/16 中文图文双塔 (原生 BF16 四核多批融合, 224x224, 512 维)",
-        "dfss": CHINESE_CLIP_BASE_PREFIX + CHINESE_CLIP_BASE_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": CHINESE_CLIP_BASE_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in CHINESE_CLIP_BASE_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[CHINESE_CLIP_BASE_ID]),
-        "size_bytes": sum(size for _, size, _ in CHINESE_CLIP_BASE_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 64,
-        "prefix_cache": False,
-        "vector_family": "OFA-Sys/chinese-clip-vit-base-patch16",
-    },
-    {
-        "id": CLIP_LARGE_14_ID,
-        "kind": "embedding",
-        "title": "CLIP-ViT-L/14 图文检索双塔 (原生 BF16 四核多批融合, 224x224, 768 维)",
-        "dfss": CLIP_LARGE_14_PREFIX + CLIP_LARGE_14_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": CLIP_LARGE_14_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in CLIP_LARGE_14_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[CLIP_LARGE_14_ID]),
-        "size_bytes": sum(size for _, size, _ in CLIP_LARGE_14_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 77,
-        "prefix_cache": False,
-        "vector_family": "openai/clip-vit-large-patch14",
-    },
-    {
-        "id": CLIP_BASE_32_ID,
-        "kind": "embedding",
-        "title": "CLIP-ViT-B/32 轻量高速图文双塔 (原生 BF16 四核多批融合, 224x224, 512 维)",
-        "dfss": CLIP_BASE_32_PREFIX + CLIP_BASE_32_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": CLIP_BASE_32_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in CLIP_BASE_32_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[CLIP_BASE_32_ID]),
-        "size_bytes": sum(size for _, size, _ in CLIP_BASE_32_ARTIFACTS),
-        "vision": True,
-        "verified": True,
-        "context": 77,
-        "prefix_cache": False,
-        "vector_family": "openai/clip-vit-base-patch32",
-    },
-    {
-        "id": QWEN3_RERANKER_ID,
-        "kind": "rerank",
-        "title": "Qwen3-Reranker-0.6B 重排序 (BF16 四核批处理融合, seq4096, 裁切 2 行 yes/no 头)",
-        "dfss": QWEN3_RERANKER_PREFIX + QWEN3_RERANKER_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": QWEN3_RERANKER_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in QWEN3_RERANKER_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[QWEN3_RERANKER_ID]),
-        "size_bytes": sum(size for _, size, _ in QWEN3_RERANKER_ARTIFACTS),
-        "vision": False,
-        "verified": True,
-        "context": 4096,
-        "prefix_cache": False,
-    },
-    # ASR. Our own builds (stage 1B, tpu-mlir 1.30.2, bm1684x2 4core static),
-    # because the vendor has no CV84X6 Qwen3-ASR on dfss. Both sizes are offered
-    # for the reason the user gave: 1.7B transcribes better and needs ~4 GB,
-    # 0.6B needs ~1.5 GB and fits beside a 32k chat model.
-    #
-    # `context` is MAX_INPUT_LENGTH (the prompt window), not SEQLEN: it is what
-    # /v1/models can honestly report, and what the segment length is derived
-    # from. 13 audio tokens per second of audio.
-    {
-        "id": "qwen3-asr-0.6b",
-        "kind": "asr",
-        "title": "Qwen3-ASR-0.6B 语音转写 (四核多桶融合全原生 BF16, 5/10/20/30/38s)",
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3-asr-0.6b_bf16_seq1024_bm1684x2_4core_static_20261103_120455.bmodel",
-        "dflag": "cv84x6_llm_qwen3-asr-0.6b",
-        "md5": "f1c6e340d8b519fbc37e5036630600cb",
-        "size_bytes": 1908723712,
-        "vision": False,
-        "verified": True,
-        "context": 512,
-        "prefix_cache": False,
-    },
-    {
-        "id": "qwen3-asr-1.7b",
-        "kind": "asr",
-        "title": "Qwen3-ASR-1.7B 语音转写 (四核多桶融合全原生 BF16, 5/10/20/30/38s)",
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "qwen3-asr-1.7b_bf16_seq1024_bm1684x2_4core_static_20261103_120829.bmodel",
-        "dflag": "cv84x6_llm_qwen3-asr-1.7b",
-        "md5": "95c3aaf3d14935d583500908f8eda5a1",
-        "size_bytes": 4736163840,
-        "vision": False,
-        "verified": True,
-        "context": 512,
-        "prefix_cache": False,
-    },
-    {
-        "id": FIRERED_ASR2_ID,
-        "kind": "asr",
-        "title": "FireRedASR2-AED 语音转写 (全原生 BF16, 5/10/20/30s 多桶, 4core)",
-        "dfss": FIRERED_ASR2_PREFIX + FIRERED_ASR2_ARTIFACTS[0][0],
-        "files": [
-            {"dfss": FIRERED_ASR2_PREFIX + path, "install_as": path,
-             "size_bytes": size, "md5": digest}
-            for path, size, digest in FIRERED_ASR2_ARTIFACTS
-        ],
-        "required_files": list(REQUIRED_FILES[FIRERED_ASR2_ID]),
-        "size_bytes": sum(size for _, size, _ in FIRERED_ASR2_ARTIFACTS),
-        "vision": False,
-        "verified": True,
-        "context": 3069,
-        "prefix_cache": False,
-    },
-    # PP-OCRv6 medium. Unlike every entry above this is **five bmodels in one
-    # model**: a detector, the recogniser at three input widths, and (since
-    # `mode: "layout"`) the PP-DocLayout-M page segmenter. The worker loads the
-    # detector at start, each rec tier on first use (a 320-tier page never maps
-    # the 1600 model) and the layout model on the first `layout` request, so
-    # they have to arrive together -- a directory with some of them is refused
-    # at load with the missing names.
-    #
-    # Neither OCR package has published DFSS tags. Pin URLs and digests.
-    # The `files` form is what makes that one download job instead of four: the
-    # downloader fetches each into staging and moves the whole set into
-    # models/<id>/ in one step, so an interrupted pull never leaves a directory
-    # that looks loadable.
-    {
-        "id": "ppocrv6-medium",
-        "kind": "ocr",
-        "title": "PP-OCRv6 medium 文字识别 (四核 F16 det 736 + 12 档批处理 rec 320/640/1600 + 四核 BF16 版面 PP-DocLayoutV4)",
-        # ``dfss`` on a set entry is its **first** file, not the whole model.
-        # Two callers read it that way on purpose: the console's catalogue card
-        # enables its download button when ``dfss`` is present (and posts only
-        # url+name), and a person copying an entry by hand has to start
-        # somewhere. The API expands a catalogue id back into ``files`` -- see
-        # ``catalog_files`` -- so neither of those paths can download a
-        # fragment by accident.
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "ppocrv6-medium-det_f16_736_4core.bmodel",
-        "files": [
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-det_f16_736_4core.bmodel",
-                "md5": "692e7ef79400d54147fd0c3551f92f43",
-                "size_bytes": 41873408,
-            },
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppocrv6-medium-rec.bmodel",
-                "md5": "578e3dcecb434a500e5f20be2070c7c9",
-                "size_bytes": 338169856,
-            },
-            # PP-DocLayoutV4 (MYS-3483, replaces PP-DocLayout-M): 4-core BF16
-            # encoder + decoder with quad perspective rectification and D²RO
-            # reading order.
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppdoclayout-v4-encoder.bmodel",
-                "md5": "08f926f5277edead33acbf239a26a074",
-                "size_bytes": 65974272,
-            },
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "ppdoclayout-v4-decoder.bmodel",
-                "md5": "25d2fe16712805f41b02e2aa35738e8e",
-                "size_bytes": 24076288,
-            },
-        ],
-        # The sums of the four files above, so `size_bytes` keeps its meaning
-        # for the disk check and the console's "已下载 / 总计" bar.
-        "size_bytes": 41873408 + 338169856 + 65974272 + 24076288,
-        "vision": False,
-        "verified": True,
-        "context": 736,
-        "prefix_cache": False,
-    },
-    # PaddleOCR-VL-1.8 (MYS-3521, replaces mixed-precision build): 4-core static
-    # full native BF16 build (BF16 ViT/prefill/decode + BF16 right_transpose=True
-    # lm_head, 3 vision buckets 448/560/784, 7 decode windows 512..2048).
-    {
-        "id": "paddleocr-vl-1.8",
-        "kind": "ocr_vl",
-        "title": "PaddleOCR-VL-1.8 文档识别 (四核全原生 BF16, seq2048, 视觉 448/560/784, 输出 OTSL)",
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel",
-        "md5": "b75d18d5ccb720f5915e460c6b785808",
-        "size_bytes": 1948160000,
-        "vision": True,
-        "verified": True,
-        "context": 2048,
-        # No KV snapshots: the engine owns one KV cache and cannot copy it out.
-        "prefix_cache": False,
-    },
-    # Valen-Decision-1.5-0.8B (MYS-3181): a decision model, not a generative
-    # one -- one forward answers the whole request and it emits no tokens, which
-    # is why its kind is ``decisions`` and its route is /v1/decisions.
-    #
-    # Three files, and all three are load-bearing: the bmodel is the backbone,
-    # ``heads.npz`` is the Mixer/Grounding pair that turns hidden rows into
-    # answers, and ``tokenizer.json`` is the checkpoint's own (its merge table
-    # and pretokenizer differ from qwen3_5's, which tokenises combining marks
-    # into different ids). A directory holding only the bmodel maps 1.6 GB and
-    # then cannot answer anything, so ``REQUIRED_FILES`` is what makes the
-    # console say "installed" and the load refuse with the missing name.
-    #
-    # ``dfss`` on a set entry is its *first* file; ``catalog_files`` expands the
-    # row into ``files`` so one click installs all three. Each file declares
-    # ``install_as`` because the layout on disk is the one a worker loads, not
-    # the one DFSS happens to store: the heads sit beside the bmodel and the
-    # tokenizer under ``config/`` (``ModelManager.config_dir_for`` looks there
-    # first). Addresses and digests were回下载核验 by the lead; the MD5s are the
-    # same values DFSS's own ``.md5`` sidecars carry.
-    {
-        "id": "valen-decision-1.5-0.8b",
-        "kind": "decisions",
-        "title": "Valen-Decision-1.5-0.8B 决策模型 (四核静态多桶融合原生 BF16 + FP16→BF16 ViT, seq2048, 视觉 + 决策头)",
-        "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel",
-        "files": [
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel",
-                "md5": "c15536e73637e02fe9ac8a861a748809",
-                "size_bytes": 1824923648,
-                # No ``dflag``: this build is not published behind a download
-                # tag, so the fixed address *is* the current file. An entry
-                # without tags is deliberately never offered "有新版本" -- see
-                # ``update_status``, which needs a tag to answer at all.
-            },
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "valen-decision-1.5-0.8b/e079395f/heads.npz",
-                "md5": "cf93a8b3f10b91f5a31321282bfc4149",
-                "size_bytes": 17927586,
-                "install_as": "heads.npz",
-            },
-            {
-                "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/"
-                        "valen-decision-1.5-0.8b/e079395f/tokenizer.json",
-                "md5": "4010c9c068169f29bca5d89c5d8e967c",
-                "size_bytes": 19989325,
-                "install_as": "config/tokenizer.json",
-            },
-        ],
-        "required_files": list(REQUIRED_FILES["valen-decision-1.5-0.8b"]),
-        # The sums of the three files above, so the disk check and the console's
-        # "已下载 / 总计" bar mean what they mean elsewhere. This is *not* the
-        # model's device footprint: loading it takes ~2.23 GiB of NPU (MYS-3521).
-        "size_bytes": 1824923648 + 17927586 + 19989325,
-        "vision": True,
-        "verified": True,
-        "context": 2048,
-        # No KV between requests at all: one prefill, one answer.
-        "prefix_cache": False,
-    },
-]
-
 
 def _safe_name(name: str) -> str:
     """A model directory name is user input; never let it escape models_root.
@@ -1155,6 +190,7 @@ def _clean_file_set(files: list[dict], first: str) -> list[dict]:
             "name": name,
             "size_bytes": int(entry.get("size_bytes") or 0),
             "md5": (entry.get("md5") or "").lower() or None,
+            "sha256": (entry.get("sha256") or "").lower() or None,
             "dflag": (str(entry.get("dflag") or "").strip() or None),
             "install_as": _relative_install_path(entry.get("install_as"), name),
         })
@@ -1250,6 +286,7 @@ def catalog_file_set(entry: dict) -> list[dict]:
         return _clean_file_set(files, entry.get("dfss") or "")
     return _clean_file_set([{"dfss": entry.get("dfss"), "dflag": entry.get("dflag"),
                              "md5": entry.get("md5"),
+                             "sha256": entry.get("sha256"),
                              "size_bytes": entry.get("size_bytes") or 0}],
                            entry.get("dfss") or "")
 
@@ -1481,11 +518,11 @@ class DfssFlags:
                 pass
 
 
-def model_bmodel_names(model_dir: Path) -> list[str]:
-    """The ``.bmodel`` file names actually present in a model directory."""
+def model_weight_names(model_dir: Path) -> list[str]:
+    """The ``.gguf`` / Whisper ``.bin`` file names present in a model directory."""
     if not model_dir.is_dir():
         return []
-    return [p.name for p in model_dir.rglob("*") if p.suffix == ".bmodel"]
+    return [p.name for p in model_dir.rglob("*") if p.suffix.lower() in (".gguf", ".bin")]
 
 
 def update_status(entry: dict, model_dir: Path | None,
@@ -1514,7 +551,7 @@ def update_status(entry: dict, model_dir: Path | None,
             # "up to date" would be a guess.
             return None
         expected.append(name)
-    local = set(model_bmodel_names(model_dir))
+    local = set(model_weight_names(model_dir))
     stale = [name for name in expected if name not in local]
     return {
         # The file the console names in "有新版本：<latest_file>". For a
@@ -1532,14 +569,7 @@ def update_status(entry: dict, model_dir: Path | None,
 BUNDLE_INTEGRITY_FILENAME = ".bundle_integrity_v1.json"
 _BUNDLE_INTEGRITY_VERSION = 1
 _INTEGRITY_SAMPLE_BYTES = 4096
-_KNOWN_FILE_MAGICS: dict[str, bytes] = {
-    "embed_bf16.bin": b"EMBF",
-    "ple_bf16.bin": b"PLEB",
-    # Little-endian uint32 magic values written by pack_ple_w4 / pack_embed_w8 (qwen4_cpu_ops.hpp):
-    # kPleW4Magic = 0x504C4534 ("PLE4" LE -> b"4ELP"), kEmbedW8Magic = 0x454D4238 ("EMB8" LE -> b"8BME")
-    "ple_w4.bin": (0x504C4534).to_bytes(4, "little"),
-    "embed_w8.bin": (0x454D4238).to_bytes(4, "little"),
-}
+_KNOWN_FILE_MAGICS: dict[str, bytes] = {}
 
 
 def _file_stamp(st: os.stat_result) -> tuple[int, ...]:
@@ -1562,32 +592,18 @@ def _file_head_tail_digest(path: Path, size_bytes: int) -> tuple[str, str, bytes
     )
 
 
-_EMW8_EMBED_MODELS = frozenset({
-    HUIHUI_ID,
-    QWEN36_128K_ID,
-    QWEN38_27B_128K_ID,
-    QWEN35_9B_128K_ID,
-    QWEN35_4B_128K_ID,
-})
-
-
 def _known_magic_ok(name: str, magic4: bytes, model_id: str | None) -> bool:
-    # Qwen3.6 MoE and Qwen3.5 dense engines read EMW8 (`0x38574D45` LE),
-    # whereas Qwen4 / MiniCPM-V-4.7 engines read EMB8 (`0x454D4238` LE -> b"8BME").
-    filename = Path(name).name
-    if model_id in _EMW8_EMBED_MODELS and filename == "embed_w8.bin":
-        return magic4 == b"EMW8"
-    expected = _KNOWN_FILE_MAGICS.get(filename)
-    if expected is None:
-        return True
-    return magic4 == expected
+    if name.lower().endswith(".gguf"):
+        return magic4 == b"GGUF"
+    return True
 
 
-def _make_integrity_record(path: Path, st: os.stat_result, md5_hex: str) -> tuple[dict, bytes]:
+def _make_integrity_record(path: Path, st: os.stat_result, digest_hex: str) -> tuple[dict, bytes]:
     head_sha, tail_sha, magic4 = _file_head_tail_digest(path, st.st_size)
     return (
         {
-            "md5": md5_hex,
+            "digest": digest_hex,
+            "md5": digest_hex,
             "size_bytes": st.st_size,
             "mtime_ns": st.st_mtime_ns,
             "ctime_ns": st.st_ctime_ns,
@@ -1629,7 +645,7 @@ def _record_matches_file(name: str, path: Path, st: os.stat_result, expected_md5
     if not isinstance(rec, dict):
         return False
     if (
-        rec.get("md5") != expected_md5
+        (rec.get("digest") or rec.get("md5")) != expected_md5
         or rec.get("size_bytes") != st.st_size
         or rec.get("mtime_ns") != st.st_mtime_ns
         or rec.get("ctime_ns") != st.st_ctime_ns
@@ -1662,6 +678,22 @@ def _md5_file(path: Path, chunk: int = 1 << 20) -> str:
         for block in iter(lambda: handle.read(chunk), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+
+
+def _sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    """Compute SHA-256 hex digest of ``path`` in streaming chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(chunk), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+async def sha256_file_async(path: Path, chunk: int = 1 << 20) -> str:
+    """Compute SHA-256 off the event loop."""
+    return await asyncio.to_thread(_sha256_file, path, chunk)
 
 
 async def md5_file_async(path: Path, chunk: int = 1 << 20) -> str:
@@ -2503,15 +1535,17 @@ class DownloadManager:
                             persisted_dirty = True
                         continue
                     stamp = _file_stamp(st)
-                    expected_md5 = item["md5"]
+                    expected_sha256 = item.get("sha256")
+                    expected_md5 = item.get("md5")
+                    expected_digest = expected_sha256 or expected_md5
                     cached = self._catalog_digests.get(path)
                     if cached is None or cached[0] != stamp:
-                        if expected_md5 and _record_matches_file(
-                                name, path, st, expected_md5, persisted.get(name), model_id):
-                            cached = (stamp, expected_md5)
+                        if expected_digest and _record_matches_file(
+                                name, path, st, expected_digest, persisted.get(name), model_id):
+                            cached = (stamp, expected_digest)
                             self._catalog_digests[path] = cached
                         else:
-                            digest = _md5_file(path)
+                            digest = _sha256_file(path) if expected_sha256 else _md5_file(path)
                             st_after = path.stat()
                             if _file_stamp(st_after) != stamp:
                                 invalid.append(name)
@@ -2519,26 +1553,18 @@ class DownloadManager:
                             rec, magic4 = _make_integrity_record(path, st_after, digest)
                             cached = (stamp, digest)
                             self._catalog_digests[path] = cached
-                            if (not expected_md5 or digest == expected_md5) and _known_magic_ok(name, magic4, model_id):
-                                if expected_md5:
+                            if (not expected_digest or digest == expected_digest) and _known_magic_ok(name, magic4, model_id):
+                                if expected_digest:
                                     persisted[name] = rec
                                     persisted_dirty = True
                             else:
                                 if persisted.pop(name, None) is not None:
                                     persisted_dirty = True
-                    if expected_md5 and cached[1] != expected_md5:
+                    if expected_digest and cached[1] != expected_digest:
                         invalid.append(name)
                         continue
-                    # Always enforce known binary magic even when expected_md5 is empty
-                    if Path(name).name in _KNOWN_FILE_MAGICS:
-                        _, _, magic4 = _file_head_tail_digest(path, st.st_size)
-                        if not _known_magic_ok(name, magic4, model_id):
-                            invalid.append(name)
-                            if persisted.pop(name, None) is not None:
-                                persisted_dirty = True
                 except FileNotFoundError:
-                    if model_id != QWEN4_128K_ID or name != _QWEN4_PREFETCH[0]:
-                        missing.append(name)
+                    missing.append(name)
                 except OSError:
                     invalid.append(name)
             if persisted_dirty:
@@ -2556,7 +1582,7 @@ class DownloadManager:
             persisted = _load_integrity_stamps(directory)
             dirty = False
             for item in wanted:
-                expected_md5 = item.get("md5")
+                expected_md5 = item.get("sha256") or item.get("md5")
                 if not expected_md5:
                     continue
                 name = item.get("install_as") or item.get("name")
@@ -2676,7 +1702,8 @@ class DownloadManager:
         self._install_all(job, fetched)
         removed: list[str] = []
         dest = self.models_root / job.name
-        for old in dest.rglob("*.bmodel"):
+        # v1.0.0: never auto-delete legacy .bmodel files (preserve_data_warn_bmodel).
+        for old in dest.rglob("*.gguf"):
             if old.name not in keep:
                 old.unlink()
                 removed.append(old.name)
@@ -3002,6 +2029,14 @@ class DownloadManager:
                             async for chunk in r.aiter_bytes(1 << 20):
                                 f.write(chunk)
                                 job.done_bytes += len(chunk)
+                    expected_sha = entry.get("sha256")
+                    if expected_sha:
+                        actual = await sha256_file_async(staging / name)
+                        if actual != expected_sha:
+                            job.state = "error"
+                            job.message = (f"{name} 的 SHA-256 不匹配：期望 {expected_sha}，"
+                                           f"实际 {actual}（文件已丢弃，请重试）")
+                            return
                     expected_md5 = entry.get("md5")
                     if expected_md5:
                         actual = await md5_file_async(staging / name)
@@ -3188,6 +2223,15 @@ class DownloadManager:
                     found = [p.name for p in staging.iterdir() if p.is_file()]
                     raise RuntimeError(
                         f"dfss 未产出 {name}（目录内为：{'、'.join(found) or '空'}）")
+                expected_sha = entry.get("sha256")
+                if expected_sha:
+                    job.message = f"正在校验 {name} 的 SHA-256…"
+                    actual = await sha256_file_async(produced)
+                    if actual != expected_sha:
+                        job.state = "error"
+                        job.message = (f"{name} 的 SHA-256 不匹配：期望 {expected_sha}，"
+                                       f"实际 {actual}（文件已丢弃，请重试）")
+                        return None, job.message
                 expected_md5 = entry.get("md5")
                 if expected_md5:
                     actual = await md5_file_async(produced)

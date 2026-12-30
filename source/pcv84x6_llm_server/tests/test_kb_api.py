@@ -29,14 +29,14 @@ DATA = Path(__file__).resolve().parent / "data" / "kb"
 EMBED_BMODEL = "qwen3-embedding-0.6b_bf16"
 RERANK_BMODEL = "bge-reranker-v2-m3_bf16"
 CHAT_BMODEL = "qwen3.6-35b-a3b-int4-autow4bf16"
-OCR_BMODEL = "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel"
+OCR_BMODEL = "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf"
 
 
 # -- fixtures ---------------------------------------------------------------
 def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048") -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
+    (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
     (d / "config" / "config.json").write_text("{}")
     return d
 

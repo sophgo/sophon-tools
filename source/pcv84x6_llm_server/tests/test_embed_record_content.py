@@ -43,7 +43,7 @@ def client(tmp_path):
     models = tmp_path / "models"
     d = models / "wemm"
     (d / "config").mkdir(parents=True)
-    (d / "wemm-embedding-2b_w8bf16_seq2048_cv84x6.bmodel").write_bytes(b"fake")
+    (d / "wemm-embedding-2b_w8bf16_seq2048_cv84x6.gguf").write_bytes(b"fake")
     (d / "config" / "config.json").write_text("{}")
     app = create_app(data_dir=tmp_path / "state", models_dir=models,
                      backend_kind="mock", web_dir=tmp_path / "web")

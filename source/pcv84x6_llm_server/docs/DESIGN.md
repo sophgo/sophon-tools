@@ -89,7 +89,7 @@ embedding 的 token，**不在 KV 里**，所以快照必须带着它和 `pendin
   prompt 上，多回放约 64 行。
 - 放宽到 16 对齐的方案实测会让正确率下降、并在某些组合下卡死 TPU，已否决。
 
-证据与复现：[`tools/precision/README.md`](../tools/precision/README.md)、
+证据与复现：历史 BModel 阶段脚本已于 v1.0.0 架构切换时移除，相关研究记录保留于
 [`research/prefill-ab-eval.md`](research/prefill-ab-eval.md)、
 [`research/prefill-exact-tail-eval.md`](research/prefill-exact-tail-eval.md)。
 

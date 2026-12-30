@@ -50,7 +50,7 @@ def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048",
     (d / "config").mkdir(parents=True)
     # Sparse: a 256 MiB fixture per model would otherwise cost a gigabyte of
     # writes per test, and nothing reads the contents.
-    with open(d / f"{bmodel}_{context}_4core_static.bmodel", "wb") as fh:
+    with open(d / f"{bmodel}_{context}_4core_static.gguf", "wb") as fh:
         fh.truncate(size)
     (d / "config" / "config.json").write_text("{}")
     return d
@@ -134,8 +134,11 @@ def test_every_model_reports_settings_effective_and_memory(client):
     """The three groups the console's card needs, on both list and detail."""
     for m in client.get("/api/models").json()["models"]:
         # What the operator stored: nulls mean "follow the default", not zero.
-        assert m["settings"] == {"idle_unload_min": None, "auto_load": None,
-                                 "mem_limit_mb": None}
+        assert m["settings"] == {
+            "idle_unload_min": None, "auto_load": None, "mem_limit_mb": None,
+            "core_list": None, "multi_mode": None, "multi_devices": None,
+            "pp_split": None, "context_length": None,
+        }
         # What is in force. For an auxiliary kind that is the global default...
         expected_auto = m["kind"] == "embedding" or m["kind"] in ("rerank", "asr", "ocr")
         assert m["effective"]["auto_load"] is expected_auto
@@ -170,8 +173,11 @@ def test_a_setting_round_trips_and_persists(client, app):
                      mem_limit_mb=2048)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["settings"] == {"idle_unload_min": 1, "auto_load": False,
-                                "mem_limit_mb": 2048}
+    assert body["settings"] == {
+        "idle_unload_min": 1, "auto_load": False, "mem_limit_mb": 2048,
+        "core_list": None, "multi_mode": None, "multi_devices": None,
+        "pp_split": None, "context_length": None,
+    }
     assert body["effective"]["idle_unload_min"] == 1
     assert body["effective"]["auto_load"] is False
     assert body["effective"]["mem_limit_bytes"] == 2048 * 1024 * 1024
@@ -201,8 +207,11 @@ def test_an_absent_field_is_left_alone(client):
     put_settings(client, "embed-a", idle_unload_min=3, mem_limit_mb=2048)
     r = put_settings(client, "embed-a", auto_load=False)
     assert r.status_code == 200, r.text
-    assert r.json()["settings"] == {"idle_unload_min": 3, "auto_load": False,
-                                    "mem_limit_mb": 2048}
+    assert r.json()["settings"] == {
+        "idle_unload_min": 3, "auto_load": False, "mem_limit_mb": 2048,
+        "core_list": None, "multi_mode": None, "multi_devices": None,
+        "pp_split": None, "context_length": None,
+    }
 
 
 @pytest.mark.parametrize("body,why", [
@@ -218,7 +227,10 @@ def test_out_of_range_values_are_refused_not_clamped(client, body, why):
     assert r.status_code == 400, f"{why}: {r.text}"
     # And nothing was stored.
     assert client.get("/api/models/embed-a/settings").json()["settings"] == {
-        "idle_unload_min": None, "auto_load": None, "mem_limit_mb": None}
+        "idle_unload_min": None, "auto_load": None, "mem_limit_mb": None,
+        "core_list": None, "multi_mode": None, "multi_devices": None,
+        "pp_split": None, "context_length": None,
+    }
 
 
 def test_a_bool_is_not_an_integer(client):
@@ -249,8 +261,9 @@ def test_a_chat_model_ignores_the_global_default(client):
     """Unchanged behaviour: the global switches only ever covered AUX_KINDS."""
     load(client, "chat-model")
     m = model_of(client, "chat-model")
-    assert m["effective"] == {"idle_unload_min": 0, "auto_load": False,
-                              "mem_limit_bytes": m["mem_limit_default_bytes"]}
+    assert m["effective"]["idle_unload_min"] == 0
+    assert m["effective"]["auto_load"] is False
+    assert m["effective"]["mem_limit_bytes"] == m["mem_limit_default_bytes"]
     assert m["idle_unload_at"] is None
 
 
@@ -492,8 +505,11 @@ def test_a_recreated_model_starts_from_the_defaults(client, app, models_dir):
     make_model(models_dir, "embed-a", EMBED_BMODEL)
     client.get("/api/models")
     body = client.get("/api/models/embed-a/settings").json()
-    assert body["settings"] == {"idle_unload_min": None, "auto_load": None,
-                                "mem_limit_mb": None}
+    assert body["settings"] == {
+        "idle_unload_min": None, "auto_load": None, "mem_limit_mb": None,
+        "core_list": None, "multi_mode": None, "multi_devices": None,
+        "pp_split": None, "context_length": None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -514,8 +530,11 @@ def test_an_old_state_file_upgrades_to_unchanged_behaviour(tmp_path, models_dir)
     with TestClient(app) as c:
         assert c.post("/api/login", json={"password": "admin"}).status_code == 200
         for m in c.get("/api/models").json()["models"]:
-            assert m["settings"] == {"idle_unload_min": None, "auto_load": None,
-                                     "mem_limit_mb": None}
+            assert m["settings"] == {
+                "idle_unload_min": None, "auto_load": None, "mem_limit_mb": None,
+                "core_list": None, "multi_mode": None, "multi_devices": None,
+                "pp_split": None, "context_length": None,
+            }
             if m["kind"] == "chat":
                 assert m["effective"]["idle_unload_min"] == 0
                 assert m["effective"]["auto_load"] is False

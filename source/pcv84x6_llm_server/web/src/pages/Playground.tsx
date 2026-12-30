@@ -3,7 +3,7 @@ import PageSkeleton from '../components/Skeleton'
 import { api, kindOf, streamChat, type ChatMessage, type Model, type ModelKind } from '../api'
 import Markdown, { splitThinking } from '../components/Markdown'
 import { KIND_LABEL } from '../components/kinds'
-import { AsrPanel, DecisionsPanel, EmbeddingPanel, OcrPanel, OcrVlPanel, RerankPanel } from './KindPanels'
+import { AsrPanel, EmbeddingPanel, OcrPanel, RerankPanel } from './KindPanels'
 
 type Msg = {
   role: 'user' | 'assistant'
@@ -52,16 +52,14 @@ function buildMessages(history: Msg[], prompt: string, images: string[]): ChatMe
 const MODEL_KEY = 'cv84x6.playground.model'
 
 /** The order kinds are listed in the model picker, and what each tests. */
-const KIND_ORDER: ModelKind[] = ['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl', 'decisions']
+const KIND_ORDER: ModelKind[] = ['chat', 'embedding', 'rerank', 'asr', 'ocr']
 
 const KIND_SUB: Record<ModelKind, string> = {
-  chat: '用页面里的对话框验证模型是否正常：流式输出，并显示速度与缓存命中。',
-  embedding: '输入几段文本，查看它们两两之间的余弦相似度：意思相近的应该更接近。',
+  chat: '用页面里的对话框验证 GGUF 模型：流式输出、真实采样参数（温度 / Top-P / Top-K / 重复惩罚 / 种子）与前缀缓存命中。',
+  embedding: '输入几段文本或图文，查看两两之间的余弦相似度：意思相近的应该更接近。',
   rerank: '给一个查询和若干候选文档打分排序：最相关的文档应该排在第一。',
-  asr: '上传一段音频，查看转写文本和分段时间轴，点击分段可以从该处播放。',
-  ocr: '上传一张图片，查看逐行识别结果；检测框画在原图上。',
-  ocr_vl: '上传一张图片并选择任务（文字、表格、公式、图表），识别结果流式输出。',
-  decisions: '一次前向回答整组问题：判断题、选择题、评分题各给概率，定位题在图上画出框。不产生 token，也不是对话模型。',
+  asr: '上传一段音频，查看转写文本和分段时间轴（支持 Qwen3-ASR GGUF 与 Whisper.cpp）。',
+  ocr: '上传一张图片，使用 VLM GGUF 统一视觉管线识别逐行文字、版面、表格与公式。',
 }
 
 /** The test page: one model picker, and the panel for that model's kind.
@@ -101,11 +99,10 @@ export default function Playground() {
     return (
       <>
         <h1>对话测试</h1>
-        <p className="sub">在页面里直接测试已加载的模型：对话、向量、重排序、语音识别、OCR 与决策。</p>
+        <p className="sub">在页面里直接测试已加载的 GGUF 模型：对话/VLM、向量、重排序、语音识别与 OCR。</p>
         <div className="card" data-testid="playground-empty"><div className="empty">
           <strong>还没有已加载的模型</strong>
-          这个页面只列出正在服务的模型。先到「模型」页对应类型的页签里点「加载」，
-          35B 首次加载约一分钟，辅助模型几秒；加载完成后回到这里就能开始测试。
+          这个页面只列出正在服务的模型。先到「模型」页对应类型的页签里点「加载」，加载完成后回到这里就能开始测试。
         </div></div>
       </>
     )
@@ -140,8 +137,6 @@ export default function Playground() {
         {kind === 'rerank' && <RerankPanel key="rerank" {...props} />}
         {kind === 'asr' && <AsrPanel key="asr" {...props} />}
         {kind === 'ocr' && <OcrPanel key="ocr" {...props} />}
-        {kind === 'ocr_vl' && <OcrVlPanel key="ocr_vl" {...props} />}
-        {kind === 'decisions' && <DecisionsPanel key="decisions" {...props} />}
       </div>
     </>
   )
@@ -150,14 +145,17 @@ export default function Playground() {
 function ChatPanel({ models, model, picker }: {
   models: Model[]; model: string; picker: (disabled: boolean) => ReactNode
 }) {
-  const samplingSupported = models.find((m) => m.id === model)?.supports_sampling !== false
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [images, setImages] = useState<string[]>([])
   const [maxTokens, setMaxTokens] = useState(512)
-  const [temperature, setTemperature] = useState(0.8)
+  const [temperature, setTemperature] = useState(0.7)
+  const [topP, setTopP] = useState(0.9)
+  const [topK, setTopK] = useState(40)
+  const [repPenalty, setRepPenalty] = useState(1.1)
+  const [seedText, setSeedText] = useState('')
   const [thinking, setThinking] = useState(false)
   // Assistant turns shown as the model's raw text instead of rendered Markdown.
   // Keyed by index: the transcript only ever grows or is cleared as a whole.
@@ -203,10 +201,13 @@ function ChatPanel({ models, model, picker }: {
     abort.current = ctrl
     const t0 = performance.now()
     try {
+      const parsedSeed = seedText.trim() !== '' && Number.isFinite(Number(seedText))
+        ? Math.trunc(Number(seedText)) : null
       const usage = await streamChat(
         model, prompt,
         {
-          maxTokens, temperature, enableThinking: thinking, signal: ctrl.signal,
+          maxTokens, temperature, topP, topK, repetitionPenalty: repPenalty, seed: parsedSeed,
+          enableThinking: thinking, signal: ctrl.signal,
           messages: buildMessages(history, prompt, imgs),
         },
         (t) => {
@@ -280,30 +281,48 @@ function ChatPanel({ models, model, picker }: {
           destructive action pushed to the far right. */}
       <div className="toolbar" data-testid="playground-toolbar">
         {picker(busy)}
-        <label className="field" style={{ width: 108 }}>
+        <label className="field" style={{ width: 96 }}>
           最大 token
           <input type="number" value={maxTokens} min={1} max={16384}
                  data-testid="chat-max-tokens"
                  onChange={(e) => setMaxTokens(Number(e.target.value))} />
         </label>
-        <label className="field" style={{ width: 108 }}
-               title={samplingSupported ? undefined
-                 : '这个 bmodel 的 lm_head 已经把 argmax 编进图里，只输出一个 token id，' +
-                   '没有可采样的概率分布。温度/采样参数对它不起作用，只能返回 argmax。'}>
+        <label className="field" style={{ width: 84 }} title="GGUF 原生真采样温度（0 = 贪心）">
           温度
           <input type="number" value={temperature} min={0} max={2} step={0.1}
-                 onChange={(e) => setTemperature(Number(e.target.value))}
-                 disabled={!samplingSupported} />
+                 data-testid="chat-temperature"
+                 onChange={(e) => setTemperature(Number(e.target.value))} />
+        </label>
+        <label className="field" style={{ width: 84 }} title="核采样 Top-P">
+          Top-P
+          <input type="number" value={topP} min={0.05} max={1} step={0.05}
+                 data-testid="chat-top-p"
+                 onChange={(e) => setTopP(Number(e.target.value))} />
+        </label>
+        <label className="field" style={{ width: 76 }} title="Top-K 候选截断">
+          Top-K
+          <input type="number" value={topK} min={1} max={200} step={1}
+                 data-testid="chat-top-k"
+                 onChange={(e) => setTopK(Number(e.target.value))} />
+        </label>
+        <label className="field" style={{ width: 84 }} title="重复惩罚（1.0 = 关闭）">
+          重复惩罚
+          <input type="number" value={repPenalty} min={1} max={2} step={0.05}
+                 data-testid="chat-rep-penalty"
+                 onChange={(e) => setRepPenalty(Number(e.target.value))} />
+        </label>
+        <label className="field" style={{ width: 84 }} title="固定随机种子（留空随机）">
+          种子
+          <input type="number" placeholder="随机" value={seedText}
+                 data-testid="chat-seed"
+                 onChange={(e) => setSeedText(e.target.value)} />
         </label>
         <label className="field inline" style={{ alignSelf: 'center' }}
-               title="默认关闭，与官方 demo 一致（回答前插入空的 think 块）。勾选后模型先输出思考内容再给答案。">
+               title="勾选后模型先输出思考过程（reasoning_content），再给最终答案。">
           <input type="checkbox" checked={thinking} data-testid="chat-thinking"
                  onChange={(e) => setThinking(e.target.checked)} />
           思考模式
         </label>
-        {!samplingSupported && (
-          <span className="pill warn" style={{ alignSelf: 'center' }}>该模型 argmax 输出，温度不生效</span>
-        )}
         <div className="spacer" />
         <button className="btn ghost sm" onClick={clear} disabled={msgs.length === 0 && !busy}
                 data-testid="chat-clear" style={{ alignSelf: 'center' }}>

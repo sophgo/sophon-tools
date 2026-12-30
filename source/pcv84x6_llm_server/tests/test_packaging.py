@@ -95,68 +95,26 @@ def test_package_sh_still_produces_a_tarball_by_default():
     assert ".tar.gz.sha256" in src
 
 
-def test_the_ocr_prerequisites_are_vendored_or_borrowed_explicitly():
-    """The OCR path needs three things the chat path does not.
-
-    Each is a different decision, and this is where the decision is written down
-    so a future "tidy up the vendor list" cannot quietly undo one:
-
-    * ``pyclipper`` -- vendored, because nothing on the device ships it and DB's
-      unclip cannot work without it;
-    * ``numpy`` -- vendored, because the OCR arithmetic is numpy;
-    * OpenCV -- **not** vendored. The device's sophon-opencv is used instead
-      (``/opt/sophon/sophon-opencv-latest/opencv-python``), the same policy as
-      ffmpeg: the SDK owns the build, and shipping a second one would be a
-      different library with a different ``minAreaRect``.
-    """
+def test_the_gguf_runtime_and_wheels_are_bundled_without_libbmrt():
+    """v1.0.0 bundles llama-server, whisper, dual-ABI libggml-cv84x6.so and core wheels with zero BModel/libbmrt."""
     src = (SCRIPTS / "package.sh").read_text(encoding="utf-8")
-    # sophon-tools adaptation: every vendored wheel's version is read from
-    # requirements-vendor-lock.txt (the single version source). The assertion
-    # pins the COMMAND (--no-deps + lockfile read), and for numpy additionally
-    # the 1.x policy: the lockfile itself is checked to pin numpy==1.*.
     lock = (ROOT / "requirements-vendor-lock.txt").read_text(encoding="utf-8")
-    assert "--no-deps \"$(grep -oE '^pyclipper==" in src, "pyclipper must be vendored from the lockfile"
+    assert "llama-server" in src
+    assert "libggml-cv84x6.so" in src
+    assert "libbmrt" not in src
+    assert "libcv84x6_llm.so" not in src
+    assert "pyclipper" not in lock
+    assert "tiktoken" not in lock
     assert '--no-deps "$NUMPY_SPEC"' in src, "numpy must be vendored"
-    # ...and pinned below 2: the device's cv2.so is built against the numpy 1
-    # C ABI, so a numpy 2 vendor breaks `import cv2` and with it every OCR model.
-    numpy_lock = re.search(r"^numpy==([^#\s]+)", lock, re.M)
-    assert numpy_lock and numpy_lock.group(1).startswith("1."), numpy_lock
-    assert "grep -oE '^numpy==" in src, \
-        "numpy version must come from the lockfile"
-    assert 'numpy-1.*.dist-info' in src, "the build must refuse a numpy 2 vendor"
-    # And the model config the OCR worker reads.
-    assert "ppocr_v6/ppocr.json" in src
-    assert "ppocr_v6/ppocr_keys_v1.txt" in src
-    # Valen's own tokenizer (MYS-3181): the decisions kind must not fall back to
-    # the chat vocabulary, whose merge table tokenises combining marks
-    # differently -- a wrong tokenizer answers a different question silently.
-    assert "valen_decision/tokenizer.json" in src
-    # OpenCV must not be vendored: a ``pip install --target "$D/vendor"`` of it
-    # would mean somebody reversed the decision above. Tested on the commands,
-    # not on the word -- the comment above explains the policy and necessarily
-    # names it.
+    assert '--no-deps "$KB_PDFIUM_PKG"' in src
+    assert '--no-deps "$KB_IMAGE_PKG"' in src
     installs = [line for line in src.splitlines()
                 if "pip install" in line or "--no-deps" in line]
     assert not any("opencv" in line.lower() for line in installs), (
-        "OpenCV must come from the device's Sophon SDK, not from the package")
-    # The three wheels are checked in a loop, so the assertion is on the loop and
-    # its member list rather than on three separate commands.
+        "OpenCV must not be vendored")
     assert 'compgen -G "$D/vendor/$required_pkg*"' in src, (
         "a missing vendored wheel must fail the build")
-    assert 'for required_pkg in tokenizers pyclipper numpy' in src, (
-        "the wheel check must cover every wheel the OCR path needs")
-
-
-def test_the_ocr_pipeline_imports_the_devices_opencv():
-    """The other half of the policy: the code has to actually look there.
-
-    A path list in the module is what makes "we do not vendor OpenCV" a working
-    arrangement rather than an omission -- without it the worker would fail at
-    import on a board where the SDK's OpenCV is exactly where it has always been.
-    """
-    from app.engine.ocr_ppocr import OPENCV_DIRS
-
-    assert any("/opt/sophon/sophon-opencv" in path for path in OPENCV_DIRS), OPENCV_DIRS
+    assert 'for required_pkg in fastapi uvicorn httpx pydantic numpy pypdfium2 PIL websockets' in src
 
 
 # -- maintainer scripts ----------------------------------------------------

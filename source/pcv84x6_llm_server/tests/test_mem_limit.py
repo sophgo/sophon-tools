@@ -46,19 +46,17 @@ def test_the_rounding_is_up_to_64_mib():
 
 
 def test_the_static_estimate_falls_back_to_the_file_size(tmp_path: Path):
-    """No bmodel_files is the "files vanished" case; the recorded size stands in."""
+    """No gguf_files is the "files vanished" case; the recorded size stands in."""
     info = Info(size_bytes=12345)
-    assert mem_limit.estimate_static_bytes(info) == 12345
+    assert mem_limit.estimate_static_bytes(info) == int(12345 * mem_limit.GGUF_STATIC_OVERHEAD)
 
 
 def test_the_static_estimate_reads_the_files_it_has(tmp_path: Path):
     model = tmp_path / "m"
     model.mkdir()
-    (model / "a.bmodel").write_bytes(b"\x00" * 1000)
-    info = Info(bmodel_files=["a.bmodel"], path=str(model), size_bytes=999999)
-    # libbmrt is absent on a host, so this is the file-size fallback -- which is
-    # the branch that has to work in CI.
-    assert mem_limit.estimate_static_bytes(info) == 1000
+    (model / "a.gguf").write_bytes(b"\x00" * 1000)
+    info = Info(bmodel_files=["a.gguf"], path=str(model), size_bytes=999999)
+    assert mem_limit.estimate_static_bytes(info) == int(1000 * mem_limit.GGUF_STATIC_OVERHEAD)
 
 
 def test_the_default_is_static_plus_runtime_rounded_up():
@@ -100,8 +98,8 @@ def test_the_prompt_budget_is_capped_by_the_context():
 
 
 def test_the_allowance_carries_ten_percent_headroom():
-    info = Info(kind="ocr", size_bytes=1000)
-    raw = mem_limit.AUX_WORKING_BYTES["ocr"]
+    info = Info(kind="embedding", size_bytes=1000)
+    raw = mem_limit.AUX_WORKING_BYTES["embedding"]
     allowance = mem_limit.runtime_allowance_bytes(info, max_concurrent=1)
     assert allowance == int(raw * (1.0 + RUNTIME_HEADROOM))
 
@@ -164,6 +162,5 @@ def test_the_fallback_session_cost_matches_the_engine():
     assert linear == 33423360
 
 
-def test_bmodel_info_reports_none_without_the_library():
-    """A host has no libbmrt; that is an answer, not an exception."""
-    assert mem_limit.bmodel_info("/does/not/exist.bmodel") is None
+def test_zero_libbmrt_dependency():
+    assert not hasattr(mem_limit, "bmodel_info")

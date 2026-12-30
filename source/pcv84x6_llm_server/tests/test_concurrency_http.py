@@ -14,7 +14,7 @@ from app.main import create_app
 def make_model(root: Path, name: str):
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{name}_seq4096_4core.bmodel").write_bytes(b"\x00" * 512)
+    (d / f"{name}_seq4096_4core.gguf").write_bytes(b"\x00" * 512)
     (d / "config" / "config.json").write_text("{}")
 
 

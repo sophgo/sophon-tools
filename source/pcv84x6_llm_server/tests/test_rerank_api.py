@@ -19,14 +19,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
-from app.engine.aux_native import sigmoid
+from app.engine.common import sigmoid
 
 
-def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048"):
+def make_model(root: Path, name: str, stem: str, context: str = "seq2048"):
+    del context
     d = root / name
-    (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
-    (d / "config" / "config.json").write_text("{}")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{stem}.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 4088)
     return d
 
 

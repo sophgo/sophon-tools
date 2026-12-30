@@ -38,7 +38,7 @@ def client(tmp_path):
     models = tmp_path / "models"
     models.mkdir()
     (models / "emb").mkdir()
-    (models / "emb" / "qwen3-embedding-0.6b_bf16_seq8192_4core_static.bmodel").write_bytes(
+    (models / "emb" / "qwen3-embedding-0.6b_bf16_seq8192_4core_static.gguf").write_bytes(
         b"\0" * 4096)
     app = create_app(data_dir=tmp_path / "data", models_dir=models,
                      backend_kind="mock", web_dir=tmp_path / "web")
@@ -130,7 +130,7 @@ def test_the_mock_admits_the_same_query_as_the_board(monkeypatch, tmp_path):
 
     models = tmp_path / "models"
     (models / "emb").mkdir(parents=True)
-    (models / "emb" / "qwen3-embedding-0.6b.bmodel").write_bytes(b"\0" * 4096)
+    (models / "emb" / "qwen3-embedding-0.6b.gguf").write_bytes(b"\0" * 4096)
     app = create_app(data_dir=tmp_path / "data", models_dir=models,
                      backend_kind="mock", web_dir=tmp_path / "web")
     # Fill *both* simulated heaps: 26 GiB NPU + 2 GiB VPP.

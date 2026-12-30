@@ -33,7 +33,6 @@ from ..schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatMessage,
-    DecisionResponse,
     EmbeddingRequest,
     ModelCard,
     ModelList,
@@ -201,18 +200,9 @@ _KIND_ROUTE = {
     "rerank": "/v1/rerank",
     "asr": "/v1/audio/transcriptions",
     "ocr": "/v1/ocr",
-    # ocr_vl answers the chat surface too; the entry exists so the refusal for
-    # "you asked an OCR-VL model for embeddings" points at the right place.
-    "ocr_vl": "/v1/chat/completions",
-    "decisions": "/v1/decisions",
 }
 
-#: The kinds /v1/chat/completions serves. ``ocr_vl`` is a chat-*shaped* model --
-#: same request, same stream, same usage -- and that is the whole point of the
-#: interface (the official PaddleOCR client is an OpenAI client), but it is not
-#: a general conversation model, so it is a separate kind everywhere the service
-#: has to choose: agents, the knowledge base, and the default model.
-CHAT_KINDS = ("chat", "ocr_vl")
+CHAT_KINDS = ("chat",)
 
 
 def kind_mismatch_message(model_id: str, actual: str, wanted: str) -> str:
@@ -264,23 +254,56 @@ async def get_model(model_id: str, request: Request, _: str = Depends(require_ap
 
 
 def _params_from(req: ChatCompletionRequest) -> dict:
-    """The sampling parameters as they will actually be applied.
-
-    Defaults are resolved here rather than in the worker so the record states
-    what the model really ran with -- "temperature 0.8 because none was sent" is
-    a different story from "0.8 because the client asked for it".
-    """
-    return {
-        # ``max_completion_tokens`` wins when both are sent: it is the field the
-        # newer clients use, and OpenAI treats the two as the same limit.
+    """The sampling parameters as they will actually be applied."""
+    out = {
         "max_tokens": req.max_completion_tokens or req.max_tokens or 512,
         "temperature": req.temperature if req.temperature is not None else 0.8,
         "top_p": req.top_p if req.top_p is not None else 0.8,
-        "top_k": req.top_k or 50,
-        "repetition_penalty": req.repetition_penalty or 1.1,
+        "top_k": req.top_k if req.top_k is not None else 50,
+        "repetition_penalty": req.repetition_penalty if req.repetition_penalty is not None else 1.1,
         "stop": _stop_list(req.stop),
         "seed": req.seed,
     }
+    if req.presence_penalty is not None:
+        out["presence_penalty"] = req.presence_penalty
+    if req.frequency_penalty is not None:
+        out["frequency_penalty"] = req.frequency_penalty
+    return out
+
+
+def _serialize_messages(messages: list[ChatMessage]) -> list[dict]:
+    """Convert Pydantic ChatMessage objects to clean OpenAI JSON dicts."""
+    out: list[dict] = []
+    for m in messages:
+        if isinstance(m, dict):
+            out.append(m)
+        else:
+            out.append(m.model_dump(exclude_none=True))
+    return out
+
+
+def _call_generate(
+    client,
+    req_id: str,
+    prompt: str | list,
+    params: dict,
+    images: list[str] | None = None,
+    *,
+    messages: list[dict] | None = None,
+    tools: list[dict] | None = None,
+    tool_choice=None,
+    enable_thinking: bool = False,
+):
+    """Invoke ``client.generate`` passing structured GGUF chat fields only when supported."""
+    if getattr(client, "supports_structured_chat", False):
+        return client.generate(
+            req_id, prompt, params, images,
+            messages=messages,
+            tools=tools,
+            tool_choice=tool_choice,
+            enable_thinking=enable_thinking,
+        )
+    return client.generate(req_id, prompt, params, images)
 
 
 @router.post("/chat/completions")
@@ -304,62 +327,22 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
 
     info, client = await _resolve_model(request, req.model, expect=CHAT_KINDS)
     thinking = _thinking(req)
-    ocr_vl = info.kind == "ocr_vl"
-    if ocr_vl:
-        # Function calling is a Qwen chat-template feature: PaddleOCR-VL's
-        # template has no tools block, so accepting ``tools`` would render a
-        # prompt that silently omits them. Refused the same way an embedding
-        # model refuses a chat request -- a 400 that says what is wrong.
-        if tools:
-            raise HTTPException(
-                status_code=400,
-                detail=f"model {req.model!r} 是 OCR-VL 模型，不支持 tools；"
-                       "它只按提示识别图片内容")
-        prompt, images = _ocr_vl_prompt(req.messages)
-    elif getattr(info, "qwen4_volume", False):
-        from ..engine.qwen4.protocol import render_chat
-        try:
-            prompt, images = render_chat(req.messages, thinking, offered)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    else:
-        prompt, images = build_prompt(req.messages, enable_thinking=thinking,
-                                      tools=offered)
+    prompt, images = build_prompt(req.messages, enable_thinking=thinking,
+                                  tools=offered)
     if images and not info.supports_vision:
         raise HTTPException(status_code=400, detail=f"model {req.model!r} does not accept images")
-    if ocr_vl:
-        # One image per request, stated before anything reaches the worker: a
-        # second page would be scored against the prefill graph's fixed
-        # single-image stage. The official pipeline already calls once per
-        # element, so a caller sending two is a caller that mis-assembled it.
-        if len(images) > 1:
-            raise HTTPException(
-                status_code=400,
-                detail=f"这个模型一次只接受一张图片，收到 {len(images)} 张；"
-                       "请把多页/多元素拆成多次请求")
-        if not images:
-            raise HTTPException(
-                status_code=400,
-                detail="这个模型需要一张图片：请在 user 消息里放一个 "
-                       '{"type":"image_url"} 内容块')
 
     params = _params_from(req)
+    serialized_messages = _serialize_messages(req.messages)
     req_id = uuid.uuid4().hex
     store = request.app.state.store
     key = next((k for k in store.keys if k.id == key_id), None) if key_id else None
-    # The request is now a real inference: model resolved, prompt rendered, no
-    # validation left that could refuse it. Everything above this line is a 4xx
-    # that never reached the NPU and therefore never gets a record.
     ctx = build_context(
         request.app.state.inference_log,
         req_id=req_id,
         source=request.url.path,
         model=info.model_id,
         actor=actor_from_key_id(store, key_id),
-        # enable_thinking is not a worker parameter (the template already
-        # rendered the think block) but it is the single most useful thing to
-        # know when reading a record back, so it belongs with the sampling
-        # parameters. A copy: `params` goes to the worker as-is.
         params={**params, "enable_thinking": thinking},
         tools=tools,
         tool_choice=req.tool_choice,
@@ -370,22 +353,34 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
     if req.stream:
         return _ChatStreamResponse(
             _stream(client, req, req_id, prompt, images, params, store, key,
-                    thinking=thinking, tools=tools, ctx=ctx, info=info),
+                    thinking=thinking, tools=tools, ctx=ctx, info=info,
+                    messages=serialized_messages, offered_tools=offered,
+                    tool_choice=req.tool_choice),
             ctx=ctx, media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     text_parts: list[str] = []
+    reasoning_parts: list[str] = []
     meta: dict = {}
     done: dict = {}
 
     async def collect() -> None:
         nonlocal meta, done
-        async for evt in client.generate(req_id, prompt, params, images or None):
+        async for evt in _call_generate(
+            client, req_id, prompt, params, images or None,
+            messages=serialized_messages,
+            tools=offered,
+            tool_choice=req.tool_choice,
+            enable_thinking=thinking,
+        ):
             if evt["op"] == "meta":
                 meta = evt
             elif evt["op"] == "delta":
-                text_parts.append(evt["text"])
+                if evt.get("text"):
+                    text_parts.append(evt["text"])
+                if evt.get("reasoning_content"):
+                    reasoning_parts.append(evt["reasoning_content"])
             elif evt["op"] == "done":
                 done = evt
 
@@ -446,7 +441,17 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
 
     raw_text = "".join(text_parts)
     text, finish_reason = _apply_stop_strings(raw_text, done.get("finish_reason", "stop"), params["stop"])
-    parsed = _parse_answer(text, info, thinking, tools, finish_reason)
+    if done.get("structured"):
+        r_content = done.get("reasoning_content") or ("".join(reasoning_parts) or None)
+        t_calls = done.get("tool_calls") or []
+        parsed = ParsedCompletion(
+            content=None if (t_calls and not text.strip()) else text,
+            reasoning_content=r_content,
+            tool_calls=t_calls,
+            finish_reason="tool_calls" if t_calls else finish_reason,
+        )
+    else:
+        parsed = _parse_answer(text, info, thinking, tools, finish_reason)
 
     pt = done.get("prompt_tokens", meta.get("prompt_tokens", 0))
     ct = done.get("completion_tokens", len(text_parts))
@@ -486,42 +491,10 @@ async def chat_completions(req: ChatCompletionRequest, request: Request, key_id:
     )
 
 
-def _ocr_vl_prompt(messages: list[ChatMessage]) -> tuple[str, list[str]]:
-    """The OCR-VL prompt, rendered with the model's own template.
-
-    Kept here rather than in the worker for the same reason the Qwen prompt is:
-    the worker stays a tokenizer/inference box, and a prompt rendered by the
-    API is what the inference record shows. The template is
-    ``model-config/paddleocr_vl_1_5/chat_template.jinja``; the rendering lives in
-    ``app/engine/paddle_vl.py`` next to the engine that consumes it, and
-    ``tests/test_ocr_vl_prompt.py`` compares it with jinja2's rendering of that
-    file byte for byte.
-    """
-    from ..engine.paddle_vl import render_prompt
-
-    try:
-        return render_prompt(messages)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
 def _parse_answer(text: str, info, thinking: bool,
                   tools: list[dict] | None, finish_reason: str):
-    """The assistant message for ``text``, in the shape this model produces.
-
-    Two shapes, and the difference matters:
-
-    * a **chat** model answers in Qwen's format -- an optional think block and
-      ``<tool_call>`` blocks, which are protocol rather than answer text, so they
-      are parsed out here;
-    * an **ocr_vl** model answers in OTSL: ``<fcel>``, ``<nl>``, ``<lcel>`` and
-      friends are the *content*, and splitting the text on markers that belong
-      to another model's protocol would corrupt it. It gets no thinking block
-      and no tool parsing; the text is the answer, verbatim, including its
-      leading and trailing whitespace (a Markdown table's newlines included).
-    """
-    if getattr(info, "kind", "chat") == "ocr_vl":
-        return ParsedCompletion(content=text, finish_reason=finish_reason)
+    """Parse assistant output (think / tool_call tags) when backend is not structured."""
+    del info
     return parse_completion(text, thinking=thinking, tools=tools,
                             finish_reason=finish_reason)
 
@@ -566,7 +539,10 @@ class _ChatStreamResponse(StreamingResponse):
 
 async def _stream(client, req, req_id, prompt, images, params, store, key,
                   thinking: bool = False, tools: list[dict] | None = None,
-                  ctx: RecordContext | None = None, info=None):
+                  ctx: RecordContext | None = None, info=None,
+                  messages: list[dict] | None = None,
+                  offered_tools: list[dict] | None = None,
+                  tool_choice=None):
     """SSE stream. Cancellation must reach the worker, or the NPU keeps decoding."""
     created = int(time.time())
     cid = f"chatcmpl-{req_id}"
@@ -574,18 +550,16 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
     tps = None
     ftl = None
     finish_reason = "stop"
-    # What the model actually emitted, and the part of it the client is allowed
-    # to see (stop string removed). Both are needed by the record: a generation
-    # cut by a stop string and one that stopped on its own look identical
-    # otherwise, and that difference is a common "why was the answer short?".
     stops = params["stop"]
     has_stops = bool(stops)
     raw_chunks: list[str] = []
     emitted_chunks: list[str] = []
+    reasoning_chunks: list[str] = []
     raw_emitted = ""
     emitted = ""
     stopped_by: str | None = None
     recorded = False
+    structured_done: dict = {}
 
     def _current_raw() -> str:
         return raw_emitted if has_stops else "".join(raw_chunks)
@@ -594,7 +568,6 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
         return emitted if has_stops else "".join(emitted_chunks)
 
     def record_ctx(**overrides) -> None:
-        """Write the one record for this stream, whatever ended it."""
         nonlocal recorded
         if ctx is None or recorded:
             return
@@ -615,21 +588,37 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
 
     try:
         yield chunk({"role": "assistant", "content": ""})
-        # An OCR-VL answer is OTSL text, not a Qwen turn: it has no think block
-        # and no <tool_call> protocol, so the splitter would hold back a tail it
-        # mistook for a marker. ``raw`` passes text straight through.
-        splitter = (RawStream() if getattr(info, "kind", "chat") == "ocr_vl"
-                    else CompletionStream(thinking=thinking))
+        splitter = CompletionStream(thinking=thinking)
         stopped = False
-        async for evt in client.generate(req_id, prompt, params, images or None):
+        saw_structured_delta = False
+        async for evt in _call_generate(
+            client, req_id, prompt, params, images or None,
+            messages=messages,
+            tools=offered_tools,
+            tool_choice=tool_choice,
+            enable_thinking=thinking,
+        ):
             if evt["op"] == "meta":
                 pt = evt.get("prompt_tokens", 0)
                 cached = evt.get("cached_tokens", 0)
             elif evt["op"] == "delta":
-                text = evt["text"]
-                if not has_stops:
-                    # Fast path when no stop strings are configured: O(1) per token
-                    # instead of O(N^2) string concatenation and stop scanning.
+                if evt.get("reasoning_content"):
+                    saw_structured_delta = True
+                    r_piece = str(evt["reasoning_content"])
+                    reasoning_chunks.append(r_piece)
+                    yield chunk({"reasoning_content": r_piece})
+                if evt.get("tool_calls"):
+                    saw_structured_delta = True
+                    yield chunk({"tool_calls": evt["tool_calls"]})
+                text = evt.get("text") or ""
+                if not text:
+                    continue
+                if saw_structured_delta:
+                    raw_chunks.append(text)
+                    emitted_chunks.append(text)
+                    ct += 1
+                    yield chunk({"content": text})
+                elif not has_stops:
                     raw_chunks.append(text)
                     emitted_chunks.append(text)
                     pieces = splitter.feed(text)
@@ -637,16 +626,10 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                     for name, piece in pieces:
                         yield chunk({name: piece})
                 else:
-                    # Honour stop strings mid-stream: hold back text that might be
-                    # the start of a stop string, emit the rest, and stop cleanly.
                     raw_candidate = raw_emitted + text
                     candidate = emitted + text
                     cut = _first_stop(candidate, stops)
                     accepted = candidate if cut is None else candidate[:cut]
-                    # Book-keeping first, yields second. A client that hangs up
-                    # right after receiving this chunk closes the generator at the
-                    # yield below; anything recorded after it would be lost, and the
-                    # lost delta is exactly the last thing the user saw.
                     raw_emitted = raw_candidate
                     pieces = splitter.feed(accepted[len(emitted):])
                     emitted = accepted
@@ -659,23 +642,39 @@ async def _stream(client, req, req_id, prompt, images, params, store, key,
                     if stopped:
                         break
             elif evt["op"] == "done":
+                structured_done = evt
                 pt = evt.get("prompt_tokens", pt)
                 ct = evt.get("completion_tokens", ct)
                 cached = evt.get("cached_tokens", cached)
                 tps = evt.get("decode_tps")
                 ftl = evt.get("first_token_latency_s")
                 finish_reason = evt.get("finish_reason", "stop")
-        for name, piece in splitter.finish():
-            yield chunk({name: piece})
+        if not saw_structured_delta:
+            for name, piece in splitter.finish():
+                yield chunk({name: piece})
         emitted_final = _current_emitted()
-        parsed = _parse_answer(emitted_final, info, thinking, tools, finish_reason)
-        # A tool call is protocol, not answer text: it is parsed from the whole
-        # generation and sent as its own delta once decoding has finished.
-        for i, call in enumerate(parsed.tool_calls):
-            yield chunk({"tool_calls": [{
-                "index": i, "id": call["id"], "type": "function",
-                "function": call["function"],
-            }]})
+        if structured_done.get("structured"):
+            t_calls = structured_done.get("tool_calls") or []
+            r_content = structured_done.get("reasoning_content") or ("".join(reasoning_chunks) or None)
+            if t_calls and not saw_structured_delta:
+                for i, call in enumerate(t_calls):
+                    yield chunk({"tool_calls": [{
+                        "index": i, "id": call["id"], "type": "function",
+                        "function": call["function"],
+                    }]})
+            parsed = ParsedCompletion(
+                content=None if (t_calls and not emitted_final.strip()) else emitted_final,
+                reasoning_content=r_content,
+                tool_calls=t_calls,
+                finish_reason="tool_calls" if t_calls else finish_reason,
+            )
+        else:
+            parsed = _parse_answer(emitted_final, info, thinking, tools, finish_reason)
+            for i, call in enumerate(parsed.tool_calls):
+                yield chunk({"tool_calls": [{
+                    "index": i, "id": call["id"], "type": "function",
+                    "function": call["function"],
+                }]})
         if parsed.tool_calls:
             finish_reason = "tool_calls"
         elif stopped:
@@ -826,7 +825,7 @@ async def embeddings(req: EmbeddingRequest, request: Request,
         isinstance(req.input, list) and any(isinstance(x, dict) for x in req.input))
     items = None
     if structured:
-        from ..engine.vl_embed import validate_items
+        from ..engine.common import validate_multimodal_embed_items as validate_items
 
         try:
             items = validate_items(req.input if isinstance(req.input, list) else [req.input])
@@ -990,7 +989,7 @@ async def rerank(req: RerankRequest, request: Request,
     presentation of them, and keeping it here means the record's stored numbers
     and the response's agree by construction.
     """
-    from ..engine.aux_native import sigmoid
+    from ..engine.common import sigmoid
 
     if not req.query:
         raise HTTPException(status_code=400, detail="query 不能为空")
@@ -1031,8 +1030,18 @@ async def rerank(req: RerankRequest, request: Request,
         raise HTTPException(status_code=503,
                             detail="worker 返回的分数数量与请求不一致；请重新加载该模型")
 
-    scored = [{"index": i, "relevance_score": sigmoid(float(logit))}
-              for i, logit in enumerate(logits)]
+    normalized = bool(reply.get("scores_normalized", False))
+    scored = [
+        {
+            "index": i,
+            "relevance_score": (
+                max(0.0, min(1.0, float(raw)))
+                if normalized
+                else sigmoid(float(raw))
+            ),
+        }
+        for i, raw in enumerate(logits)
+    ]
     # Descending by score; the sort is stable, so equal scores keep their
     # original order rather than shuffling between identical requests.
     scored.sort(key=lambda r: r["relevance_score"], reverse=True)
@@ -1471,35 +1480,20 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
         mode = (raw_mode or "").strip() or "lines"
         filename = None
 
-    # The mode is validated by the worker, which is where its meaning lives;
-    # doing it here too would be a second copy of the rule that could drift.
-    # What is checked here is only that it is one of the three, so an obviously
-    # wrong value is a 400 without a round trip.
     mode = mode.lower()
-    if mode not in ("lines", "layout", "vl"):
+    if mode not in ("lines", "layout", "vl", "table", "formula"):
         raise HTTPException(
             status_code=400,
-            detail=f'mode 只能是 "lines" / "layout" / "vl"（收到 {mode!r}）')
+            detail=f'mode 只能是 "lines" / "layout" / "vl" / "table" / "formula"（收到 {mode!r}）')
 
-    info, client = await _resolve_model(request, model_name, expect="ocr")
-
-    # A ``vl`` page needs a second model, and the check happens before anything
-    # is recorded or computed: the layout pass is 400 ms of NPU that would
-    # otherwise be spent on a page destined for a 409 -- and the caller's
-    # question ("which model do I load?") is answered by that refusal rather
-    # than by a record of a request that never ran.
-    vl_model_id = None
-    if mode == "vl":
-        from ..engine.ocr_vl_page import require_vl_model
-
-        vl_model_id = require_vl_model(request)
+    info, client = await _resolve_model(request, model_name, expect=("ocr", "chat"))
+    if info.kind == "chat" and not info.supports_vision:
+        raise HTTPException(
+            status_code=400,
+            detail=f"模型 {info.model_id} 不支持视觉输入（无 mmproj），无法用于 /v1/ocr")
 
     req_id = uuid.uuid4().hex
     store = request.app.state.store
-    # The record's `messages` describes the image without storing it: the bytes
-    # are the one thing a debugger can reconstruct, and a page image is exactly
-    # what an operator would not want in a log. The size is what makes the row
-    # identifiable ("the 1240x1754 one I just sent").
     ctx = build_context(
         request.app.state.inference_log,
         req_id=req_id,
@@ -1507,11 +1501,7 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
         model=info.model_id,
         actor=actor_from_key_id(store, key_id),
         params={"return_boxes": return_boxes, "mode": mode,
-                **({"filename": filename} if filename else {}),
-                # A ``vl`` page is served by two models; the row names the one
-                # that is not the route's own so "which VLM read this" is
-                # answerable from the log alone.
-                **({"vl_model": vl_model_id} if vl_model_id else {})},
+                **({"filename": filename} if filename else {})},
         messages=[{"role": "user", "content": json.dumps(
             {"image": {"bytes": len(image)},
              **({"filename": filename} if filename else {})},
@@ -1520,11 +1510,7 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
 
     encoded = base64.b64encode(image).decode("ascii")
     try:
-        if mode == "vl":
-            reply = await _ocr_vl_page(request, vl_model_id, client, req_id,
-                                       encoded)
-        else:
-            reply = await client.ocr(req_id, encoded, mode=mode)
+        reply = await client.ocr(req_id, encoded, mode=mode)
     except WorkerError as exc:
         if ctx is not None:
             ctx.finish(status=STATUS_ERROR, error=exc)
@@ -1540,7 +1526,7 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
     blocks = None
     usage = OcrUsage(det_ms=round(det_ms, 2), rec_ms=round(rec_ms, 2),
                      lines=len(lines))
-    if reply_mode in ("layout", "vl"):
+    if reply_mode in ("layout", "vl", "table", "formula"):
         raw_blocks = reply.get("blocks") or []
         blocks = [OcrBlock(
             index=int(entry.get("index") or 0),
@@ -1551,7 +1537,7 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
             text=entry.get("text") or "",
             lines=[_ocr_region_line(e, return_boxes)
                    for e in (entry.get("lines") or [])],
-            task=entry.get("task"),
+            task=entry.get("task") if reply_mode in ("vl", "table", "formula") else None,
         ) for entry in raw_blocks]
         usage = OcrUsage(
             det_ms=round(det_ms, 2), rec_ms=round(rec_ms, 2), lines=len(lines),
@@ -1559,13 +1545,10 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
             layout_ms=round(float(reply.get("layout_ms") or 0.0), 2),
             **({"vl_ms": round(float(reply.get("vl_ms") or 0.0), 2),
                 "vl_tokens": int(reply.get("vl_tokens") or 0)}
-               if reply_mode == "vl" else {}),
+               if reply_mode in ("vl", "table", "formula") else {}),
         )
 
     if ctx is not None:
-        # The image's own dimensions go in `params` rather than `messages`: the
-        # worker measured them (it decoded the picture), and they are the first
-        # thing to check when the boxes look wrong.
         ctx.params = {**(ctx.params or {}),
                       "width": int(reply.get("width") or 0),
                       "height": int(reply.get("height") or 0),
@@ -1583,46 +1566,11 @@ async def ocr(request: Request, key_id: str = Depends(require_api_key)):
         usage=usage,
         blocks=blocks,
     )
-    if reply_mode in ("layout", "vl"):
+    if reply_mode in ("layout", "vl", "table", "formula"):
         return response
-    # ``lines`` stays the exact shape it had before layout mode existed: no
-    # ``mode``/``blocks`` keys and no layout-only usage fields, so a client with
-    # a strict schema keeps validating.
     return JSONResponse(response.model_dump(
         exclude={"mode": True, "blocks": True,
                  "usage": {"blocks", "layout_ms", "vl_ms", "vl_tokens"}}))
-
-
-async def _ocr_vl_page(request: Request, vl_model_id: str,
-                       ocr_client: WorkerClient, req_id: str,
-                       image_b64: str) -> dict:
-    """``mode: "vl"``: layout on the OCR model, recognition on the VLM.
-
-    Two models, two workers, and no HTTP loopback: the API process is the client
-    of both, so a page costs two socket round trips and the VLM's own queueing
-    (``serial_only``) is what serialises it against chat requests.
-
-    **The two models are loaded by different rules, and that difference is the
-    reason this refusal exists.** The OCR model went through
-    ``_resolve_model``'s admission gate, which treats an auxiliary model as
-    loadable on demand (subject to ``aux_auto_load``). The VLM is **not** an
-    auxiliary kind -- it is 3.3 GB resident and an operator loads it
-    deliberately, exactly like a chat model -- so a missing one is a 409 naming
-    it rather than two minutes of loading on a page request. ``require_vl_model``
-    already ran in the route, before the layout pass, for the same reason the
-    layout pass is not free: 400 ms of NPU for a page destined for a 409 is
-    wasted work, and the caller's real question ("which model do I load?") is
-    answered by the refusal itself.
-    """
-    vl_client = request.app.state.clients.get(vl_model_id)
-    if vl_client is None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"PaddleOCR-VL 模型 {vl_model_id} 已加载但没有可用的 worker 连接；"
-                   "请在控制台卸载后重新加载")
-    from ..engine.ocr_vl_page import run_vl_page
-
-    return await run_vl_page(ocr_client, vl_client, image_b64, req_id)
 
 
 def _ocr_line(entry: dict, return_boxes: bool) -> OcrLine:
@@ -1677,136 +1625,35 @@ def _bounded_bool(name: str, raw, default: bool) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Decisions (Valen, MYS-3181)
+# Reserved plugin slots (v1.0.0 architecture placeholders)
 # ---------------------------------------------------------------------------
-@router.post("/decisions", response_model=DecisionResponse)
-async def decisions(request: Request, key_id: str = Depends(require_api_key)):
-    """``POST /v1/decisions``: one forward answers every question at once.
-
-    Valen is a decision model, not a generative one: it reads the input and the
-    questions and returns a predicate probability, a choice distribution, an
-    expected score or a box per question -- ``output_tokens`` is always 0. That
-    is why it has its own route rather than a chat completion with a strange
-    finish reason.
-
-    The body is the official Valen contract and is validated in
-    :mod:`app.api.decisions`; this handler's job is the parts the official
-    single-process server does not have to do -- the inference key, the record
-    log, and splitting the request's images out so the *worker* (which owns the
-    image preprocessor) can read them.
-
-    Images are accepted as inline ``data:`` URLs only. A path would be a file
-    the API process reads and the worker then preprocesses, and the two are the
-    same process only on a dev checkout; a remote URL would make the service
-    fetch something a caller chose.
-    """
-    from . import decisions as contract
-
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(
-            status_code=400,
-            detail='请求体必须是 JSON：{"model", "input", "questions"}') from None
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="请求体必须是一个 JSON 对象")
-    model_name = str(body.get("model") or "").strip()
-    if not model_name:
-        raise HTTPException(status_code=400, detail="model 是必填字段")
-
-    try:
-        normalised = contract.validate(body)
-        blobs = contract.decode_media(normalised)
-    except contract.DecisionsRequestError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
-
-    info, client = await _resolve_model(request, model_name, expect="decisions")
-
-    req_id = uuid.uuid4().hex
-    store = request.app.state.store
-    # The record keeps the request's questions and the *names* of its media,
-    # never the bytes: a picture is what an operator would least want in a log,
-    # and the size is what makes the row identifiable.
-    ctx = build_context(
-        request.app.state.inference_log,
-        req_id=req_id,
-        source=request.url.path,
-        model=info.model_id,
-        actor=actor_from_key_id(store, key_id),
-        params={"questions": [{"name": q["name"], "type": q["type"]}
-                              for q in normalised["questions"]],
-                "images": len(blobs),
-                # Recorded because it changes the numbers: two replies from the
-                # same prompt are only comparable at the same temperature.
-                "temperature": normalised.get("temperature", 1.0)},
-        messages=[{"role": "user", "content": json.dumps(
-            {"input": _decisions_record_input(normalised["input"]),
-             "questions": normalised["questions"]},
-            ensure_ascii=False)}],
+@router.post("/audio/speech")
+async def audio_speech_reserved(request: Request, _: str = Depends(require_api_key)):
+    """Reserved TTS endpoint for the upcoming ``audio.cpp`` supervisor plugin."""
+    del request
+    return JSONResponse(
+        status_code=501,
+        content={
+            "error": {
+                "message": "语音合成（audio.cpp /v1/audio/speech）已在 v1.0.0 架构预留插件位，尚未启用。",
+                "type": "not_implemented_error",
+                "code": "plugin_reserved",
+            }
+        },
     )
 
-    try:
-        reply = await client.decisions(req_id, normalised,
-                                       [base64.b64encode(b).decode("ascii")
-                                        for b in blobs])
-    except WorkerError as exc:
-        if ctx is not None:
-            ctx.finish(status=STATUS_ERROR, error=exc)
-        raise _worker_error_to_http(exc) from None
 
-    answers = reply.get("answers")
-    if not isinstance(answers, list) or len(answers) != len(normalised["questions"]):
-        if ctx is not None:
-            ctx.finish(status=STATUS_ERROR, error_type="ProtocolError",
-                       error_message="worker 返回的答案数量与问题不一致")
-        raise HTTPException(
-            status_code=503,
-            detail="worker 返回的答案数量与问题不一致；请重新加载该模型")
-
-    usage = reply.get("usage") or {}
-    prompt_tokens = int(usage.get("input_tokens") or 0)
-    if ctx is not None:
-        ctx.finish(status=STATUS_OK,
-                   output_text=", ".join(
-                       f"{a.get('name')}={a.get('type')}" for a in answers),
-                   prompt_tokens=prompt_tokens,
-                   completion_tokens=0)
-    return {
-        "id": f"decisions-{req_id}",
-        "object": "decisions",
-        "created": int(time.time()),
-        "model": info.model_id,
-        "answers": answers,
-        "usage": {"input_tokens": prompt_tokens, "output_tokens": 0},
-        "internal_usage": reply.get("internal_usage") or {},
-    }
-
-
-def _decisions_record_input(source):
-    """The request's input, with each image replaced by its size.
-
-    The record's ``messages`` is what an operator reads to explain an answer,
-    and it must not contain the images themselves. Replacing each part's URL
-    with its byte count keeps the order and the text, which is what makes the
-    row comparable with a replayed request.
-    """
-    if isinstance(source, str):
-        return source
-    out = []
-    for message in source or ():
-        content = message.get("content")
-        if not isinstance(content, list):
-            out.append(message)
-            continue
-        parts = []
-        for part in content:
-            if part.get("type") in ("input_image", "image_url"):
-                url = part.get("image_url")
-                url = url.get("url") if isinstance(url, dict) else url
-                parts.append({"type": "image_url",
-                              "image": {"data_url_chars": len(url or "")}})
-            else:
-                parts.append({k: v for k, v in part.items()
-                              if not k.startswith("_")})
-        out.append({**message, "content": parts})
-    return out
+@router.post("/images/generations")
+async def images_generations_reserved(request: Request, _: str = Depends(require_api_key)):
+    """Reserved image generation endpoint for the upcoming ``stable-diffusion.cpp`` plugin."""
+    del request
+    return JSONResponse(
+        status_code=501,
+        content={
+            "error": {
+                "message": "图像生成（stable-diffusion.cpp /v1/images/generations）已在 v1.0.0 架构预留插件位，尚未启用。",
+                "type": "not_implemented_error",
+                "code": "plugin_reserved",
+            }
+        },
+    )

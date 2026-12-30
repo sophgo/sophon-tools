@@ -1,1 +1,1 @@
-c4abf7725cf3fca1db5d8fd642aadfadf153a480 sophgo/sophon-tools source/pcv84x6_llm_server/native
+f40c396675495808c40044d5d893970435587174 zzttzzmyswy/cv84x6-llm-server v1.0.0

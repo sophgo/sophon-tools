@@ -1,69 +1,62 @@
 #!/usr/bin/env bash
-# Build the arm64 Debian package from the same release tree as the tarball.
+# Build the arm64 Debian package for CV84X6 LLM server v1.0.0 (pure GGUF).
 #
-#   scripts/package_deb.sh --lib <libcv84x6_llm.so> --config <qwen3.5 config dir> [--out dist/]
+#   scripts/package_deb.sh --gguf-jit-deb <cv84x6-gguf-jit_<ver>_arm64.deb> [--out dist/]
+#   CV84X6_GGUF_JIT_DEB=<path/to/cv84x6-gguf-jit_<ver>_arm64.deb> scripts/package_deb.sh [--out dist/]
 #
-# Output: dist/cv84x6-llm-server_<version>_arm64.deb and its .sha256.
-#
-# sophon-tools adaptation: --lib/--config now default to the pinned inputs in
-# build/inputs/ (sha256-verified), so a clean checkout builds without personal
-# paths or private credentials. Explicit arguments still win when given. See
-# build/README.md for provenance. Everything below is byte-identical to the
-# upstream script at fdd109c8 apart from that default and the COMMIT note.
-#
-# Why a deb at all. The tarball asks an operator to fetch an archive, unpack it,
-# read a flag list and run install.sh as root. Every step is a chance to get the
-# prefix or the data directory wrong, and nothing records what was installed, so
-# "is this box on 0.6.8 or 0.6.9" is a question for a README. The deb answers it
-# with `dpkg -l`, upgrades with one command, and removes cleanly.
-#
-# The payload is byte-identical to the tarball's (both come from package.sh), so
-# the two cannot drift. What differs is the maintainer scripts: they reuse
-# scripts/install.sh --in-place for Python discovery, data seeding, server.env
-# and the systemd unit, because a second copy of that logic in postinst would
-# eventually disagree with the first.
-#
-# Version comes from app/__init__.py and nowhere else.
+# Output: <out>/cv84x6-llm-server_<version>_arm64.deb and SHA256SUMS / .sha256.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
-LIB="" CONFIG="" OUT="$ROOT/dist"
+GGUF_JIT_DEB="${CV84X6_GGUF_JIT_DEB:-}"
+RUNTIME_DIR="${CV84X6_RUNTIME_DIR:-}"
+OUT="$ROOT/dist"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --lib) LIB=$2; shift 2 ;;
-    --config) CONFIG=$2; shift 2 ;;
+    --gguf-jit-deb) GGUF_JIT_DEB=$2; shift 2 ;;
+    --runtime-dir) RUNTIME_DIR=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-# Default to the pinned build inputs (build/inputs/) when not given explicitly.
-# Their sha256 manifest is verified by release.sh before this runs; an explicit
-# --lib/--config is trusted as-is, exactly like the upstream invocation.
-if [ -z "$LIB" ]; then
-  LIB="$ROOT/build/inputs/lib/libcv84x6_llm.so"
+if [ -z "$GGUF_JIT_DEB" ] && [ -z "$RUNTIME_DIR" ]; then
+  if [ -d "$ROOT/build/inputs/cv84x6-gguf-jit" ]; then
+    RUNTIME_DIR="$ROOT/build/inputs/cv84x6-gguf-jit"
+  fi
 fi
-if [ -z "$CONFIG" ]; then
-  CONFIG="$ROOT/build/inputs/qwen3_5-config"
-fi
-[ -n "$LIB" ] || { echo "--lib <libcv84x6_llm.so> is required" >&2; exit 2; }
-[ -n "$CONFIG" ] || { echo "--config <qwen3.5 config dir> is required" >&2; exit 2; }
+[ -n "$GGUF_JIT_DEB" ] || [ -n "$RUNTIME_DIR" ] || {
+  echo "Usage: scripts/package_deb.sh --gguf-jit-deb <cv84x6-gguf-jit_<ver>_arm64.deb> [--out <dir>]" >&2
+  echo "   or: CV84X6_GGUF_JIT_DEB=<path> scripts/package_deb.sh [--out <dir>]" >&2
+  echo "   or: scripts/package_deb.sh --runtime-dir <dir> [--out <dir>]" >&2
+  exit 2
+}
 command -v dpkg-deb >/dev/null || { echo "dpkg-deb is required" >&2; exit 2; }
 
 VERSION=$(python3 -c 'import re;print(re.search(r"__version__ = \"([^\"]+)\"", open("app/__init__.py").read()).group(1))')
 PKG=cv84x6-llm-server
 DEB=${PKG}_${VERSION}_arm64.deb
-# The paths in the maintainer scripts and the one below must agree: dpkg's file
-# list, the systemd unit and scripts/install.sh all name this prefix.
 PREFIX=/opt/sophgo/cv84x6_llm_server
 RUN_USER=linaro
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/cv84x6-deb.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
 # -- payload: exactly what the tarball ships -------------------------------
-bash scripts/package.sh --lib "$LIB" --config "$CONFIG" --stage "$WORK/stage"
+PKG_ARGS=(--stage "$WORK/stage")
+[ -n "$GGUF_JIT_DEB" ] && PKG_ARGS=(--gguf-jit-deb "$GGUF_JIT_DEB" "${PKG_ARGS[@]}")
+[ -n "$RUNTIME_DIR" ] && PKG_ARGS=(--runtime-dir "$RUNTIME_DIR" "${PKG_ARGS[@]}")
+bash scripts/package.sh "${PKG_ARGS[@]}"
 TREE=$WORK/stage/$(ls "$WORK/stage")
+GGUF_JIT_VERSION=""
+if [ -f "$TREE/runtime/VERSION" ]; then
+  GGUF_JIT_VERSION=$(tr -d '[:space:]' < "$TREE/runtime/VERSION" || true)
+fi
+if [ -n "$GGUF_JIT_VERSION" ]; then
+  RUNTIME_DESC="cv84x6-gguf-jit v${GGUF_JIT_VERSION}"
+else
+  RUNTIME_DESC="cv84x6-gguf-jit"
+fi
 
 D=$WORK/pkg
 mkdir -p "$D/DEBIAN" "$D$PREFIX" "$D/usr/share/doc/$PKG"
@@ -94,21 +87,16 @@ Priority: optional
 Installed-Size: $(du -sk "$D$PREFIX" | cut -f1)
 Depends: python3.10 (>= 3.10), systemd, curl, rsync, libjpeg-turbo8, zlib1g, libstdc++6, libc6 (>= 2.35)
 Recommends: sophon-soc-libsophon
-Description: offline OpenAI-compatible LLM service for CV84X6 (web console)
- Runs Qwen3.5/3.6-35B-A3B (32k and 128k) entirely on the CV84X6 NPU from a
- self-contained bmrt engine: an OpenAI-compatible /v1 API with SSE, function
- calling and prefix caching, a browser console, and one-click install of
- PicoClaw, opencode and OpenClaw against the local model.
+Description: offline OpenAI-compatible GGUF LLM service for CV84X6 (web console)
+ Runs LLM, VLM, Embedding, Reranker, ASR (Qwen3-ASR & Whisper) and VLM-OCR
+ GGUF models entirely on the CV84X6 NPU via bundled llama.cpp + whisper.cpp +
+ libggml-cv84x6.so (${RUNTIME_DESC}): OpenAI-compatible /v1 API with
+ SSE, true sampling, tool calling, reasoning, 1/2/4-core affinity and
+ multi-chip TP/PP, browser console, RAG knowledge base, and built-in Agents.
  .
- Fully offline: tokenising and image preprocessing are inside the shipped
- engine library, and the web stack is vendored, so the only Python the board
- needs is its own python3.10. Models and agent packages come from the Sophgo
- dfss mirror on demand, never at install time.
- .
- Program files live under $PREFIX; everything that changes
- (models, API keys, usage, agent installs) lives in a data directory
- (/data/cv84x6_llm_server by default) that an upgrade and a removal leave
- untouched.
+ Fully offline: runtime binaries and Python web stack are self-contained under
+ $PREFIX; mutable data (models, API keys, knowledge base, agents, logs) lives
+ in /data/cv84x6_llm_server and is preserved across in-place upgrades.
 EOF
 
 chmod 0755 "$D/DEBIAN"

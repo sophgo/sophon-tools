@@ -34,10 +34,8 @@ let seq = 0
 
 export default function OcrApp({ models }: { models: Model[] }) {
   const ocr = readyAll(models, 'ocr')
-  const model = ocr[0] ?? null
-  // mode "vl" needs PaddleOCR-VL loaded as well (the layout model lives in the
-  // OCR model); without it the server answers 409, so the option says why.
-  const vlModel = readyAll(models, 'ocr_vl')[0] ?? null
+  const vlmChat = readyAll(models, 'chat').filter((m) => m.supports_vision)
+  const model = ocr[0] ?? vlmChat[0] ?? null
   const [items, setItems] = useState<Item[]>([])
   const [sel, setSel] = useState<string | null>(null)
   const [active, setActive] = useState<number | null>(null)
@@ -104,18 +102,18 @@ export default function OcrApp({ models }: { models: Model[] }) {
     <div className="ocrapp" data-testid="ocr-app">
       <div className="toolbar">
         <span className="note" data-testid="ocr-model">
-          {model ? <>模型 <b>{model.display_name}</b> · 横排文字，竖排暂不支持</>
-            : <span className="err-text">没有已加载的 OCR 模型，请先在「模型」页加载 ppocrv6-medium。</span>}
+          {model ? <>模型 <b>{model.display_name}</b> · VLM GGUF 统一视觉管线</>
+            : <span className="err-text">没有已加载的 OCR 或 VLM 模型，请先在「模型」页加载 PaddleOCR-VL 或 Qwen3.5-VL。</span>}
         </span>
         <div className="spacer" />
         <div className="segmented" role="radiogroup" aria-label="识别方式" data-testid="ocr-mode">
-          {([['lines', '逐行'], ['layout', '整页版面'], ['vl', 'VL 精细识别']] as [OcrMode, string][]).map(([m, l]) => (
+          {([['lines', '逐行'], ['layout', '整页版面'], ['table', '表格'], ['formula', '公式']] as [OcrMode, string][]).map(([m, l]) => (
             <button key={m} role="radio" aria-checked={mode === m} className={mode === m ? 'on' : ''}
-                    disabled={running || (m === 'vl' && !vlModel)} data-testid={`ocr-mode-${m}`}
-                    title={m === 'vl'
-                      ? (vlModel ? '同样先分区域，再逐个区域交给 PaddleOCR-VL：表格还原结构（含合并单元格），公式输出 LaTeX；比「整页版面」慢'
-                        : '需要先在「模型」页加载 paddleocr-vl-1.5')
-                      : m === 'layout' ? '先分出标题、段落、表格、图片等区域，输出整页 Markdown（表格只输出文字）' : '按阅读顺序逐行输出'}
+                    disabled={running} data-testid={`ocr-mode-${m}`}
+                    title={m === 'layout' ? '输出整页 Markdown（标题、段落、表格与公式）'
+                      : m === 'table' ? '专注还原表格结构（Markdown / HTML）'
+                      : m === 'formula' ? '专注识别数学公式（LaTeX）'
+                      : '按阅读顺序逐行输出'}
                     onClick={() => { setMode(m); setActive(null) }}>{l}</button>
           ))}
         </div>

@@ -15,7 +15,7 @@ import {
  *  they are saved and applied without a worker to push them to. */
 type NumericSetting =
   | 'max_concurrent_per_model' | 'prefix_cache_entries'
-  | 'prefix_cache_ttl_min' | 'max_queue' | 'prefill_exact_tail'
+  | 'prefix_cache_ttl_min' | 'max_queue'
 
 type Field = {
   key: NumericSetting
@@ -47,11 +47,6 @@ const FIELDS: Field[] = [
     hint: '最多保存多少份快照，满了按最久未用淘汰。',
     min: 1, max: 256, unit: '条',
   },
-  {
-    key: 'prefill_exact_tail', label: 'prompt 精确尾部',
-    hint: '2048 token 以上的 prompt，最后这么多 token 改走解码图逐个计算（预填充图的专家 MoE 在 CV84X6 上有误差），每 token 约 40 ms；更短的 prompt 固定最多 16 个，防止不作答；0 = 全部关闭（不建议）。',
-    min: 0, max: 1024, unit: 'token',
-  },
 ]
 
 /** Form state keeps strings so a half-typed or cleared box never turns into
@@ -64,7 +59,6 @@ function toDraft(s: Settings): Draft {
     max_queue: String(s.max_queue),
     prefix_cache_ttl_min: String(s.prefix_cache_ttl_min),
     prefix_cache_entries: String(s.prefix_cache_entries),
-    prefill_exact_tail: String(s.prefill_exact_tail),
   }
 }
 

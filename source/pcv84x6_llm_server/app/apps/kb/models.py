@@ -40,7 +40,6 @@ _LABEL = {
     "rerank": "精排（rerank）",
     "chat": "对话",
     "ocr": "OCR",
-    "ocr_vl": "OCR-VL",
     "asr": "语音识别",
 }
 
@@ -59,10 +58,12 @@ def _ready_models(request, kind: str) -> list:
         return []
     ready = [
         m for m in models
-        if m.kind == kind and m.loaded and m.operation is None
+        if (m.kind == kind or (kind == "ocr" and m.kind == "chat" and m.supports_vision))
+        and m.loaded and m.operation is None
         and manager.still_loaded(m)
     ]
-    ready.sort(key=lambda m: (m.loaded_at or 0.0), reverse=True)
+    # Prefer exact kind match over VLM chat fallback, then newest loaded.
+    ready.sort(key=lambda m: (m.kind == kind, m.loaded_at or 0.0), reverse=True)
     return ready
 
 
@@ -193,7 +194,8 @@ def _resolved_from(request, info, kind: str) -> Resolved:
     means.
     """
     manager = request.app.state.models
-    if info.kind != kind:
+    acceptable = info.kind == kind or (kind == "ocr" and info.kind == "chat" and getattr(info, "supports_vision", False))
+    if not acceptable:
         return Resolved(reason=(f"模型 {info.model_id} 是{_LABEL.get(info.kind, info.kind)}模型，"
                                 f"不能用于{_LABEL.get(kind, kind)}阶段"))
     client = request.app.state.clients.get(info.model_id)

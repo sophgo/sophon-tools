@@ -95,8 +95,7 @@ def build_passages(results: list[dict]) -> list[Passage]:
     return out
 
 
-def render_prompt(query: str, passages: list[Passage], *,
-                  qwen4: bool = False) -> tuple[str | list, list[str]]:
+def render_prompt(query: str, passages: list[Passage]) -> tuple[str, list[str], list[dict]]:
     """The chat prompt for a grounded answer, in the model's own chat format."""
     system = SYSTEM_TEMPLATE.format(
         passages="\n\n".join(p.render() for p in passages))
@@ -104,24 +103,16 @@ def render_prompt(query: str, passages: list[Passage], *,
         ChatMessage(role="system", content=system),
         ChatMessage(role="user", content=query),
     ]
-    if qwen4:
-        from ...engine.qwen4.protocol import render_chat
-        return render_chat(messages, False, None)
-    return build_prompt(messages, enable_thinking=False)
+    prompt, images = build_prompt(messages, enable_thinking=False)
+    serialized = [{"role": "system", "content": system}, {"role": "user", "content": query}]
+    return prompt, images, serialized
 
 
 async def stream_answer(request, *, client, model_id: str, query: str,
-                        passages: list[Passage], max_tokens: int,
-                        qwen4: bool = False):
-    """An SSE generator: OpenAI delta frames, a citations frame, then ``[DONE]``.
-
-    Cancellation reaches the worker. Starlette throws ``GeneratorExit`` into this
-    generator when the browser goes away, and the only correct response is to
-    cancel the request on the worker before yielding anything else -- a 35B
-    decoding into a socket nobody reads keeps the NPU busy for minutes.
-    """
+                        passages: list[Passage], max_tokens: int):
+    """An SSE generator: OpenAI delta frames, a citations frame, then ``[DONE]``."""
     req_id = uuid.uuid4().hex
-    prompt, images = render_prompt(query, passages, qwen4=qwen4)
+    prompt, images, serialized = render_prompt(query, passages)
     params = {
         "max_tokens": max_tokens,
         # The engine decodes greedily; the field is sent because the worker
@@ -182,8 +173,11 @@ async def stream_answer(request, *, client, model_id: str, query: str,
         # in -- the one piece of the response that explains it.
         yield chunk({"role": "assistant", "content": ""})
         yield f"data: {json.dumps({'type': 'citations', 'items': [{'n': p.number, 'chunk_id': p.chunk_id, 'doc_name': p.doc_name, 'page': p.page} for p in passages]}, ensure_ascii=False)}\n\n"
-        async for evt in client.generate(req_id, prompt, params, images or None):
-            if evt["op"] == "delta":
+        async for evt in client.generate(
+            req_id, prompt, params, images or None,
+            messages=serialized, enable_thinking=False,
+        ):
+            if evt["op"] == "delta" and evt.get("text"):
                 emitted.append(evt["text"])
                 yield chunk({"content": evt["text"]})
             elif evt["op"] == "done":
