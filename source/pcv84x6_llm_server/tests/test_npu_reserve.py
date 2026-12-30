@@ -45,7 +45,7 @@ def _manager(tmp_path) -> ModelManager:
     for name, size in (("chat", 20480), ("emb", 2605)):
         d = models / name
         d.mkdir()
-        with open(d / f"{name}.bmodel", "wb") as f:
+        with open(d / f"{name}.gguf", "wb") as f:
             f.truncate(size * 2**20)
     mgr = ModelManager(models, backend_kind="mock", log_dir=tmp_path / "logs")
     mgr.refresh()

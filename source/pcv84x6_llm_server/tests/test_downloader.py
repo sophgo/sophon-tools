@@ -588,85 +588,61 @@ async def test_a_multi_file_job_reports_which_file_is_running(tmp_path, monkeypa
 
 # -- the console's one-click path posts only url+name ----------------------
 def test_a_catalogue_id_and_url_expand_to_the_whole_set():
-    """The console has no field for a file set, so the API reconstructs one.
-
-    A card click posts ``{url: entry["dfss"], name: entry["id"]}``. If that
-    downloaded only the detector, the model directory would hold one of four
-    bmodels and every load would fail with three missing names -- a one-click
-    install that cannot work. The expansion is what makes the existing console
-    correct without touching ``web/``.
-    """
+    """A multi-file GGUF catalog card click expands to weights + mmproj with SHA-256."""
     from app.core.downloader import catalog_entry, catalog_files
 
-    entry = catalog_entry("ppocrv6-medium")
-    assert entry and entry.get("files")
-    files = catalog_files("ppocrv6-medium", entry["dfss"])
+    entry = catalog_entry("Qwen3.5-4B")
+    assert entry and entry.get("files") and len(entry["files"]) >= 2
+    files = catalog_files("Qwen3.5-4B", entry["dfss"])
     assert files is not None
     assert [f["dfss"] for f in files] == [f["dfss"] for f in entry["files"]]
-    # And each carries its digest, so the download verifies every file.
-    assert all(f["md5"] for f in files)
+    assert all(f["sha256"] for f in files)
 
 
 def test_the_manual_url_box_is_not_expanded():
-    """Pasting a dfss URL must download exactly what was pasted.
-
-    The operator chose a name and a URL; silently replacing one URL with four
-    would be answering a different request.
-    """
+    """Pasting a dfss URL must download exactly what was pasted."""
     from app.core.downloader import catalog_entry, catalog_files
 
-    entry = catalog_entry("ppocrv6-medium")
-    # Right name, wrong URL: an operator downloading one recogniser by hand.
+    entry = catalog_entry("Qwen3.5-4B")
     assert catalog_files(
-        "ppocrv6-medium",
-        "open@sophgo.com:/tools/cv84x6_llm_server/ppocrv6-medium-rec_f16_48x320_x.bmodel",
+        "Qwen3.5-4B",
+        "open@sophgo.com:/open/ext_model_information/LLM/GGUF/other.gguf",
     ) is None
-    # Right URL, different name: a copy under another id is a different model.
-    assert catalog_files("my-ocr-copy", entry["dfss"]) is None
-    # Not a catalogue id at all.
+    assert catalog_files("my-copy", entry["dfss"]) is None
     assert catalog_files("whatever", entry["dfss"]) is None
 
 
-def test_a_single_file_entry_is_expanded_so_its_tag_reaches_the_download():
-    """The entry-level ``dflag`` only travels if the card click is expanded.
-
-    Without this, a one-click download of a single-file model would send just
-    ``{url, name}``, arrive with no ``dflag``, and quietly use the fixed URL --
-    losing the whole upgrade mechanism for every model but OCR.
-    """
+def test_a_single_file_entry_is_expanded_so_its_digest_reaches_the_download():
+    """A single-file GGUF catalog entry expands with its SHA-256 digest intact."""
     from app.core.downloader import catalog_entry, catalog_files
 
-    entry = catalog_entry("qwen3-asr-0.6b")
-    files = catalog_files("qwen3-asr-0.6b", entry["dfss"])
+    entry = catalog_entry("Qwen3-0.6B")
+    files = catalog_files("Qwen3-0.6B", entry["dfss"])
     assert files is not None and len(files) == 1
-    assert files[0]["dflag"] == entry["dflag"]
     assert files[0]["dfss"] == entry["dfss"]
-    assert files[0]["md5"] == entry["md5"]
+    assert files[0]["sha256"] == entry["files"][0]["sha256"]
 
 
 def test_a_catalogue_card_click_downloads_every_file(tmp_path, monkeypatch):
     """End to end through the route, as the console drives it."""
     import hashlib
 
-    from fastapi.testclient import TestClient
-
     from app.core import downloader as dl
     from app.main import create_app
 
-    entry = dl.catalog_entry("ppocrv6-medium")
+    entry = dl.catalog_entry("Qwen3.5-4B")
     names = [f["dfss"].rsplit("/", 1)[-1] for f in entry["files"]]
-    # The digests are the real catalogue ones; make the payloads match them so
-    # the verification passes. (Real bmodels are hundreds of MB; the digest is
-    # over whatever bytes arrived.)
-    payloads = {name: f"body-{i}".encode() for i, name in enumerate(names)}
+    payloads = {name: (b"GGUF\x03\x00\x00\x00" + f"body-{i}".encode()) for i, name in enumerate(names)}
     fixed = []
     for f, name in zip(entry["files"], names):
-        fixed.append({**f, "md5": hashlib.md5(payloads[name]).hexdigest()})
-    # CATALOG is a list of dicts, so the entry is replaced by index; the
-    # try/finally restores it whatever the test does.
+        fixed.append({
+            **f,
+            "sha256": hashlib.sha256(payloads[name]).hexdigest(),
+            "size_bytes": len(payloads[name]),
+        })
     index = dl.CATALOG.index(entry)
     original = dl.CATALOG[index]
-    dl.CATALOG[index] = {**entry, "files": fixed}
+    dl.CATALOG[index] = {**entry, "files": fixed, "size_bytes": sum(len(v) for v in payloads.values())}
 
     async def fake_ensure(on_line=None, **_kw):
         return None
@@ -684,7 +660,7 @@ def test_a_catalogue_card_click_downloads_every_file(tmp_path, monkeypatch):
     app = create_app(data_dir=tmp_path / "data", models_dir=tmp_path / "models",
                      backend_kind="mock", web_dir=tmp_path / "web")
     try:
-        _run_card_click(app, tmp_path, entry, names)
+        _run_card_click(app, tmp_path, dl.CATALOG[index], names)
     finally:
         dl.CATALOG[index] = original
 
@@ -695,7 +671,7 @@ def _run_card_click(app, tmp_path, entry, names) -> None:
     with TestClient(app) as client:
         assert client.post("/api/login", json={"password": "admin"}).status_code == 200
         r = client.post("/api/downloads", json={
-            "url": entry["dfss"], "name": "ppocrv6-medium", "kind": "dfss",
+            "url": entry["dfss"], "name": entry["id"], "kind": "dfss",
             "expected_bytes": entry["size_bytes"]})
         assert r.status_code == 200, r.text
         job_id = r.json()["job"]["id"]
@@ -708,8 +684,8 @@ def _run_card_click(app, tmp_path, entry, names) -> None:
             _time.sleep(0.02)
         assert jobs[job_id]["state"] == "done", jobs[job_id]["message"]
         assert jobs[job_id]["file_count"] == len(names)
-        assert sorted(p.name for p in (tmp_path / "models" / "ppocrv6-medium").iterdir()) \
-            == sorted(names)
+        installed = [p.name for p in (tmp_path / "models" / entry["id"]).iterdir() if p.suffix == ".gguf"]
+        assert sorted(installed) == sorted(names)
 
 
 async def test_a_url_set_downloads_and_installs_together(tmp_path, monkeypatch):
@@ -873,16 +849,18 @@ async def test_a_url_download_onto_an_installed_model_replaces_the_old_build(
 
     models, staging = tmp_path / "models", tmp_path / "downloads" / "models"
     (models / "demo").mkdir(parents=True)
-    (models / "demo" / "demo-old_seq2048.bmodel").write_bytes(b"old build")
+    (models / "demo" / "demo-old-Q4_K_M.gguf").write_bytes(b"GGUFold build")
+    # Also place a legacy .bmodel beside it: v1.0.0 must NEVER auto-delete user .bmodel files.
+    (models / "demo" / "legacy.bmodel").write_bytes(b"legacy-bmodel-preserved")
 
-    payload = b"new build"
-    _StaticClient.payloads = {"demo-new_seq2048.bmodel": payload}
+    payload = b"GGUFnew build"
+    _StaticClient.payloads = {"demo-new-Q4_K_M.gguf": payload}
     monkeypatch.setattr(httpx, "AsyncClient", _StaticClient)
 
     dm = DownloadManager(models, staging)
     job = dm.start_url(
-        "http://example.invalid/demo-new_seq2048.bmodel", "demo",
-        files=[{"url": "http://example.invalid/demo-new_seq2048.bmodel",
+        "http://example.invalid/demo-new-Q4_K_M.gguf", "demo",
+        files=[{"url": "http://example.invalid/demo-new-Q4_K_M.gguf",
                 "size_bytes": len(payload),
                 "md5": hashlib.md5(payload).hexdigest()}])
     await dm._tasks[job.id]
@@ -890,8 +868,9 @@ async def test_a_url_download_onto_an_installed_model_replaces_the_old_build(
     assert job.state == "done", job.message
     assert "已替换旧文件" in job.message
     assert sorted(p.name for p in (models / "demo").iterdir()) == [
-        "demo-new_seq2048.bmodel"]
-    assert (models / "demo" / "demo-new_seq2048.bmodel").read_bytes() == payload
+        "demo-new-Q4_K_M.gguf", "legacy.bmodel"]
+    assert (models / "demo" / "demo-new-Q4_K_M.gguf").read_bytes() == payload
+    assert (models / "demo" / "legacy.bmodel").read_bytes() == b"legacy-bmodel-preserved"
 
 
 async def test_a_failed_install_rolls_back_the_files_already_replaced(
@@ -1148,87 +1127,42 @@ def test_orphan_free_space_does_not_offer_to_delete_the_only_copy(tmp_path):
     assert [Path(p).name for p in report["recoverable"]] == ["a-det.bmodel.bak"]
 
 
-def test_ocr_catalog_uses_verified_fixed_targets_only():
-    from app.core.downloader import catalog_entry, catalog_file_set
+def test_v100_gguf_catalog_contracts():
+    """v1.0.0 catalog serves 29 pure-GGUF DFSS models with exact SHA-256 digests and zero .bmodel entries."""
+    from app.core.downloader import CATALOG, REQUIRED_FILES, _known_magic_ok, catalog_entry, catalog_file_set
 
-    files = [f for model in ("ppocrv6-medium", "paddleocr-vl-1.8")
-             for f in catalog_file_set(catalog_entry(model))]
-    assert len(files) == 5
-    assert all(not f["dflag"] for f in files)
-    root = "open@sophgo.com:/tools/cv84x6_llm_server/"
-    assert {f["target"]: (f["size_bytes"], f["md5"]) for f in files} == {
-        root + "ppocrv6-medium-det_f16_736_4core.bmodel": (41873408, "692e7ef79400d54147fd0c3551f92f43"),
-        root + "ppocrv6-medium-rec.bmodel": (338169856, "578e3dcecb434a500e5f20be2070c7c9"),
-        root + "ppdoclayout-v4-encoder.bmodel": (65974272, "08f926f5277edead33acbf239a26a074"),
-        root + "ppdoclayout-v4-decoder.bmodel": (24076288, "25d2fe16712805f41b02e2aa35738e8e"),
-        root + "paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel":
-            (1948160000, "b75d18d5ccb720f5915e460c6b785808"),
-    }
+    assert len(CATALOG) == 29
+    all_files = [f for entry in CATALOG for f in catalog_file_set(entry)]
+    assert len(all_files) == 48
+    for entry in CATALOG:
+        assert not entry["dfss"].endswith(".bmodel"), entry["id"]
+        assert entry["size_bytes"] > 0, entry["id"]
+        for f in catalog_file_set(entry):
+            assert f["sha256"] and len(f["sha256"]) == 64, (entry["id"], f["name"])
+            assert f["size_bytes"] > 0, (entry["id"], f["name"])
 
-
-def test_v0674_lossless_catalog_contracts():
-    """All 8 chat models ship native embed_bf16.bin (EMBF) and all 6 aux/specialized
-    models use native BF16 filenames/digests with no stale W4/W8/MIXED labels."""
-    from app.core.downloader import CATALOG, REQUIRED_FILES, _known_magic_ok, catalog_entry
-
-    chat_ids = {
-        "qwen4-35b-a3b-128k",
-        "huihui-qwen4-35b-a3b-128k",
-        "qwen3.6-35b-a3b-128k",
-        "huihui-qwen3.6-35b-a3b-128k-r10",
-        "qwen3.8-27b-128k",
-        "qwen3.5-9b-128k",
-        "qwen3.5-4b-128k",
-        "minicpm-v-4.7-35b-a3b",
-    }
-    for mid in chat_ids:
-        entry = catalog_entry(mid)
-        assert entry is not None, mid
-        install_paths = [f["install_as"] for f in entry["files"]]
-        assert "embed_bf16.bin" in install_paths, (mid, install_paths)
-        assert "embed_w8.bin" not in install_paths, (mid, install_paths)
-        assert "embed_bf16.bin" in REQUIRED_FILES[mid], mid
-        assert "embed_w8.bin" not in REQUIRED_FILES[mid], mid
-        assert _known_magic_ok("embed_bf16.bin", b"EMBF", mid)
-        assert not _known_magic_ok("embed_bf16.bin", b"EMW8", mid)
-        for stale in ("W4 lm_head", "W8 lm_head"):
-            assert stale not in entry["title"], (mid, entry["title"])
-
-    assert catalog_entry("qwen3.8-27b-128k")["dfss"].endswith(
-        "/qwen3.8-27b_vit_bf16lm_seq131072_fused4.bmodel"
-    )
-    assert catalog_entry("qwen4-35b-a3b-128k")["dfss"].endswith(
-        "/qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel"
-    )
-    assert catalog_entry("huihui-qwen4-35b-a3b-128k")["dfss"].endswith(
-        "/huihui-qwen4-35b-a3b_w4bf16_seq131072_cv84x6_4core_tier2_cb_bf16lm.bmodel"
-    )
-    assert catalog_entry("fireredasr2-aed")["dfss"].endswith(
-        "/fireredasr2-aed_bf16_buckets5-30s_bm1684x2_4core_static.bmodel"
-    )
-    assert catalog_entry("paddleocr-vl-1.8")["dfss"].endswith(
-        "/paddleocr-vl-1.8_bf16_seq2048_bm1684x2_4core_static.bmodel"
-    )
-    assert catalog_entry("valen-decision-1.5-0.8b")["dfss"].endswith(
-        "/valen-decision-1.5-0.8b_bf16_seq2048_bm1684x2_4core_fused4.bmodel"
-    )
-    assert catalog_entry("qwen3-asr-0.6b")["md5"] == "f1c6e340d8b519fbc37e5036630600cb"
-    assert catalog_entry("qwen3-asr-1.7b")["md5"] == "95c3aaf3d14935d583500908f8eda5a1"
-    assert len(CATALOG) == 23
+    assert _known_magic_ok("model.gguf", b"GGUF", "Qwen3-0.6B")
+    assert not _known_magic_ok("model.gguf", b"BM00", "Qwen3-0.6B")
+    # Multi-file VLM bundles are enforced in REQUIRED_FILES; single-file entries are not.
+    assert "Qwen3.5-4B" in REQUIRED_FILES
+    assert "Qwen3-Embedding-0.6B" not in REQUIRED_FILES
+    assert catalog_entry("Qwen4-35B-A3B") is not None
+    assert catalog_entry("Qwen3-Embedding-0.6B")["vector_family"] == "qwen3-embedding-0.6b"
+    assert catalog_entry("Qwen3-Reranker-0.6B")["kind"] == "rerank"
+    assert catalog_entry("Qwen3-ASR-1.7B")["kind"] == "asr"
 
 
-def test_official_qwen4_prefetch_table_checked_when_present(tmp_path):
-    from app.core.downloader import DownloadManager, catalog_entry, catalog_file_set
+def test_gguf_catalog_bundle_integrity_check(tmp_path):
+    from app.core.downloader import DownloadManager, catalog_entry
 
-    entry = catalog_entry("qwen4-35b-a3b-128k")
-    tables = [f for f in catalog_file_set(entry) if f["install_as"] == "ple_trans_v1.bin"]
-    assert len(tables) == 1
-    table = tables[0]
-    assert table["target"].endswith("/qwen4-35b-a3b-128k-v2/ple_trans_v1.bin")
-    assert (table["size_bytes"], table["md5"]) == (11959744, "17f36938842e4a1c15975646cb38845b")
+    entry = catalog_entry("Qwen3.5-4B")
+    assert entry is not None
     manager = DownloadManager(tmp_path / "models", tmp_path / "staging")
-    missing, _ = manager.check_catalog_bundle(entry, tmp_path)
-    assert "ple_trans_v1.bin" not in missing  # Existing v0.6.71 installs still load.
-    (tmp_path / "ple_trans_v1.bin").write_bytes(bytes(11959744))
-    _, invalid = manager.check_catalog_bundle(entry, tmp_path)
-    assert invalid == ["ple_trans_v1.bin"]
+    missing, invalid = manager.check_catalog_bundle(entry, tmp_path)
+    assert len(missing) == len(entry["files"])
+    assert invalid == []
+    first_name = entry["files"][0]["name"]
+    (tmp_path / first_name).write_bytes(b"corrupt")
+    missing2, invalid2 = manager.check_catalog_bundle(entry, tmp_path)
+    assert first_name not in missing2
+    assert first_name in invalid2

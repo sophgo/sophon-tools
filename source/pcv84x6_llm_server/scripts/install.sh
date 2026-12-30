@@ -114,11 +114,15 @@ as_user() {
 }
 
 # -- pick a Python interpreter ---------------------------------------------
-# Tokenising and image preprocessing are in the engine library
-# (lib/libcv84x6_llm.so), so the interpreter only has to run the service itself:
-# any Python 3.10 works, and the web stack ships in vendor/. Previous versions
-# also demanded numpy and tokenizers (and, for images,
-# torch/transformers/pillow/qwen_vl_utils); none of that is needed any more.
+# Inference runs in the bundled llama.cpp / whisper.cpp + libggml-cv84x6.so
+# runtime (runtime/bin/ and runtime/libexec/), so Python only runs the FastAPI
+# management/API plane with vendored wheels under vendor/.
+if [ ! -x "$SRC/runtime/bin/llama-server" ] && [ ! -x "$SRC/runtime/libexec/llama/bin/llama-server" ]; then
+  say "warning: bundled llama-server not found under $SRC/runtime/"
+fi
+if [ ! -f "$SRC/runtime/libexec/llama/lib/libggml-cv84x6.so" ]; then
+  say "warning: bundled libggml-cv84x6.so not found under $SRC/runtime/libexec/llama/lib/"
+fi
 EXTRA_PP=""
 try_py() {  # $1 = interpreter; sets PY/EXTRA_PP on success
   local py=$1 sp

@@ -15,188 +15,43 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from ..engine.cores import CoreList, check_core_list, worker_cores
-from ..engine.volumes import inspect_volume, volume_cores
-from . import huihui_memory, procs
-from .downloader import (
-    HUIHUI_ARTIFACTS,
-    HUIHUI_ID,
-    HUIHUI_QWEN4_128K_ID,
-    MINICPMV47_128K_ID,
-    QWEN35_4B_128K_ID,
-    QWEN38_27B_128K_ID,
-    QWEN35_9B_128K_ID,
-    QWEN36_128K_ID,
-    QWEN4_128K_ID,
-    catalog_entry,
-    missing_required,
+from ..engine.cores import (
+    CoreList,
+    MultiDevices,
+    check_core_list,
+    check_multi_devices,
+    check_multi_mode,
+    check_pp_split,
+    worker_cores,
 )
+from ..engine.gguf_meta import LEGACY_BMODEL_WARNING, inspect_gguf_dir
+from . import procs
+from .downloader import catalog_entry, missing_required
 from .procs import PopenLike
 
 BASE = Path(__file__).resolve().parent.parent.parent
 
 logger = logging.getLogger(__name__)
 
-MODEL_EXTS = (".bmodel",)
+MODEL_EXTS = (".gguf", ".bin")
 
-#: What a model can do, decided from the bmodel it ships. The kind is a fact
-#: about the *build*, not about the directory name an operator chose, so it is
-#: read off the file the worker will load and written into the command line --
-#: which makes it part of the worker's identity, the same way ``--model-id`` is.
-#:
-#: ``chat`` is the default because every build this service shipped before the
-#: auxiliary models existed is one.
-KINDS = ("chat", "embedding", "rerank", "asr", "ocr", "ocr_vl", "decisions")
+#: Supported model kinds in v1.0.0 (unified pure-GGUF architecture).
+KINDS = ("chat", "embedding", "rerank", "asr", "ocr")
 
-#: (bmodel file-name prefix, kind), matched against the lowercased name. The two
-#: spellings of each name are listed because dfss and our own builds disagree on
-#: separator style. No prefix is a prefix of another, so order does not matter.
-KIND_PREFIXES: tuple[tuple[str, str], ...] = (
-    ("wemm-embedding", "embedding"),
-    ("wemm_embedding", "embedding"),
-    ("qwen3-vl-embedding", "embedding"),
-    ("qwen3_vl_embedding", "embedding"),
-    ("qwen3-embedding", "embedding"),
-    ("qwen3_embedding", "embedding"),
-    ("siglip2-", "embedding"),
-    ("siglip2_", "embedding"),
-    ("siglip-", "embedding"),
-    ("siglip_", "embedding"),
-    ("chinese-clip", "embedding"),
-    ("chinese_clip", "embedding"),
-    ("clip-vit", "embedding"),
-    ("clip_vit", "embedding"),
-    ("qwen3-reranker", "rerank"),
-    ("qwen3_reranker", "rerank"),
-    ("bge-reranker", "rerank"),
-    ("bge_reranker", "rerank"),
-    ("qwen3-asr", "asr"),
-    ("qwen3_asr", "asr"),
-    ("fireredasr2", "asr"),
-    ("firered-asr2", "asr"),
-    ("firered_asr2", "asr"),
-    ("fireredasr", "asr"),
-    # PP-OCRv6's builds are named ``ppocrv6-medium-det_…`` / ``-rec_…``. Both
-    # spellings appear in the wild (our compiler emits the hyphenated one, the
-    # vendor's demos use the underscore), and ``ppocr`` catches a future
-    # ``ppocrv5``/``ppocr-vl`` build under the same family name.
-    # PaddleOCR-VL is a *chat-shaped* OCR model: it answers
-    # /v1/chat/completions with an image and a task prompt and returns OTSL, so
-    # it is neither a ``chat`` model (it is not a general conversation model and
-    # must not be offered to an agent) nor an ``ocr`` one (that kind is the
-    # PP-OCR det+rec pair, which has its own /v1/ocr shape). Its own kind is
-    # what keeps both of those true. Listed before the ``ppocr`` entries it does
-    # not match anyway, because "paddleocr-vl" does not start with "ppocr" --
-    # the ordering is for the reader, not the matcher.
-    ("paddleocr-vl", "ocr_vl"),
-    ("paddleocr_vl", "ocr_vl"),
-    ("ppocrv6", "ocr"),
-    ("ppocr", "ocr"),
-    # The page segmenter that ``mode: "layout"`` needs. It is **not** named
-    # ``ppocr…``: it is PP-DocLayout, a different model family that happens to
-    # ship inside the same OCR model directory. Without this line the name falls
-    # through to ``chat``, and because ``ppdoclayout-…`` sorts before
-    # ``ppocrv6-medium-det_…`` it would be the file the kind is read *from* --
-    # so adding the fifth file would silently turn the OCR model into a chat
-    # model. ``tests/test_model_kind.py`` pins it.
-    ("ppdoclayout", "ocr"),
-    ("pp-doclayout", "ocr"),
-    # Valen-Decision (MYS-3181). Not a `chat` model in any sense: one forward
-    # answers the whole request and never emits a token (``output_tokens`` is
-    # always 0), so offering it on /v1/chat/completions would be a model that
-    # answers every prompt with an empty string. Its own kind is what gives it
-    # its own route and its own console panel.
-    #
-    # The name has to *start* with ``valen``: the compiler emits the file as
-    # ``model_bf16_seq2048_…bmodel``, which matches no prefix here and would
-    # silently fall through to ``chat``. ``tools/valen/package_model.py``
-    # renames it on the way into a model directory, and the requirement is
-    # stated in ``docs/valen-decision.md`` §7.5.1 next to that command.
-    # The bmodel and the two heads are the same model in three files, and DFSS
-    # serves them all under one directory, so the *directory* name carries the
-    # prefix -- not each file's name (``heads.npz`` is not a ``valen*`` file, and
-    # it must still say "this is what a decisions model is made of").
-    ("valen", "decisions"),
-)
+#: Auxiliary kinds subject to global idle-unload / auto-load defaults.
+AUX_KINDS = ("embedding", "rerank", "asr", "ocr")
 
-#: The kinds the idle machinery manages when a model has no per-model entry of
-#: its own: unloaded when unused, loaded on demand.
-#:
-#: Deliberately a whitelist rather than "everything but chat". ``chat`` is out
-#: because a 35B takes tens of seconds to map into NPU memory and the agents
-#: depend on it staying resident; ``ocr_vl`` is out for the same reason -- it is
-#: a 2.27 GB bmodel that takes ~7 s to map and ~3.3 GB of NPU memory, and a page
-#: of OCR is a burst of requests, so unloading it between them would spend the
-#: saving on the next load. It is loaded and unloaded by hand like a chat model.
-#: A new auxiliary kind must be added here knowingly -- an omission costs
-#: memory, an accidental inclusion costs a minute on the next request.
-#:
-#: Since MYS-2675 this is the scope of the **global defaults only**. Any model,
-#: chat included, can be put under the same machinery individually through
-#: ``model_settings[<id>]``; ``effective_idle_minutes`` and
-#: ``effective_auto_load`` are the two functions that decide which applies.
-#:
-#: ``decisions`` (Valen) is in because the engine holds no decoder: one forward
-#: per request, no KV, and the bmodel is 1.6 GB of weights that take ~2 s to
-#: map. Keeping it resident "just in case" is the wrong default on a board whose
-#: scarce resource is device memory, which is the same argument ``embedding``
-#: and ``rerank`` are here for.
-AUX_KINDS = ("embedding", "rerank", "asr", "ocr", "decisions")
-
-#: The kinds an agent may be configured with, and the kinds the knowledge base
-#: may answer a question with.
-#:
-#: Only ``chat``: an agent and a knowledge-base answer are *conversations*, and
-#: a model that only reads an image on request cannot hold one. PaddleOCR-VL
-#: answers /v1/chat/completions all the same, which is exactly why this is a
-#: separate whitelist rather than "anything the chat route accepts" -- getting
-#: it wrong would put an OCR model in an agent's model menu, and, worst case,
-#: make it the default model for every new agent.
+#: Kinds an agent or knowledge-base answer stage may use.
 AGENT_MODEL_KINDS = ("chat",)
 
-#: How often the background task looks for idle auxiliary models. A minute-long
-#: threshold cannot need a tighter poll, and this one is cheap: it reads three
-#: in-memory fields per loaded model and asks the worker nothing unless a model
-#: is already past its deadline.
 IDLE_SWEEP_INTERVAL_S = 30.0
 
-#: What each kind is called in a refusal an operator reads. Mirrors
-#: ``app/apps/kb/models.py``'s table; duplicated rather than imported because the
-#: manager must not depend on the knowledge-base app (it loads before it).
 _KIND_LABEL = {
     "embedding": "向量（embedding）",
     "rerank": "精排（rerank）",
     "asr": "语音识别",
     "ocr": "OCR",
-    "ocr_vl": "OCR-VL",
     "chat": "对话",
-    "decisions": "决策（decisions）",
-}
-
-#: Where each kind's tokenizer/processor config lives inside the install tree.
-#: A model directory that carries its own ``config/`` wins over this; the
-#: bundled copy exists for the dfss case, where a download brings only the
-#: .bmodel.
-KIND_CONFIG_DIRS: dict[str, str] = {
-    "chat": "qwen3_5",
-    "embedding": "qwen3_embedding",
-    "rerank": "bge_reranker_v2_m3",
-    "asr": "qwen3_asr",
-    # Not a tokenizer: this directory holds ppocr.json and the character
-    # dictionary, and the OCR backend reads them from the config path its worker
-    # is started with (see app/engine/ocr_ppocr.load_config).
-    "ocr": "ppocr_v6",
-    # The tokenizer, chat template and preprocessor config of PaddleOCR-VL. The
-    # marker is tokenizer.json: the worker renders the prompt and tokenises with
-    # this model's own vocabulary, both of which live in that file.
-    "ocr_vl": "paddleocr_vl_1_8",
-    # Valen-Decision's tokenizer (MYS-3181). The checkpoint ships its own
-    # ``tokenizer.json``: the vocabulary is Qwen3.5's, but the pretokenizer and
-    # the merge table are a different revision, so tokenising Valen's prompt
-    # with ``qwen3_5``'s copy is *not* the same prompt. Only the tokenizer is
-    # needed -- the prompt layout, the block mask and the two decision heads are
-    # code (``tools/valen``), not configuration.
-    "decisions": "valen_decision",
 }
 
 
@@ -299,40 +154,30 @@ class DeviceBudgetUnverifiable(RuntimeError):
 
 @dataclass
 class ModelInfo:
-    """A model directory on disk, whether or not it is currently loaded."""
+    """A GGUF/Whisper model directory on disk, whether or not it is currently loaded."""
 
     model_id: str
     path: str
     display_name: str
-    #: chat | embedding | rerank | asr -- what this build can serve. Read from
-    #: the bmodel file name (see ``kind_of_bmodel``), never configured: it is a
-    #: property of the compiled graph, and every route refuses a mismatch.
+    #: chat | embedding | rerank | asr | ocr -- inferred from GGUF metadata,
+    #: catalog entry, or filename.
     kind: str = "chat"
     size_bytes: int = 0
-    bmodel_files: list[str] = field(default_factory=list)
-    has_config: bool = False
+    gguf_files: list[str] = field(default_factory=list)
+    mmproj_file: str | None = None
+    architecture: str = ""
+    quant: str = ""
+    runtime_plugin: str = "llama_server"
+    missing_shards: list[str] = field(default_factory=list)
+    #: GGUF models are self-contained (tokenizer + template inside the file).
+    #: Only False when a multi-part GGUF is missing shards.
+    has_config: bool = True
     context_length: int | None = None
     supports_vision: bool = False
-    #: Width of the model's output vector, for the kinds where that is a number
-    #: a client asks about (embedding: the MRL truncation ceiling). Filled from
-    #: the loaded worker, because it is a property of the compiled graphs.
+    supports_audio: bool = False
     hidden_size: int | None = None
-    #: Which **vector space** this model encodes into (see ``vector_family``).
-    #: Only embedding models have one; everything else carries an empty string.
-    #: Two entries with the same family produce comparable vectors even though
-    #: they are different files -- that is what lets a seq512 build and a seq2048
-    #: build serve one knowledge base (MYS-2706).
     vector_family: str = ""
-    qwen4_volume: bool = False
-    qwen35_volume: bool = False
-    qwen38_volume: bool = False
-    qwen36_volume: bool = False
-    # Preserve the four-session budget ceiling on older volumes even
-    # when the operator enables wider Qwen3.6 batches globally.
     batch_limit: int = 4
-    minicpmv47_volume: bool = False
-    # Whether temperature/top_p/top_k can take effect (see EngineBackend). Set
-    # from the loaded worker, since it depends on the bmodel's lm_head.
     supports_sampling: bool = True
     # Runtime state, filled in by ModelManager.
     loaded: bool = False
@@ -341,82 +186,47 @@ class ModelInfo:
     loaded_at: float | None = None
     load_error: str | None = None
     load_seconds: float | None = None
-    # The operation in flight, or None. This is the only source of truth for
-    # "is this model busy": a load that has spawned its worker but is still
-    # waiting for readiness reports ``loading`` with ``loaded`` still false,
-    # which is exactly what a page refreshed mid-load must show. It lives on
-    # the manager's own object (never in the browser) so every client and every
-    # reload sees the same answer.
     operation: ModelOperation = None
     operation_since: float | None = None
-    #: Set when a worker that survived a restart could not be adopted: the model
-    #: must not read as idle (that is how a load turns into a second worker), and
-    #: must not read as loaded either. ``conflict`` carries the reason, ``pid``
-    #: the process an operator would have to deal with.
     conflict: str | None = None
-    #: True when this run attached to a worker an earlier run spawned.
     adopted: bool = False
-    #: True while a download job is still writing into this model's directory.
-    #: The .bmodel is incomplete, so loading and deleting are refused.
     downloading: bool = False
-    #: Monotonic instant this model was last used -- at the completion of a load
-    #: and on every request that resolves to it. Monotonic rather than wall clock
-    #: because it only ever measures an interval, and the board's clock is stepped
-    #: by NTP after an RTC-less boot (a negative interval would read as "idle
-    #: forever"). ``last_used_at`` is the epoch-seconds form the API reports.
     last_used_mono: float | None = None
     last_used_at: float | None = None
-    #: Why the model was last unloaded automatically, or None. Only ``"idle"``
-    #: today. Cleared by a manual unload and by any load: the console shows it as
-    #: "auto-unloaded after N minutes idle", which stops being true the moment an
-    #: operator acts on the model.
     unloaded_reason: str | None = None
-    #: Device bytes this model's *live sessions and prefix cache* hold, as the
-    #: worker last reported them. Filled by ``admin_api`` from the worker's
-    #: ``stats`` reply on every console poll that touches this model -- the
-    #: worker is the only process that knows (it owns the KV and the cache), and
-    #: the number moves with every request. None means "not reported yet"; 0 is
-    #: a real answer (loaded, nothing running).
     runtime_bytes: int | None = None
-    #: The static footprint the device actually showed during the last load of
-    #: this model in this process (the heap difference across the spawn). It
-    #: replaces ``bmrt_get_bmodel_info``'s estimate once known, because the
-    #: estimate over-declares dynamic IO badly enough to derive a default limit
-    #: larger than the whole board. None until this process has loaded the model.
     measured_static_bytes: int | None = None
-    resident_budget: huihui_memory.ResidentBudget | None = None
     num_core: int | None = None
     core_list: tuple[int, ...] | None = None
+    multi_mode: str = "none"
+    multi_devices: tuple[int, ...] | None = None
+    pp_split: str | None = None
 
     def public(self, *, idle_unload_at: float | None = None) -> dict:
-        """The wire form.
-
-        ``idle_unload_at`` is passed in rather than computed here: whether the
-        model *will* be unloaded depends on the configured threshold, the
-        worker's in-flight count and the model's kind -- three things the manager
-        knows and this dataclass does not. Keeping the arithmetic out of here also
-        means an "unloaded" model cannot accidentally report a future unload time.
-        """
+        """The wire form."""
         return {
             "id": self.model_id,
             "display_name": self.display_name,
             "path": self.path,
             "kind": self.kind,
             "size_bytes": self.size_bytes,
-            "bmodel_files": self.bmodel_files,
+            "gguf_files": self.gguf_files,
+            "mmproj_file": self.mmproj_file,
+            "architecture": self.architecture,
+            "quant": self.quant,
+            "runtime_plugin": self.runtime_plugin,
+            "missing_shards": self.missing_shards,
             "has_config": self.has_config,
             "context_length": self.context_length,
             "supports_vision": self.supports_vision,
+            "supports_audio": self.supports_audio,
             "num_core": self.num_core,
             "core_list": list(self.core_list) if self.core_list else None,
+            "multi_mode": self.multi_mode,
+            "multi_devices": list(self.multi_devices) if self.multi_devices else None,
+            "pp_split": self.pp_split,
             "hidden_size": self.hidden_size,
-            # Which vector space an embedding model encodes into. Two builds with
-            # the same value may serve one knowledge base; empty for every kind
-            # that has no vectors (MYS-2706).
             "vector_family": self.vector_family,
-            # False when the bmodel fuses argmax into lm_head, so the server can
-            # only return the argmax. The console shows this instead of offering
-            # sampling sliders that would do nothing.
             "supports_sampling": getattr(self, "supports_sampling", True),
             "loaded": self.loaded,
             "port": self.port,
@@ -426,13 +236,9 @@ class ModelInfo:
             "loaded_at": self.loaded_at,
             "operation": self.operation,
             "operation_since": self.operation_since,
-            # Kept out of the load path: a conflict is a refusal, and the console
-            # shows it next to the (disabled) load button.
             "conflict": self.conflict,
             "adopted": self.adopted,
             "downloading": self.downloading,
-            # Idle management (docs/aux-models.md § 空闲自动卸载). All three are
-            # additive: a console that knows nothing about them is unaffected.
             "last_used_at": self.last_used_at,
             "unloaded_reason": self.unloaded_reason,
             "idle_unload_at": idle_unload_at,
@@ -454,290 +260,95 @@ class WorkerIdentity:
     started: float | None = None
 
 
-def read_bmodel_meta(path: Path) -> dict:
-    """Best-effort peek at a bmodel's metadata.
-
-    The full parser lives in libsophon; here we only need the handful of fields
-    the UI displays, and we must not import sail to get them (this runs on the
-    management plane and must work even when no NPU driver is present).
-    """
-    meta = {"context_length": None, "supports_vision": False}
-    name = path.name.lower()
-    # bmodel filenames encode the useful facts: "…_seq2048_…_4core_dynamic_…"
-    for part in name.split("_"):
-        if part.startswith("seq") and part[3:].isdigit():
-            meta["context_length"] = int(part[3:])
-    # Valen carries its vision tower in the same bmodel (one backbone, one vit),
-    # so there is no ``vl``/``vit`` in the file name for the substring test
-    # below to find -- the kind is what says it takes images (MYS-3181).
-    meta["supports_vision"] = (kind_of_bmodel(name) == "decisions"
-                               or is_vl_embedding(name)
-                               or is_clip_embedding(name)
-                               or any(k in name for k in ("vl", "vit", "vision")))
-    return meta
-
-
 def vector_family(model_id: str, kind: str = "", declared: str | None = None) -> str:
-    """Which vector space a model encodes into; ``""`` when it has none.
-
-    Two embedding models with the same family produce vectors that can be
-    compared with each other, so a knowledge base built with one can be appended
-    to and searched with the other. Two *different files* qualify: seq512 and
-    seq2048 are separately compiled static graphs of the same weights, and
-    because padding is masked, the vectors agree to seven decimals
-    (``docs/research/aux-dynamic-seq.md`` §7). Requiring the same model id would
-    have forced a full rebuild to switch, for no gain in correctness.
-
-    ``declared`` is the catalogue's own answer (``downloads.CATALOG``'s
-    ``vector_family``). A model an operator dropped into ``models/`` by hand is
-    not in the catalogue, and its family falls back to **its own id** -- the
-    conservative answer: an unknown build is assumed to be its own space, which
-    refuses a mix rather than silently writing vectors that cannot be compared.
-    """
+    """Which vector space a model encodes into; ``""`` when it has none."""
     if declared:
         return str(declared)
     return model_id if kind == "embedding" else ""
 
 
 def same_vector_family(a: str | None, b: str | None) -> bool:
-    """Whether two families may share one knowledge base.
-
-    Empty on either side is *not* a match: a model with no family has no vectors
-    to compare (and no embedding model is ever in that state, because
-    ``vector_family`` gives every embedding model one).
-    """
+    """Whether two families may share one knowledge base."""
     return bool(a) and bool(b) and a == b
 
 
 def catalogue_vector_family(model_id: str) -> str | None:
-    """The ``vector_family`` the download catalogue declares for ``model_id``.
+    """The ``vector_family`` the download catalogue declares for ``model_id``."""
+    from . import downloader as _dl
 
-    Imported lazily rather than at module scope: ``models`` is loaded by every
-    worker and by the management plane on a host where no download will ever
-    happen, and ``downloader`` is a large module. There is no cycle to avoid --
-    ``downloader`` imports nothing from here.
-    """
-    from .downloader import catalog_entry
-
-    entry = catalog_entry(model_id)
+    entry = _dl.catalog_entry(model_id)
+    if entry is None:
+        low = model_id.lower()
+        entry = next((e for e in _dl.CATALOG if str(e.get("id", "")).lower() == low), None)
     return (entry or {}).get("vector_family") or None
 
 
-def kind_of_bmodel(name: str) -> str:
-    """The kind of model a bmodel file is, from its name.
-
-    The bmodel itself carries no such field, and the download name is fixed by
-    whoever compiled it, so the file name is the only stable signal -- and it is
-    a good one: every auxiliary build is named ``qwen3-embedding-*``,
-    ``bge-reranker-*`` or ``qwen3-asr-*``. **Every chat build matches none of
-    them**, which is what the fall-through says; there is deliberately no
-    ``qwen3.5-*``/``qwen3.6-*`` prefix here, because there is no chat variant
-    that has to be recognised to be classified -- only the auxiliary families
-    need naming, and adding a chat prefix would be a rule with nothing to
-    decide. (The old docstring claimed the 35B builds were recognised *as* 35B
-    builds; they are not, and the dense Qwen3.5 9B/4B added in MYS-2754 are not
-    either. Both fall through, which is the whole point.)
-    """
-    lowered = (name or "").lower()
-    for prefix, kind in KIND_PREFIXES:
-        if lowered.startswith(prefix):
-            return kind
-    return "chat"
-
-
-def is_vl_embedding(name: str) -> bool:
-    return Path(name).name.lower().startswith(("qwen3-vl-embedding", "qwen3_vl_embedding",
-                                              "wemm-embedding", "wemm_embedding"))
-
-
-def is_clip_embedding(name: str) -> bool:
-    return Path(name).name.lower().startswith((
-        "siglip2-", "siglip2_", "siglip-", "siglip_",
-        "chinese-clip", "chinese_clip",
-        "clip-vit", "clip_vit",
-    ))
-
-
-def is_firered_asr2(name: str) -> bool:
-    return Path(name).name.lower().startswith(("fireredasr2", "firered-asr2",
-                                              "firered_asr2", "fireredasr"))
-
-
-#: The file that proves a config directory is usable, per kind. Every model so
-#: far needed a tokenizer; OCR needs its own transform parameters and dictionary
-#: instead, and has no tokenizer at all. Testing for the wrong one is not a
-#: cosmetic difference: ``config_dir_for`` would fall through to a directory
-#: that does not exist and the worker would be started with an empty
-#: ``--config-path``.
-KIND_CONFIG_MARKER: dict[str, str] = {
-    "chat": "tokenizer.json",
-    "embedding": "tokenizer.json",
-    "rerank": "tokenizer.json",
-    "asr": "tokenizer.json",
-    "ocr": "ppocr.json",
-    "ocr_vl": "tokenizer.json",
-    "decisions": "tokenizer.json",
-}
-
-
-def config_marker_for(kind: str) -> str:
-    """The file that makes a config directory usable for ``kind``."""
-    return KIND_CONFIG_MARKER.get(kind, "tokenizer.json")
-
-
 def discover_models(root: Path) -> list[ModelInfo]:
-    """Scan ``root`` for model directories (a dir containing a .bmodel)."""
+    """Scan ``root`` for GGUF / Whisper model directories."""
     out: list[ModelInfo] = []
     if not root.is_dir():
         return out
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
+        if not entry.is_dir() or entry.name.startswith("."):
             continue
-        if entry.name == HUIHUI_ID:
-            pinned = entry / HUIHUI_ARTIFACTS[0][0]
-            bmodels = [pinned] if pinned.is_file() else []
-        else:
-            bmodels = [p for p in entry.rglob("*") if p.suffix in MODEL_EXTS]
-        if not bmodels:
+        meta = inspect_gguf_dir(entry)
+        if meta is None:
             continue
-        # The first file is the one loaded. Prefer the plain dynamic build over a
-        # _history_ one: the engine runs history bmodels on the fresh-prefill
-        # path only, so the plain build is the tested configuration.
-        bmodels.sort(key=lambda p: ("_history_" in p.name, p.name))
+        cat = catalog_entry(entry.name) or {}
+        kind = cat.get("kind") if cat.get("kind") in KINDS else meta.kind
+        supports_vision = bool(meta.supports_vision or cat.get("vision"))
+        supports_audio = bool(meta.supports_audio or cat.get("audio"))
+        ctx = meta.context_length or cat.get("context")
         size = sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
-        # Prefer a top-level config dir; the demo layout is <model>/config/*.json
-        #
-        # A config the *release* ships may hold only a tokenizer (Valen's
-        # downloaded ``config/tokenizer.json``, MYS-3181): the console disables
-        # a model's Load button when this is False, so requiring
-        # ``config.json`` would leave a downloaded-and-complete decisions model
-        # unloadable from the page. The kind's own marker is the honest test --
-        # it is what ``config_dir_for`` looks for.
-        primary = bmodels[0]
-        # The directory name first (MYS-3181). A model whose artifacts are one
-        # release -- Valen: a bmodel, its decision heads and its tokenizer --
-        # is downloaded from DFSS under the directory it names, and the bmodel
-        # keeps the compiler's own file name, which matches no prefix. Asking
-        # the file first would serve it as `chat`. The directory only decides
-        # when the *file* says nothing, so an operator who drops a
-        # `ppocrv6-...` bmodel into a directory called "mymodel" keeps the
-        # detector's kind, and every existing layout is unaffected.
-        kind = kind_of_bmodel(primary.name)
-        if kind == "chat":
-            from_dir = kind_of_bmodel(entry.name)
-            if from_dir != "chat":
-                kind = from_dir
-        marker = config_marker_for(kind)
-        if kind == "asr" and (is_firered_asr2(primary.name) or is_firered_asr2(entry.name)):
-            has_config = (
-                ((entry / "config" / "dict.txt").is_file() and (entry / "config" / "cmvn.ark").is_file())
-                or ((entry / "dict.txt").is_file() and (entry / "cmvn.ark").is_file())
-            )
-        else:
-            has_config = ((entry / "config" / marker).exists()
-                          or (entry / marker).exists()
-                          or (entry / "config" / "config.json").exists()
-                          or (entry / "config.json").exists())
-        if kind == "ocr":
-            # An OCR model is a directory of bmodels whose worker loads the
-            # **detector** and finds the recognisers and (since layout mode) the
-            # page segmenter beside it by name. Picking by sort order happens to
-            # work for det-vs-rec (`-det` sorts before `-rec`) but is a
-            # coincidence of spelling rather than a rule, and it breaks outright
-            # once the directory also holds a `ppdoclayout-...` build, which
-            # sorts before both. State the rule instead.
-            detectors = [p for p in bmodels if "-det_" in p.name or "_det_" in p.name]
-            if detectors:
-                primary = sorted(detectors)[0]
-            else:
-                # No detector at all: an incomplete install. The kind must still
-                # come from the OCR family rather than from whichever file sorts
-                # first, or a hand-copied `anything.bmodel` beside the
-                # recognisers would report `chat` and the model would be offered
-                # to the wrong endpoint.
-                ocr_names = [p for p in bmodels if kind_of_bmodel(p.name) == "ocr"]
-                if ocr_names:
-                    primary = sorted(ocr_names)[0]
-        family, manifest, batch_limit = inspect_volume(primary)
-        qwen4 = manifest if family == "qwen4" else None
-        qwen35 = manifest if family == "qwen35" else None
-        qwen36 = manifest if family == "qwen36" else None
-        qwen38 = manifest if family == "qwen38" else None
-        mc47 = manifest if family == "minicpmv47" else None
-        meta = read_bmodel_meta(primary)
-        if qwen4:
-            from ..engine.qwen4.layout import external_weight_files
-            ext_ok = all(p.is_file() for p in external_weight_files(qwen4, primary.parent))
-            has_config = (primary.parent / "config/tiktoken.model").is_file() and ext_ok
-            meta.update(context_length=qwen4["capacity"], supports_vision=bool(qwen4["grid"]))
-        elif qwen38:
-            from ..engine.qwen38.layout import external_weight_files as q38_files
-            has_config = (primary.parent / "config/tokenizer.json").is_file() and all(
-                p.is_file() for p in q38_files(qwen38, primary.parent))
-            meta.update(context_length=qwen38["capacity"], supports_vision=bool(qwen38.get("has_vit")))
-        elif qwen35:
-            from ..engine.qwen35.layout import external_weight_files as qwen35_external_weight_files
-            ext_ok = all(p.is_file() for p in qwen35_external_weight_files(qwen35, primary.parent))
-            has_config = (
-                (primary.parent / "config/tokenizer.json").is_file()
-                and (primary.parent / "config/config.json").is_file()
-                and ext_ok
-            )
-            meta.update(
-                context_length=int(qwen35["capacity"]),
-                supports_vision=bool(qwen35.get("has_vit")),
-            )
-        elif qwen36:
-            from ..engine.qwen36.layout import external_weight_files as qwen36_external_weight_files
-            ext_ok = all(p.is_file() for p in qwen36_external_weight_files(qwen36, primary.parent))
-            has_config = (
-                (primary.parent / "config/tokenizer.json").is_file()
-                and (primary.parent / "config/config.json").is_file()
-                and ext_ok
-            )
-            meta.update(
-                context_length=int(qwen36["capacity"]),
-                supports_vision=bool(qwen36.get("has_vit")),
-            )
-        elif mc47:
-            from ..engine.minicpmv47.layout import external_weight_files as mc47_ext_files
-            ext_ok = all(p.is_file() for p in mc47_ext_files(mc47, primary.parent))
-            has_config = (primary.parent / "config/tokenizer.json").is_file() and ext_ok
-            meta.update(
-                context_length=mc47["capacity"],
-                supports_vision=bool(mc47.get("vit_modes", ["16x"])),
-            )
-        # The primary build goes first: ``_worker_cmdline`` loads
-        # ``bmodel_files[0]``, and for OCR that has to be the detector, not
-        # whichever name sorts first.
-        ordered = [primary] + [p for p in bmodels if p is not primary]
+        rel_files = [str(p.relative_to(entry)) for p in meta.gguf_files]
+        mmproj_rel = str(meta.mmproj.relative_to(entry)) if meta.mmproj is not None else None
         out.append(
             ModelInfo(
                 model_id=entry.name,
                 path=str(entry),
-                display_name=entry.name,
-                # The file that will actually be loaded decides, not any other
-                # .bmodel lying beside it.
+                display_name=cat.get("title") or entry.name,
                 kind=kind,
                 size_bytes=size,
-                bmodel_files=[str(p.relative_to(entry)) for p in ordered],
-                has_config=has_config,
-                qwen4_volume=bool(qwen4),
-                qwen38_volume=bool(qwen38),
-                qwen35_volume=bool(qwen35),
-                qwen36_volume=bool(qwen36),
-                batch_limit=batch_limit,
-                num_core=volume_cores(primary, manifest),
-                minicpmv47_volume=bool(mc47),
-                supports_sampling=not (bool(qwen4) or bool(qwen35) or bool(qwen36) or bool(mc47) or bool(qwen38)),
-                context_length=meta["context_length"],
-                supports_vision=meta["supports_vision"],
-                # The catalogue says which builds share a vector space; any other
-                # embedding build is its own family (see ``vector_family``).
+                gguf_files=rel_files,
+                mmproj_file=mmproj_rel,
+                architecture=meta.architecture or "",
+                quant=meta.quant or str(cat.get("quant") or ""),
+                runtime_plugin=meta.runtime_plugin,
+                missing_shards=list(meta.missing_shards),
+                has_config=not bool(meta.missing_shards),
+                context_length=int(ctx) if ctx else None,
+                supports_vision=supports_vision,
+                supports_audio=supports_audio,
+                hidden_size=meta.hidden_size,
+                supports_sampling=True,
                 vector_family=vector_family(
-                    entry.name, kind, catalogue_vector_family(entry.name)),
+                    entry.name, kind, cat.get("vector_family") or None),
             )
         )
+    return out
+
+
+def discover_legacy_bmodels(root: Path) -> list[dict]:
+    """Scan ``root`` for legacy ``.bmodel`` directories (read-only; NEVER deletes)."""
+    out: list[dict] = []
+    if not root.is_dir():
+        return out
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if inspect_gguf_dir(entry) is not None:
+            continue
+        bmodels = [p for p in entry.rglob("*") if p.is_file() and p.suffix == ".bmodel"]
+        if not bmodels:
+            continue
+        size = sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
+        out.append({
+            "id": entry.name,
+            "path": str(entry),
+            "size_bytes": size,
+            "bmodel_files": [str(p.relative_to(entry)) for p in sorted(bmodels)],
+            "message": LEGACY_BMODEL_WARNING,
+        })
     return out
 
 
@@ -768,32 +379,12 @@ AUX_DEVICE_HEADROOM = 256 * 1024 * 1024
 #: out-of-tree caller does not break; new code should use the one above.
 AUX_NPU_HEADROOM = AUX_DEVICE_HEADROOM
 
-#: What one PaddleOCR-VL bmodel occupies once loaded, measured on `.157`
-#: (2026-11-07, docs/device-memory.md §6): 2077 MB resident, i.e. 2.03 GiB --
-#: not the 3.3 GB first estimated from the 2.27 GB file plus scratch, which
-#: over-reserved by 1.2 GiB and refused loads that would have fit.
-OCR_VL_DEVICE_BYTES = int(2077 * 1024 ** 2)
-#: The old, over-stated figure. Kept as an alias for one release so anything
-#: importing it keeps working; it now carries the measured value.
-OCR_VL_NPU_BYTES = OCR_VL_DEVICE_BYTES
-
-#: VPP heap bytes kept free for the board's multimedia stack (VPSS, the video
-#: pipeline, the display path). This is not a number subtracted from a reading:
-#: ``app.core.vpp_reserve`` holds a real block of VPP, so the heap statistics
-#: bmrt allocates against already exclude it -- which is the only thing that
-#: actually stops bmrt from taking the last byte. Overridable with
-#: ``CV84X6_VPP_RESERVE_MB``; docs/device-memory.md §4 explains the default.
 VPP_RESERVE_DEFAULT_BYTES = 256 * 1024 * 1024
 VPP_RESERVE_ENV = "CV84X6_VPP_RESERVE_MB"
 
-# The NPU headroom floor (MYS-2703) lives in ``mem_limit`` so the worker can read
-# it without importing this module (worker.py: "a worker must not import the
-# manager"); the load check here and the worker's runtime budget share it.
 from .mem_limit import NPU_RESERVE_DEFAULT_BYTES, NPU_RESERVE_ENV, npu_reserve_bytes  # noqa: E402,F401
 
-#: Model kinds whose device memory grows after the load (sessions, KV, prefix
-#: cache), and therefore whose runtime budget the NPU reserve must hold back.
-GROWING_KINDS = frozenset({"chat", "ocr_vl"})
+GROWING_KINDS = frozenset({"chat"})
 
 
 @dataclass(frozen=True)
@@ -898,25 +489,14 @@ class ModelManager:
         data_root: Path | None = None,
         *, core_list: CoreList = None,
     ) -> None:
-        self._huihui_memory = huihui_memory.SerialAllocation()
+        del native_lib  # v1.0.0 removed libcv84x6_llm.so / libbmrt
         self.check_catalog_bundle: Callable[[dict, Path], tuple[list[str], list[str]]] | None = None
         self.models_root = Path(models_root)
-        #: The data root the whole service is installed under, when there is one.
-        #: Used only to recognise *another instance of this service* (see
-        #: ``adopt``); a dev checkout that passes --models-dir has none, and
-        #: then the check simply cannot fire.
         self.data_root = Path(data_root) if data_root else None
-        # Tokenizer/processor config used when a model dir has no config/ of its
-        # own (a dfss download brings only the .bmodel). One directory per model
-        # kind, because the auxiliary models do not share Qwen3.5's vocabulary:
-        # ``default_config`` is the chat default, ``default_config_for(kind)``
-        # the per-kind lookup.
-        self.model_config_root = Path(os.environ.get(
-            "CV84X6_MODEL_CONFIG_ROOT", BASE / "model-config"))
-        self.default_config = Path(os.environ.get(
-            "CV84X6_DEFAULT_CONFIG", BASE / "model-config" / "qwen3_5"))
+        if backend_kind in ("native", "sail"):
+            logger.warning("backend_kind=%r 已在 v1.0.0 切换为 gguf (llama.cpp + libggml-cv84x6.so)", backend_kind)
+            backend_kind = "gguf"
         self.backend_kind = backend_kind
-        self.native_lib = native_lib
         self.core_list = check_core_list(core_list)
         self.max_loaded = max_loaded
         self.max_concurrent_per_model = max_concurrent_per_model
@@ -927,10 +507,9 @@ class ModelManager:
         self.cache_ttl_min = 120
         self.max_queue = 16
         self.exact_tail = 64
-        # Mock-backend only: without it the fake decoder finishes a request in
-        # microseconds and concurrency behaviour is unobservable.
         self.decode_delay_ms = decode_delay_ms
         self._models: dict[str, ModelInfo] = {}
+        self._legacy_bmodels: list[dict] = []
         self._procs: dict[str, PopenLike] = {}
         #: The worker identity each loaded model is bound to at its port, so a
         #: GET can tell "still mine" from "someone else took that port".
@@ -1039,71 +618,14 @@ class ModelManager:
         self.idle_sweep_interval_s = IDLE_SWEEP_INTERVAL_S
 
     # -- discovery -------------------------------------------------------
-    def default_config_for(self, kind: str) -> Path:
-        """The bundled config directory for ``kind`` (may not exist).
-
-        One per kind because the tokenizers differ: Qwen3.5's chat vocabulary
-        cannot tokenise for an XLM-R reranker. ``CV84X6_DEFAULT_CONFIG`` still
-        overrides the *chat* default, which is what a dev checkout passes.
-        """
-        if kind == "chat":
-            return self.default_config
-        sub = KIND_CONFIG_DIRS.get(kind)
-        return self.model_config_root / sub if sub else self.default_config
-
-    def config_dir_for(self, info: ModelInfo) -> Path:
-        """The config directory ``info``'s worker is started with.
-
-        A model directory that carries its own ``config/`` wins -- that is the
-        vendor demo layout, and it is the authoritative copy. Only when it has
-        none (a dfss download brings just the .bmodel) does the bundled per-kind
-        config stand in.
-
-        "Carries its own" means the *kind's* marker file is there, not
-        ``tokenizer.json``: an OCR model has no tokenizer, and testing for one
-        would fall through to a bundled directory for every kind's layout.
-        """
-        marker = config_marker_for(info.kind)
-        own = Path(info.path) / "config"
-        if info.qwen4_volume or info.qwen35_volume or info.qwen38_volume or info.qwen36_volume or info.minicpmv47_volume or (own / marker).exists():
-            return own
-        if info.kind == "asr" and (
-            is_firered_asr2(info.model_id)
-            or any(is_firered_asr2(p) for p in info.bmodel_files)
-        ):
-            if (own / "dict.txt").is_file() and (own / "cmvn.ark").is_file():
-                return own
-            root_dir = Path(info.path)
-            if (root_dir / "dict.txt").is_file() and (root_dir / "cmvn.ark").is_file():
-                return root_dir
-            return own
-        if info.kind == "embedding" and any(is_clip_embedding(p) for p in info.bmodel_files):
-            # Dual-tower CLIP/SigLIP volumes carry their own config/clip_config.json
-            # and config/tokenizer.json. Never fall through to Qwen3-Embedding defaults.
-            return own
-        if info.kind == "embedding" and any(is_vl_embedding(p) for p in info.bmodel_files):
-            # This is a different tokenizer/prompt contract from Qwen3-Embedding.
-            # Never fall through to its bundled text-only configuration.
-            family = ("wemm_embedding" if any(Path(p).name.lower().startswith(("wemm-embedding", "wemm_embedding"))
-                                             for p in info.bmodel_files) else "qwen3_vl_embedding")
-            bundled = self.model_config_root / family
-            return bundled if (bundled / "embedding_config.json").exists() else own
-        bundled = self.default_config_for(info.kind)
-        if (bundled / marker).exists():
-            return bundled
-        return own
+    def legacy_bmodels(self) -> list[dict]:
+        """Read-only inventory of legacy ``.bmodel`` directories (never deleted)."""
+        self._legacy_bmodels = discover_legacy_bmodels(self.models_root)
+        return list(self._legacy_bmodels)
 
     def refresh(self) -> list[ModelInfo]:
         found = {m.model_id: m for m in discover_models(self.models_root)}
-        for m in found.values():
-            # load() falls back to the bundled config of this model's own kind.
-            if (self.config_dir_for(m) / config_marker_for(m.kind)).exists():
-                m.has_config = True
-        # Update known models IN PLACE. load() holds a reference to its
-        # ModelInfo across the 60+ s it waits for the worker; replacing the
-        # object here (a GET /api/models during a load) made load() mark a
-        # stale copy as loaded, so the model looked unloaded and settings never
-        # reached it.
+        self._legacy_bmodels = discover_legacy_bmodels(self.models_root)
         for mid, new in found.items():
             old = self._models.get(mid)
             if old is None:
@@ -1112,34 +634,21 @@ class ModelManager:
             old.path = new.path
             old.display_name = new.display_name
             old.size_bytes = new.size_bytes
-            old.bmodel_files = new.bmodel_files
+            old.gguf_files = new.gguf_files
+            old.mmproj_file = new.mmproj_file
+            old.architecture = new.architecture
+            old.quant = new.quant
+            old.runtime_plugin = new.runtime_plugin
+            old.missing_shards = new.missing_shards
             old.has_config = new.has_config
             if not old.loaded and old.pid is None and old.operation is None:
-                # Not running: capabilities still come from the file name.
-                if (
-                    old.qwen4_volume != new.qwen4_volume
-                    or old.qwen38_volume != new.qwen38_volume
-                    or old.qwen35_volume != new.qwen35_volume
-                    or old.qwen36_volume != new.qwen36_volume
-                    or old.minicpmv47_volume != new.minicpmv47_volume
-                ) and not old.loaded:
-                    old.supports_sampling = new.supports_sampling
-                old.qwen4_volume = new.qwen4_volume
-                old.qwen38_volume = new.qwen38_volume
-                old.qwen35_volume = new.qwen35_volume
-                old.qwen36_volume = new.qwen36_volume
-                old.batch_limit = new.batch_limit
-                if not old.loaded and not old.operation:
-                    old.num_core = new.num_core
-                old.minicpmv47_volume = new.minicpmv47_volume
+                old.supports_sampling = True
                 old.kind = new.kind
                 old.context_length = new.context_length
                 old.supports_vision = new.supports_vision
+                old.supports_audio = new.supports_audio
+                old.hidden_size = new.hidden_size
                 old.vector_family = new.vector_family
-        # Forget models whose directory disappeared, but only once unloaded and
-        # idle: dropping the object mid-unload would leave the operation
-        # reporting on an entry nobody can see any more, and dropping a
-        # conflicted one would hide the process that still holds the NPU heap.
         for mid in list(self._models):
             m = self._models[mid]
             if mid not in found and not m.loaded and m.pid is None and m.operation is None:
@@ -1270,10 +779,6 @@ class ModelManager:
         """
         from . import mem_limit
 
-        if info.resident_budget is not None:
-            return info.resident_budget.static
-        if self._huihui_memory.applies(self, info):
-            return max(huihui_memory.STATIC_BYTES, int(info.measured_static_bytes or 0))
         key = info.model_id
         cached = self._static_bytes.get(key)
         if cached is not None:
@@ -1353,69 +858,19 @@ class ModelManager:
             delta, int(mem_limit.estimate_static_bytes(info)))
         return delta
 
-    def serial_concurrency_in_use(self) -> bool:
-        """A resident or starting r10.2 worker was admitted for one session."""
-        info = self.get(HUIHUI_ID)
-        if info is not None and info.resident_budget is not None:
-            return self._uses_serial_budget(info)
-        return (info is not None and self.backend_kind == "native"
-                and self.max_concurrent_per_model == 1
-                and (info.loaded or HUIHUI_ID in self._loads))
-
-    def _uses_serial_budget(self, info: ModelInfo) -> bool:
-        if info.resident_budget is not None:
-            return self.backend_kind == "native" and info.resident_budget.concurrency == 1
-        return self._huihui_memory.applies(self, info)
-
     def live_concurrency(self, info: ModelInfo) -> int:
-        """Keep the adopted worker's serial allocation when replaying global settings."""
-        if self._uses_serial_budget(info):
-            return 1
         return min(info.batch_limit, self.max_concurrent_per_model)
 
-    def _admission_reserve(self, serial: bool) -> int:
-        reserve = npu_reserve_bytes()
-        if serial and reserve < NPU_RESERVE_DEFAULT_BYTES:
-            raise DeviceMemoryError("Huihui r10.2 需要至少 1024 MiB 的 NPU 安全预留")
-        return reserve
-
     def mem_limit_default_bytes(self, info: ModelInfo) -> int:
-        """The derived default limit for ``info``, in bytes.
-
-        Passes the *manager's* static figure rather than letting ``mem_limit``
-        recompute it, so the default and the load-time check use one number. See
-        ``mem_limit.default_limit_bytes`` for why that consistency is required.
-        """
+        """The derived default limit for ``info``, in bytes."""
         from . import mem_limit
 
-        if self._uses_serial_budget(info):
-            return mem_limit.round_up(self.static_bytes(info) + huihui_memory.RUNTIME_BYTES)
         static = self.static_bytes(info)
-        limit = mem_limit.default_limit_bytes(
+        return mem_limit.default_limit_bytes(
             info, max_concurrent=min(info.batch_limit, self.max_concurrent_for_limits), static=static)
-        if not mem_limit.moe_slot_bytes(info):
-            return limit
-
-        # Capacity is stable across loads. Free bytes are not: admission checks
-        # them separately under the budget lock, including other workers' claims.
-        if self._npu_total_bytes is None:
-            from . import monitor
-
-            heaps = monitor.device_memory().get("heaps", [])
-            total = next((h.get("total_bytes") for h in heaps if h["name"] == "npu"), None)
-            if total:
-                self._npu_total_bytes = int(total)
-        if self._npu_total_bytes is not None:
-            ceiling = (self._npu_total_bytes - npu_reserve_bytes()) // (1 << 20) << 20
-            # Keep a nonzero, whole-MiB footprint even if static alone won't
-            # fit. The reserve gate must refuse the load in that case.
-            limit = min(limit, max(mem_limit.round_up(static, 1 << 20), ceiling))
-        return limit
 
     def mem_limit_bytes(self, info: ModelInfo) -> int:
         """The limit in force for ``info``: its own, or the derived default."""
-        if info.resident_budget is not None:
-            return info.resident_budget.limit
         entry = self._entry(info.model_id)
         if entry is not None and entry.mem_limit_mb is not None:
             return int(entry.mem_limit_mb) * 1024 * 1024
@@ -1463,22 +918,8 @@ class ModelManager:
             self.mem_limit_bytes(info), self.static_bytes(info))
 
     def _check_mem_limit(self, info: ModelInfo) -> None:
-        """Refuse a load whose **static** footprint exceeds the model's limit.
-
-        Called from ``_load_locked`` before anything is spawned. Static, not
-        total: the runtime half is what the scheduler budgets at request time,
-        and a limit set below the static footprint is the one case where the
-        model could never serve anything at all -- so it is a 409 that says
-        both numbers, not a load that succeeds and then refuses every request.
-
-        A limit at or below zero cannot happen through the API (``PUT`` refuses
-        it) but can through a hand-edited state file; treating it as "no limit"
-        is the safe reading, since the alternative is a model no operator can
-        load and no message that explains why.
-        """
+        """Refuse a load whose static footprint exceeds the model's limit."""
         limit = self.mem_limit_bytes(info)
-        if self._huihui_memory.applies(self, info) and limit < self.mem_limit_default_bytes(info):
-            raise ModelMemLimitError("Huihui r10.2 的上限不足以保留一个完整的 128k 会话与前缀缓存")
         if limit <= 0:
             return
         static = self.static_bytes(info)
@@ -1779,14 +1220,8 @@ class ModelManager:
 
     @property
     def loaded_heavy_count(self) -> int:
-        """Loaded models admitted the way a chat model is.
-
-        ``chat`` and ``ocr_vl`` both map a multi-gigabyte bmodel and take tens of
-        seconds to load, and neither is managed by the idle machinery; they are
-        the two kinds whose count a memory budget has to include.
-        """
         return sum(1 for m in self._models.values()
-                   if m.loaded and m.kind in ("chat", "ocr_vl"))
+                   if m.loaded and m.kind in ("chat", "ocr"))
 
     # -- adoption --------------------------------------------------------
     def worker_pids(self) -> set[int]:
@@ -1827,31 +1262,23 @@ class ModelManager:
         return procs.process_alive(ident.pid, ident.started)
 
     def _worker_cmdline(self, info: ModelInfo, port: int) -> list[str]:
-        """The argv a worker for ``info`` is spawned with (see ``_load_locked``).
-
-        Also the exact shape ``_match_survivor`` looks for, so the two cannot
-        drift: a worker this service would have started is by definition one the
-        discovery recognises.
-
-        ``--kind`` is part of that identity. Adoption compares the model id and
-        the models root, and a worker started for an embedding build serves a
-        different RPC surface than a chat one; spelling the kind out on the
-        command line means a survivor states which one it is instead of the new
-        manager assuming it matches today's file name.
-        """
-        config_dir = self.config_dir_for(info)
+        """The argv a worker for ``info`` is spawned with."""
         cmd = [
             sys.executable, "-m", "app.engine.worker",
             "--model-id", info.model_id,
             "--port", str(port),
             "--backend", self.backend_kind,
             "--kind", info.kind,
-            "--model-path",
-            str(Path(info.path) / info.bmodel_files[0]) if info.bmodel_files else "",
-            "--config-path", str(config_dir),
+            "--model-path", str(info.path),
         ]
         if info.core_list:
             cmd += ["--core-list", ",".join(map(str, info.core_list))]
+        if info.multi_mode and info.multi_mode != "none":
+            cmd += ["--multi-mode", info.multi_mode]
+            if info.multi_devices:
+                cmd += ["--multi-devices", ",".join(map(str, info.multi_devices))]
+            if info.pp_split:
+                cmd += ["--pp-split", info.pp_split]
         return cmd
 
     def _match_survivor(self, info: ModelInfo, found: list[procs.ProcInfo]) -> procs.ProcInfo | None:
@@ -2002,9 +1429,7 @@ class ModelManager:
                 # worker knows better, and a worker that cannot answer stats is
                 # not initialised enough to take over.
                 try:
-                    stats = await self._probe_capabilities(port, info)
-                    if info.model_id == HUIHUI_ID:
-                        info.resident_budget = huihui_memory.ResidentBudget.from_stats(stats)
+                    await self._probe_capabilities(port, info)
                 except Exception as exc:
                     info.conflict = (
                         f"pid {cand.pid} 是 {info.model_id} 的 worker，但能力探测失败"
@@ -2120,79 +1545,82 @@ class ModelManager:
         info.operation = None
         info.operation_since = None
 
-    async def load(self, model_id: str, *, core_list: CoreList = None) -> ModelInfo:
-        """Load ``model_id``, or join the load already in flight for it.
-
-        The operation field is published *before* the worker is spawned, so a
-        console that reloads the page during the 60+ s a 35B takes sees
-        ``operation: "loading"`` with ``loaded: false`` -- the same answer for
-        every client, and the one that keeps the buttons disabled.
-
-        Concurrency rules, all observable through ``GET /api/models``:
-          * a second load of a model already loading awaits the first one
-            instead of spawning a duplicate worker;
-          * a load of a loaded model is a no-op (idempotent 200);
-          * an unload racing a load is refused with ModelBusy (HTTP 409).
-        """
+    async def load(
+        self,
+        model_id: str,
+        *,
+        core_list: CoreList = None,
+        multi_mode: str | None = None,
+        multi_devices: MultiDevices = None,
+        pp_split: str | None = None,
+        context_length: int | None = None,
+    ) -> ModelInfo:
+        """Load ``model_id``, or join the load already in flight for it."""
         info = self._models.get(model_id)
         if info is None:
+            for legacy in self.legacy_bmodels():
+                if legacy["id"] == model_id:
+                    raise RuntimeError(
+                        f"模型 {model_id} 为旧版 .bmodel 格式：{LEGACY_BMODEL_WARNING}"
+                    )
             raise KeyError(f"model {model_id!r} not found on disk")
-        requested = check_core_list(core_list, info.num_core)
+        if info.missing_shards:
+            raise RuntimeError(
+                f"模型 {model_id} 缺少分片文件：{', '.join(info.missing_shards)}"
+            )
+        stored = self.settings_for(model_id)
+        req_cores = check_core_list(core_list, info.num_core)
+        eff_cores = check_core_list(
+            req_cores if req_cores is not None
+            else (stored.core_list if stored.core_list is not None else self.core_list),
+            info.num_core,
+        )
+        eff_multi_mode = check_multi_mode(
+            multi_mode if multi_mode is not None else stored.multi_mode
+        )
+        eff_multi_devices = check_multi_devices(
+            multi_devices if multi_devices is not None else stored.multi_devices,
+            eff_multi_mode,
+        )
+        eff_pp_split = check_pp_split(
+            pp_split if pp_split is not None else stored.pp_split
+        )
+        eff_ctx = context_length if context_length is not None else stored.context_length
 
         def check_existing() -> None:
-            if requested is not None and requested != info.core_list:
+            if req_cores is not None and req_cores != info.core_list:
                 raise ModelBusy("模型已加载或正在加载，变更 core_list 前请先卸载")
+            if multi_mode is not None and eff_multi_mode != info.multi_mode:
+                raise ModelBusy("模型已加载或正在加载，变更 multi_mode 前请先卸载")
 
         if info.loaded and self.still_loaded(info):
             check_existing()
-            # Idempotent: nothing to do, no second worker. The touch is still
-            # right -- the caller asked for this model now, and "loaded already"
-            # is not a reason to unload it out from under them a minute later.
             self.touch(model_id)
             info.unloaded_reason = None
             return info
         if info.loaded:
-            # The worker behind ``loaded`` is gone. Saying "already loaded" would
-            # route requests into a dead socket, so the state is corrected first
-            # and the load carries on as a fresh one.
             self._forget(info)
         if self._sync_downloading(info):
-            # The .bmodel is still being written. A worker mapping a truncated
-            # file fails at best; at worst it hands the NPU garbage weights.
             raise ModelBusy(f"模型 {model_id} 正在下载，下载完成后才能加载")
         if info.conflict:
-            # A worker this service cannot prove it can use already owns this
-            # model. Starting a second one is the failure mode this whole path
-            # exists to prevent.
             raise ModelConflict(info.conflict)
         if info.operation == UNLOADING:
-            # Checked before taking the lock: an unload can hold it for the
-            # 120 s SIGTERM grace, and a caller should be told immediately
-            # rather than after a two-minute wait.
             raise ModelBusy(f"模型 {model_id} 正在卸载，请稍后再加载")
 
-        # Join a load already in flight instead of queueing behind it and then
-        # spawning a second worker: the joiner gets the same ModelInfo, or the
-        # same error the first caller saw.
         pending = self._loads.get(model_id)
         if pending is not None and not pending.done():
             check_existing()
             return await asyncio.shield(pending)
 
-        placement = check_core_list(requested or self.core_list, info.num_core)
-        if placement and self.backend_kind != "native":
-            raise ValueError("core_list requires the native backend")
-        info.core_list = placement
+        info.core_list = eff_cores
+        info.multi_mode = eff_multi_mode
+        info.multi_devices = eff_multi_devices
+        info.pp_split = eff_pp_split
 
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._loads[model_id] = future
-        # `shield` only protects the inner awaitable; cancelling this caller
-        # (a browser that closed the tab) must not abort a load another client
-        # is still waiting on, so the future is resolved by the try/finally.
         try:
             async with self.lock_for(model_id):
-                # Re-check under the lock: another request may have finished
-                # (or started) while we waited.
                 if info.loaded and self.still_loaded(info):
                     check_existing()
                     result = info
@@ -2203,26 +1631,28 @@ class ModelManager:
                         raise ModelConflict(info.conflict)
                     if info.operation == UNLOADING:
                         raise ModelBusy(f"模型 {model_id} 正在卸载，请稍后再加载")
-                    # 0 (the default) means no count limit: chat models are
-                    # bounded by the NPU heap itself, and the operator decides.
                     if self.max_loaded and self.loaded_heavy_count >= self.max_loaded:
                         raise ModelBusy(
                             f"已达到同时在线的大语言模型上限（{self.max_loaded} 个），"
                             "请先卸载一个再加载"
                         )
-                    info.core_list = placement
-                    result = await self._load_locked(info)
+                    info.core_list = eff_cores
+                    info.multi_mode = eff_multi_mode
+                    info.multi_devices = eff_multi_devices
+                    info.pp_split = eff_pp_split
+                    result = await self._load_locked(info, context_length=eff_ctx)
         except BaseException as exc:
             if not future.done():
                 future.set_exception(exc)
-            # Nobody may be listening (the caller itself is unwinding); the
-            # exception is retrieved below to keep asyncio quiet.
             future.exception()
             raise
         finally:
             self._loads.pop(model_id, None)
             if not info.loaded:
                 info.core_list = None
+                info.multi_mode = "none"
+                info.multi_devices = None
+                info.pp_split = None
         if not future.done():
             future.set_result(result)
         return result
@@ -2336,81 +1766,29 @@ class ModelManager:
         return None
 
     def _check_npu_admission(self, info: ModelInfo) -> None:
-        """Refuse an auxiliary model device memory cannot hold.
-
-        "Device memory" is both ion carveout heaps, NPU + VPP: bmrt allocates
-        from either (`m_neuron_heap_mask` defaults to 7, which bmlib maps to
-        heaps 0 and 1 on this chip), and it spills into VPP by itself when NPU
-        runs out -- measured on `.157`, docs/device-memory.md §2-3. So the
-        question is not "does the NPU heap have room" but "do the two heaps
-        together have room, and can each single block fit in one of them".
-
-        Chat models have no such check: their footprint is set by the bmodel's
-        context (the 128k 35B takes ~22.8 GiB once loaded) rather than its file
-        size, so a file-size pre-check would either refuse the build this
-        service exists to serve or admit one that cannot fit. A chat load that
-        runs out of memory fails in the worker and is reported as such
-        (``_npu_oom_hint``). Auxiliary models are admitted on top of whatever is
-        loaded, so the only honest guard is the device's own free memory -- a
-        reranker suddenly loaded next to a 128k 35B fails inside bmrt with an
-        opaque ``bm_alloc_gmem failed``, or worse, evicts nothing and reports a
-        bogus load. Checking here turns that into a 409 that names the numbers.
-
-        VPP is not entirely available: ``app.core.vpp_reserve`` holds a block of
-        it (256 MiB by default) for the multimedia stack, so the heap statistics
-        read here already exclude that block -- no subtraction happens in this
-        function, and what it compares against is what bmrt will actually get.
-        On a baseboard without a video pipeline the reserve is still the right
-        default: it costs VPP capacity and says so in the refusal message, while
-        under-reserving breaks a camera instead, far from the load that did it.
-
-        Skipped when no heap can be read (host tests, mock backend, a board
-        whose ion node is root-only and whose bmlib is absent): there is no
-        device to ask, and inventing a refusal would break every dev checkout.
-        """
+        """Refuse an auxiliary model device memory cannot hold."""
         if info.kind == "chat":
             return
-        if info.kind == "ocr_vl":
-            # 2.03 GiB resident, measured on `.157` (docs/device-memory.md §6).
-            # The auxiliary file-size rule below understates it: the file is
-            # 2.27 GB and the KV cache, workspace and graph scratch take the
-            # rest, so it is admitted on a measured figure rather than on a
-            # number derived from `ls`.
-            bmodel_bytes = sum(
-                (Path(info.path) / name).stat().st_size
-                for name in info.bmodel_files
-                if (Path(info.path) / name).exists())
-            resident = OCR_VL_DEVICE_BYTES
-            need = resident + AUX_DEVICE_HEADROOM
-        else:
-            # Every bmodel the worker may map, not just the first: an OCR model
-            # is four files (det + three rec tiers) and the worker loads the rec
-            # tiers lazily, so admitting it on the det file alone would
-            # understate the ask by two thirds and turn the refusal into a
-            # `bm_alloc_gmem failed` part-way through the first request.
-            bmodel_bytes = 0
-            for name in info.bmodel_files:
-                path = Path(info.path) / name
-                if path.exists():
-                    bmodel_bytes += path.stat().st_size
-            need = bmodel_bytes + AUX_DEVICE_HEADROOM
-        # The largest single block this load is known to ask for. bmrt splits a
-        # bmodel into coeff/neuron/io allocations, so the true figure is smaller
-        # than the total, but a block can never span heaps: admitting on the sum
-        # alone would allow a 3 GiB model onto a board with 1.5 GiB free in each
-        # heap, which fails at load time with the opaque bmrt error.
-        largest_block = max(bmodel_bytes, resident if info.kind == "ocr_vl" else 0)
+        weight_bytes = 0
+        for name in info.gguf_files:
+            path = Path(info.path) / name
+            if path.exists():
+                weight_bytes += path.stat().st_size
+        if info.mmproj_file:
+            mp = Path(info.path) / info.mmproj_file
+            if mp.exists():
+                weight_bytes += mp.stat().st_size
+        if weight_bytes <= 0:
+            weight_bytes = int(info.size_bytes or 0)
+        need = weight_bytes + AUX_DEVICE_HEADROOM
 
         from . import monitor
 
         device = monitor.device_memory()
         if not device["heaps"]:
             return
-        # No subtraction: the reserve is a block someone holds, so `free_bytes`
-        # here is already what bmrt can allocate (see the docstring).
         usable = {h["name"]: h["free_bytes"] for h in device["heaps"]}
         free = sum(usable.values())
-        max_block = max(usable.values(), default=0)
 
         def where() -> str:
             return "，".join(f"{name.upper()} 剩 {size / 2**30:.1f} GiB"
@@ -2419,18 +1797,10 @@ class ModelManager:
         if free < need:
             raise DeviceMemoryError(
                 f"设备内存不足：{info.model_id} 需要 "
-                + (f"{resident / 2**30:.1f} GiB（装载后常驻）"
-                   if info.kind == "ocr_vl" else
-                   f"{bmodel_bytes / 2**30:.1f} GiB（模型文件）")
-                + f" + {AUX_DEVICE_HEADROOM / 2**30:.1f} GiB（运行余量）= "
+                f"{weight_bytes / 2**30:.1f} GiB（模型文件）"
+                f" + {AUX_DEVICE_HEADROOM / 2**30:.1f} GiB（运行余量）= "
                 f"{need / 2**30:.1f} GiB，当前设备内存只剩 {free / 2**30:.1f} GiB"
                 f"（{where()}）；请先卸载其他模型再加载")
-        if info.kind != "ocr_vl" and max_block < largest_block:
-            raise DeviceMemoryError(
-                f"设备内存不足：{info.model_id} 的模型文件 {largest_block / 2**30:.1f} GiB "
-                "需要一块连续内存，而单个堆的最大空闲块只有 "
-                f"{max_block / 2**30:.1f} GiB（{where()}）；"
-                "单次分配不能跨堆，请先卸载其他模型再加载")
 
     def _check_npu_reserve(self, info: ModelInfo) -> None:
         """Refuse a load that would leave the NPU heap below the wedge floor.
@@ -2467,16 +1837,10 @@ class ModelManager:
         there is no number to subtract, and inventing a refusal would break every
         dev checkout.
         """
-        self._require_known_huihui_budget()
-        serial = self._uses_serial_budget(info) or self.serial_concurrency_in_use()
-        reserve = self._admission_reserve(serial)
+        reserve = npu_reserve_bytes()
         if reserve <= 0:
             return
-        # Only the heap named ``npu`` is the subject; a reading that lists some
-        # other heap must not be mistaken for "zero NPU free".
         free = self._npu_free_bytes()
-        if serial and free is None:
-            raise DeviceMemoryError("无法读取 NPU 堆余量，不能确认 Huihui r10.2 加载预算")
         if free is None:
             return
         # The footprint is what this load will take out of the free figure. Using
@@ -2536,36 +1900,7 @@ class ModelManager:
     # one place because the defect this replaces was a second, weaker copy of it
     # on the settings path.
 
-    def _require_known_huihui_budget(self) -> None:
-        info = self._models.get(HUIHUI_ID)
-        if info is not None and (info.conflict or (info.loaded and info.resident_budget is None)):
-            raise DeviceBudgetUnverifiable("无法确认驻留 Huihui worker 的额度，请先核对或卸载该 worker")
-
     def _committed_runtime_bytes(self) -> int:
-        """Runtime budget already spoken for by loaded growing models.
-
-        Conservative on purpose: the whole budget is subtracted, not the part the
-        model has not used yet. ``runtime_bytes`` is a per-token *estimate* -- it
-        excludes park rounding and the old-plus-new buffer peak of a growth -- so
-        crediting the "used" part back would admit an operation against memory the
-        engine may already hold. A raise that physically fits may therefore be
-        refused; docs/model-settings.md tells the operator to unload first.
-
-        **Every loaded growing model counts, the one asking included.** Its budget
-        is a promise the device reading cannot vouch for: ``free`` is what bmrt
-        reports *now*, and a model whose sessions have not grown yet still may.
-        Leaving the asker out and subtracting only the increase spends the same
-        bytes twice -- the defect the first review of this card caught, where
-        400 -> 1000 MiB was admitted against 1624 MiB free with a 1024 MiB floor
-        and would have left 624. The boundary is therefore
-        ``free - all growing budgets - delta >= reserve``, i.e. 2024 MiB free for
-        that raise, not 1624.
-
-        A load never has this problem: ``load`` calls ``_forget`` first when the
-        previous worker is gone, so the incoming model is not in this sum at all,
-        and its whole footprint is the claim instead.
-        """
-        self._require_known_huihui_budget()
         total = 0
         for m in self._models.values():
             if m.loaded and m.kind in GROWING_KINDS:
@@ -2870,8 +2205,7 @@ class ModelManager:
             # A reduction (or a no-op) never needs headroom. The worker still has
             # the last word -- it refuses a live reduction while requests run.
             return None
-        self._require_known_huihui_budget()
-        reserve = self._admission_reserve(self.serial_concurrency_in_use())
+        reserve = npu_reserve_bytes()
         if reserve <= 0:
             # The operator switched the floor off: there is nothing to protect
             # and no number to check against, which is the documented meaning of
@@ -2931,8 +2265,6 @@ class ModelManager:
         Caller holds ``info``'s lifecycle lock -- see
         ``app/api/admin_api.update_model_settings`` for the ordering.
         """
-        if self._uses_serial_budget(info) and limit_bytes < self.mem_limit_default_bytes(info):
-            raise DeviceMemoryError("Huihui r10.2 的上限不足以保留一个完整的 128k 会话与前缀缓存")
         old_limit_bytes = self.mem_limit_bytes(info)
         promise = await self.admit_limit_raise(info, limit_bytes)
         if promise is not None:
@@ -2982,10 +2314,7 @@ class ModelManager:
         return wanted
 
     def finish_applied_limit(self, info: ModelInfo, operation: BudgetPromise) -> None:
-        if info.resident_budget is not None:
-            static = info.resident_budget.static
-            info.resident_budget = huihui_memory.ResidentBudget(
-                static, max(0, operation.pending_limit_bytes - static), info.resident_budget.concurrency)
+        del info
         self.finish_operation(operation)
 
     def finish_operation(self, promise: BudgetPromise | None) -> None:
@@ -3292,97 +2621,41 @@ class ModelManager:
             f"请把该模型的内存上限调到至少 {int(static_bytes) / 2**20:.0f} MiB"
             f"（或改为默认值 {self.mem_limit_default_bytes(info) / 2**20:.0f} MiB）")
 
-    async def _load_locked(self, info: ModelInfo) -> ModelInfo:
-        """Spawn the worker and wait until it is *fully* initialised.
-
-        "Loaded" is published at one instant and only after every prerequisite
-        is proven: process spawned, readiness handshake answered, capability
-        probe (stats + health with this model's id) returned, and -- since
-        MYS-2805 -- the worker reconfigured and confirmed against the static
-        footprint the load was measured at. Until then the model reads
-        ``operation: "loading", loaded: false``, and the inference routes refuse
-        it with 409 rather than dispatching into a worker that is still mapping
-        weights (MYS-2496).
-
-        Caller holds the lock.
-        """
+    async def _load_locked(self, info: ModelInfo, *, context_length: int | None = None) -> ModelInfo:
+        """Spawn the worker and wait until it is fully initialised. Caller holds the lock."""
         model_id = info.model_id
-        if (
-            model_id in (HUIHUI_ID, QWEN4_128K_ID, HUIHUI_QWEN4_128K_ID, QWEN35_9B_128K_ID, QWEN35_4B_128K_ID, QWEN38_27B_128K_ID, MINICPMV47_128K_ID)
-            or (model_id == QWEN36_128K_ID and info.qwen36_volume)
-        ):
-            if self.check_catalog_bundle is None:
-                missing, invalid = missing_required(model_id, Path(info.path)), []
+        from .downloader import REQUIRED_FILES
+
+        entry = catalog_entry(model_id)
+        if entry is not None and model_id in REQUIRED_FILES:
+            if self.check_catalog_bundle is not None:
+                missing, invalid = await asyncio.to_thread(
+                    self.check_catalog_bundle, entry, Path(info.path))
             else:
-                entry = catalog_entry(model_id)
-                if entry is not None:
-                    missing, invalid = await asyncio.to_thread(
-                        self.check_catalog_bundle, entry, Path(info.path))
-                else:
-                    missing, invalid = missing_required(model_id, Path(info.path)), []
+                missing, invalid = missing_required(model_id, Path(info.path)), []
             if missing or invalid:
                 raise RuntimeError(f"模型文件缺失或校验失败：{', '.join(missing + invalid)}")
-        if model_id == HUIHUI_ID and self.backend_kind == "native":
-            await asyncio.to_thread(self._huihui_memory.verify, self, info)
-        if self.backend_kind == "native":
+        if self.backend_kind == "gguf":
             avail = mem_available_bytes()
             host_need = MIN_FREE_FOR_WORKER
-            from .mem_limit import external_memory_plan
-            plan = None
-            if info.bmodel_files:
-                plan = external_memory_plan(info, Path(info.path) / info.bmodel_files[0], avail)
-            if plan:
-                host_need += plan["host_bytes"]
-                logger.info("External weights admission %s: mode=%s host=%.1f MiB extra ION=%.1f MiB",
-                            model_id, plan["mode"], plan["host_bytes"] / 2**20, plan["ion_extra_bytes"] / 2**20)
             if avail is not None and avail < host_need:
-                extra_msg = ""
-                if info.qwen4_volume and plan and plan["host_bytes"] > 0:
-                    extra_msg = (
-                        f"（含 CPU PLE/Embedding 权重 {plan['host_bytes'] >> 20} MB，"
-                        "或设置 CV_Q4F_PLE_MEM=ion 改走 ION 映射）"
-                    )
                 raise SystemMemoryError(
                     f"系统可用内存仅 {avail >> 20} MB，加载模型需要至少 "
-                    f"{host_need >> 20} MB{extra_msg}；"
+                    f"{host_need >> 20} MB；"
                     "请先停止占用内存的 agent（如 OpenClaw）")
-        # Before anything else: a limit below the model's own static footprint
-        # can never be satisfied, and discovering that after a 60 s spawn would
-        # waste the load and report a worse error (bm_alloc_gmem failed).
         self._check_mem_limit(info)
         self._check_npu_admission(info)
-        # The device-budget admission: check, then *register the claim in the same
-        # critical section* (MYS-2795). Registering is what makes the tens of
-        # seconds between here and a ready worker visible to every other
-        # admission -- a raise or a second load that arrives mid-spawn would
-        # otherwise be admitted against memory this load is about to take. The
-        # lock is released before anything is spawned, so two different models
-        # still load in parallel.
-        #
-        # **Every** kind that has an NPU footprint registers one, auxiliary
-        # included. "An auxiliary engine does not grow after it loads" is true and
-        # irrelevant: it still needs its whole footprint *during* the load, so two
-        # concurrent embedding loads admitted against the same free figure
-        # oversell by one of them (the first review's second finding: 1536 MiB
-        # free, two 512 MiB loads, both admitted, 512 MiB left against a 1024 MiB
-        # floor). The amount differs by kind and comes from the same place the
-        # check does -- see ``_declared_claim_bytes``.
         promise: BudgetPromise | None = None
         async with self._budget_lock:
-            # Last, so a model that plainly does not fit gets the more specific
-            # message. This one is about the chip surviving, not about this model.
             self._check_npu_reserve(info)
             if npu_reserve_bytes() > 0:
                 promise = self._take_budget_promise(
                     "load", model_id, self._declared_claim_bytes(info))
 
         try:
-            loaded = await self._spawn_and_await(info, promise=promise)
+            loaded = await self._spawn_and_await(
+                info, promise=promise, context_length=context_length)
         finally:
-            # Every failure path -- refused spawn, never-ready worker, cancellation
-            # from a shutting-down service, a timeout -- lands here. A success
-            # releases it too, because by then ``loaded`` and the recorded static
-            # footprint carry the commitment (see ``_spawn_and_await``).
             self.release_budget_promise(promise)
         return loaded
 
@@ -3460,11 +2733,6 @@ class ModelManager:
             return 0
         limit_bytes = self.mem_limit_bytes(info)
         if limit_bytes <= 0:
-            if info.model_id == HUIHUI_ID:
-                raise DeviceBudgetUnverifiable("无法确认 Huihui worker 的运行时额度")
-            # No limit in force (only reachable from a hand-edited state file):
-            # the worker keeps the device-derived budget it started with, which is
-            # what ``mem_limit_bytes`` reports as "no ceiling" anyway.
             return 0
         # The worker receives whole MiB, so the budget it can enforce is derived
         # from the MiB value. Comparing against the unrounded limit would report a
@@ -3564,7 +2832,8 @@ class ModelManager:
                 await client.close()
 
     async def _spawn_and_await(self, info: ModelInfo,
-                               *, promise: BudgetPromise | None) -> ModelInfo:
+                               *, promise: BudgetPromise | None,
+                               context_length: int | None = None) -> ModelInfo:
         """The long half of a load: spawn, handshake, probe, synchronise, publish.
 
         Split out of ``_load_locked`` so the admission (check + promise, under the
@@ -3609,7 +2878,6 @@ class ModelManager:
             "--cache-entries", str(self.cache_entries),
             "--cache-ttl-min", str(self.cache_ttl_min),
             "--max-queue", str(self.max_queue),
-            "--exact-tail", str(self.exact_tail),
             "--decode-delay-ms", str(self.decode_delay_ms),
         ]
         # The per-model memory ceiling, when one is in force (MYS-2675). Sent as
@@ -3627,10 +2895,9 @@ class ModelManager:
         if limit_mb > 0:
             cmd += ["--mem-limit-mb", str(limit_mb),
                     "--mem-static-bytes", str(self.static_bytes(info))]
-        if self.context_length_override:
-            cmd += ["--context-length", str(self.context_length_override)]
-        if self.backend_kind == "native" and self.native_lib:
-            cmd += ["--native-lib", str(self.native_lib)]
+        eff_ctx = context_length or self.context_length_override
+        if eff_ctx:
+            cmd += ["--context-length", str(eff_ctx)]
 
         # Monotonic: the board's clock can be stepped by minutes mid-load (NTP
         # after an RTC-less boot), which made a 70 s load report 434 s.
@@ -3740,8 +3007,6 @@ class ModelManager:
             # Everything is proven. Publish `loaded` and hand the client over in
             # one event-loop step: from this statement on a request may use the
             # model, so the RPC client must already exist.
-            if model_id == HUIHUI_ID:
-                info.resident_budget = huihui_memory.ResidentBudget(final_static, runtime, spawn_concurrency)
             info.loaded = True
             info.loaded_at = time.time()
             info.load_seconds = round(time.monotonic() - t0, 1)
@@ -4056,9 +3321,11 @@ class ModelManager:
         self.clear_load_claims(info.model_id)
         self._procs.pop(info.model_id, None)
         self._workers.pop(info.model_id, None)
-        info.resident_budget = None
         info.loaded = False
         info.core_list = None
+        info.multi_mode = "none"
+        info.multi_devices = None
+        info.pp_split = None
         info.adopted = False
         info.pid = None
         info.port = None

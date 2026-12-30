@@ -107,8 +107,7 @@ class StreamDone:
 
 #: RPC ops that are inference work (as opposed to health/stats/configure
 #: control traffic): they mark the model as in use for the idle sweep.
-_WORK_OPS = frozenset({"embed", "rerank", "ocr", "transcribe",
-                       "detect_page", "ocr_page", "decisions"})
+_WORK_OPS = frozenset({"embed", "rerank", "ocr", "transcribe"})
 
 
 class WorkerClient:
@@ -125,6 +124,8 @@ class WorkerClient:
     object would otherwise silently open a **new** connection right after the
     close, putting that handler back and turning a 0.6 s unload into a kill.
     """
+
+    supports_structured_chat = True
 
     def __init__(self, port: int) -> None:
         self.port = port
@@ -468,16 +469,36 @@ class WorkerClient:
         return reply
 
     async def generate(
-        self, req_id: str, prompt: str | list, params: dict, images: list[str] | None = None
+        self,
+        req_id: str,
+        prompt: str | list,
+        params: dict,
+        images: list[str] | None = None,
+        *,
+        messages: list[dict] | None = None,
+        tools: list[dict] | None = None,
+        tool_choice=None,
+        enable_thinking: bool = False,
     ) -> AsyncIterator[dict]:
         """Yield ``meta``/``delta``/``done`` events for one request."""
         q: asyncio.Queue = asyncio.Queue()
         self._queues[req_id] = q
+        payload: dict = {
+            "op": "generate",
+            "req_id": req_id,
+            "prompt": prompt,
+            "params": params,
+            "images": images or [],
+            "enable_thinking": enable_thinking,
+        }
+        if messages is not None:
+            payload["messages"] = messages
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
         try:
-            await self._send({
-                "op": "generate", "req_id": req_id, "prompt": prompt,
-                "params": params, "images": images or [],
-            })
+            await self._send(payload)
             while True:
                 msg = await q.get()
                 if isinstance(msg, _ConnectionLost):

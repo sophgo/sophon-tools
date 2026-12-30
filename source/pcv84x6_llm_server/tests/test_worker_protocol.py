@@ -439,7 +439,7 @@ async def test_a_transcribe_stream_refusal_before_meta_is_one_error_frame():
         kind = "asr"
 
         async def iter_transcribe(self, audio, **kwargs):
-            from app.engine.aux_backend import AuxRequestError
+            from app.engine.common import AuxRequestError
             raise AuxRequestError("音频时长 1801.0 秒超过上限 30 分钟")
             yield  # pragma: no cover
 

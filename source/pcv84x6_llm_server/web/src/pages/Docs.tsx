@@ -97,9 +97,9 @@ export default function Docs() {
           <h2 id="start">快速开始</h2>
           <ol>
             <li>
-              把模型放进数据目录的 <code>models/&lt;模型名&gt;/</code>
-              （默认 <code>/data/cv84x6_llm_server/models/</code>），目录里要有
-              <code>*.bmodel</code> 和 <code>config/</code>；也可以在「模型」页一键从 dfss 下载。
+              把 GGUF 模型放进数据目录的 <code>models/&lt;模型名&gt;/</code>
+              （默认 <code>/data/cv84x6_llm_server/models/</code>），目录里放
+              <code>*.gguf</code>（单文件或分片 + 可选 <code>mmproj</code>，或 Whisper <code>*.bin</code>）即可自动识别，无需额外 <code>config/</code>；也可以在「模型」页一键从官方 DFSS GGUF 目录下载并校验 SHA-256。
             </li>
             <li>在「模型」页点<b>加载</b>。20 GB 级模型首次加载约 66 秒，期间请求会排队。</li>
             <li>在「API Key」页创建密钥（明文只显示一次），或者直接用「对话测试」页。</li>
@@ -174,8 +174,8 @@ export OPENAI_API_KEY="sk-…"`}</pre>
           </p>
           <ul>
             <li>
-              <b>类型由 bmodel 文件名决定</b>，不是配置项。把模型发到不匹配的接口返回 <b>400</b>，
-              并写明应该调哪个接口；未加载、加载中返回 <b>409</b>；模型不存在返回 404。
+              <b>类型由 GGUF 头部元数据与目录目录自动识别</b>，无需额外配置文件。把模型发到不匹配的接口返回 <b>400</b>，
+              并写明应该调哪个接口；未加载、加载中返回 <b>409</b>；模型不存在返回 404。旧版 <code>.bmodel</code> 目录会被只读保留并提示，绝不自动删除。
             </li>
             <li>
               <b>内存准入</b>：同时在线的模型数量不设上限，由 NPU 内存决定。辅助模型按 NPU 实测剩余内存准入，
@@ -203,14 +203,13 @@ export OPENAI_API_KEY="sk-…"`}</pre>
               <tr><td>Reranker</td><td>BGE-Reranker-v2-M3</td><td className="mono">/v1/rerank</td><td className="num">1.1 GiB</td><td className="num">1.1 GiB</td><td>每对（查询 + 文档）2048 token</td></tr>
               <tr><td>语音识别</td><td>Qwen3-ASR-0.6B</td><td className="mono">/v1/audio/transcriptions</td><td className="num">1.5 GiB</td><td className="num">1.6 GiB</td><td>50 MB、30 分钟</td></tr>
               <tr><td>语音识别</td><td>Qwen3-ASR-1.7B</td><td className="mono">/v1/audio/transcriptions</td><td className="num">3.8 GiB</td><td className="num">4.0 GiB</td><td>50 MB、30 分钟</td></tr>
-              <tr><td>OCR</td><td>PP-OCRv6 medium（检测 + 识别，4 个文件）</td><td className="mono">/v1/ocr</td><td className="num">213 MiB</td><td className="num">154–230 MiB</td><td>20 MiB 图片</td></tr>
-              <tr><td>OCR</td><td>PaddleOCR-VL-1.5</td><td className="mono">/v1/chat/completions</td><td className="num">2.1 GiB</td><td className="num">2.0 GiB</td><td>单张图，上下文 2048 token</td></tr>
+              <tr><td>OCR</td><td>PaddleOCR-VL / Qwen3.5-VL（VLM GGUF 统一视觉管线）</td><td className="mono">/v1/ocr</td><td className="num">按所选 VLM</td><td className="num">按所选 VLM</td><td>20 MiB 图片，支持逐行/版面/表格/公式</td></tr>
             </tbody>
           </table>
           </div>
           <p className="lead">
-            「NPU 实测」是在 CV84X6（23.75 GiB NPU 内存）上加载后 <code>bm-smi</code> 读到的占用，
-            卸载后回到 0。PP-OCR 的三档识别网络按需映射，所以有一个范围。
+            「NPU 实测」是在 CV84X6 上加载后 <code>bm-smi</code> 读到的 ION 占用，
+            卸载模型后 ION 归 0。OCR 由 VLM GGUF（如 PaddleOCR-VL / Qwen3.5-VL）统一提供文档/版面/表格/公式识别。
           </p>
 
           <h3>Embedding：POST /v1/embeddings</h3>
@@ -287,56 +286,39 @@ export OPENAI_API_KEY="sk-…"`}</pre>
 
           <h3>OCR：POST /v1/ocr</h3>
           <p>
-            OpenAI 没有 OCR 接口，这是本服务自有的格式。请求体可以是 JSON
-            （<code>{'{"model", "image"}'}</code>，<code>image</code> 为 <code>data:image/png;base64,…</code>
-            或纯 base64），也可以是 multipart 上传（<code>file</code> + <code>model</code>）。
-            <code>return_boxes: false</code> 时不返回检测框。
+            OpenAI 没有 OCR 接口，这是本服务自有的格式，底层由 VLM GGUF（如 <code>PaddleOCR-VL</code> / <code>Qwen3.5-VL</code>）
+            通过统一视觉管线提供文档、版面、表格与公式识别。请求体可以是 JSON
+            （<code>{'{"model", "image", "mode"}'}</code>，<code>image</code> 为 <code>data:image/png;base64,…</code>
+            或纯 base64），也可以是 multipart 上传（<code>file</code> + <code>model</code> + 可选 <code>mode</code>）。
+            <code>mode</code> 支持 <code>lines</code> / <code>layout</code> / <code>vl</code> / <code>table</code> / <code>formula</code>。
           </p>
           <pre className="code">{`curl ${base}/v1/ocr \\
   -H "Authorization: Bearer $CV84X6_KEY" \\
-  -F file=@page.png -F model=ppocrv6-medium
+  -F file=@page.png -F model=PaddleOCR-VL-1.8 -F mode=layout
 
-{"id": "ocr-…", "model": "ppocrv6-medium",
+{"id": "ocr-…", "model": "PaddleOCR-VL-1.8", "mode": "layout",
  "text": "系统状态 System Status\\nCPU 使用率\\n23%\\n…",
- "lines": [{"text": "系统状态 System Status", "score": 0.998,
-            "box": [[24, 18], [402, 18], [402, 56], [24, 56]]}, …],
- "usage": {"det_ms": 41.2, "rec_ms": 88.5, "lines": 11}}`}</pre>
+ "lines": [{"text": "系统状态 System Status", "score": 0.99}, …],
+ "usage": {"det_ms": 0.0, "rec_ms": 142.5, "lines": 11}}`}</pre>
           <ul>
-            <li><code>box</code> 是原图像素坐标的四个点，顺序为左上、右上、右下、左下。</li>
             <li>图片 ≤ 20 MiB。默认不拉取 http(s) 图片 URL（设备离线），需要时设置 <code>CV84X6_OCR_ALLOW_REMOTE=1</code>。</li>
-            <li>
-              <b>已知限制</b>：<b>不支持竖排文字</b>（检测与识别网络都按横排训练）；两栏正文的行会交错，
-              需要分栏时先裁图。表格、公式请用 PaddleOCR-VL。
-            </li>
+            <li><code>layout</code> / <code>vl</code> / <code>table</code> / <code>formula</code> 模式直接由 VLM GGUF 输出结构化 Markdown 与 LaTeX，支持多栏版面、复杂表格与数学公式。</li>
           </ul>
 
-          <h3>PaddleOCR-VL：视觉对话</h3>
+          <h3>VLM 视觉对话与文档理解</h3>
           <p>
-            PaddleOCR-VL-1.5 是一个视觉语言模型，按 OpenAI 视觉格式调用
-            <code>/v1/chat/completions</code>：<code>content</code> 里放<b>一张</b>图片和一条任务指令，
-            没有图或多于一张图返回 400。官方的任务指令有四种：
-            <code>OCR:</code>（文字）、<code>Table Recognition:</code>（表格）、
-            <code>Formula Recognition:</code>（公式）、<code>Chart Recognition:</code>（图表）。
-            调用方式与官方 PaddleOCR-VL 的 vLLM 服务相同，PaddleOCR 官方客户端
-            （<code>vl_rec_backend="vllm-server"</code>）可以直接把本机 <code>/v1</code> 当作识别服务。
+            任意多模态 VLM GGUF 模型（如 <code>Qwen3.5-4B</code>、<code>Qwen3.6-35B-A3B</code>、<code>MiniCPM-V-4.7</code>、<code>PaddleOCR-VL</code>）
+            既可直接走 OpenAI 视觉格式 <code>/v1/chat/completions</code>，也可直接作为 <code>/v1/ocr</code> 引擎提供结构化文档识别。
           </p>
           <pre className="code">{`curl ${base}/v1/chat/completions \\
   -H "Authorization: Bearer $CV84X6_KEY" -H "Content-Type: application/json" \\
-  -d '{"model": "paddleocr-vl-1.5", "stream": true, "max_tokens": 1024,
+  -d '{"model": "Qwen3.5-4B", "stream": true, "max_tokens": 1024,
        "messages": [{"role": "user", "content": [
          {"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}},
-         {"type": "text", "text": "Table Recognition:"}]}]}'`}</pre>
+         {"type": "text", "text": "请识别图中表格并输出为 Markdown。"}]}]}'`}</pre>
           <ul>
-            <li>
-              表格以 <b>OTSL</b> 输出：<code>&lt;fcel&gt;</code> 有内容的单元格、<code>&lt;ecel&gt;</code> 空单元格、
-              <code>&lt;lcel&gt;</code> / <code>&lt;ucel&gt;</code> / <code>&lt;xcel&gt;</code> 与左侧 / 上方 / 左上合并、
-              <code>&lt;nl&gt;</code> 换行。转成 HTML 的规则与 PaddleX 的 <code>convert_otsl_to_html</code> 相同，
-              控制台「对话测试」里显示的表格和「复制 HTML」用的就是这套规则。
-            </li>
-            <li>
-              图片统一缩放到 784×784 后识别，适合单个区域（一段文字、一张表格、一个公式）；整页文档请先裁剪。
-              输出受 2048 token 上下文约束，<code>max_tokens</code> 与 <code>max_completion_tokens</code> 都支持。
-            </li>
+            <li>支持流式输出、真实采样参数（<code>temperature</code> / <code>top_p</code> / <code>top_k</code> / <code>repetition_penalty</code> / <code>seed</code>）以及 <code>max_tokens</code> / <code>max_completion_tokens</code>。</li>
+            <li>视觉投影文件（<code>mmproj-*.gguf</code>）与主权重放在同一模型目录即可自动配对加载。</li>
             <li>
               解码是贪心的，<code>temperature</code>、<code>top_p</code> 不报错也不生效；不支持 <code>tools</code>。
               同一时间只处理一个请求，其余排队。它不会出现在 agent 和知识库的模型选择里。
@@ -355,10 +337,9 @@ export OPENAI_API_KEY="sk-…"`}</pre>
               接口为 <code>/api/apps/kb/*</code>（仅控制台登录后可用）。
             </li>
             <li>
-              <b>按已加载的模型降级</b>：64 GB 的设备（NPU 30 GiB）可以同时加载 35B、Embedding、Reranker 和 PP-OCR，
-              完整演示「混合检索 + 生成回答」。32 GB 的设备上 35B 加载后 NPU 只剩约 1 GiB，放不下 Embedding（1.4 GiB）和
-              Reranker（1.1 GiB），演示分两步：先加载 Embedding + Reranker + PP-OCR 建库并演示完整检索；
-              再卸载这两个模型、加载 35B，用关键词检索 + 生成回答。没加载的模型对应的步骤显示「已跳过」和原因。
+              <b>按已加载的模型降级</b>：64 GB 的设备（NPU 30 GiB）可以同时加载 35B、Embedding、Reranker 和 VLM OCR，
+              完整演示「混合检索 + 生成回答」。32 GB 的设备上 35B 加载后 NPU 余量有限，演示可分两步：先加载 Embedding + Reranker + VLM OCR 建库并演示完整检索；
+              再卸载辅助模型、加载 35B，用关键词检索 + 生成回答。没加载的模型对应的步骤显示「已跳过」和原因。
               建库（写向量）必须有 Embedding 模型。
             </li>
             <li>
@@ -366,7 +347,7 @@ export OPENAI_API_KEY="sk-…"`}</pre>
               可导出 TXT / SRT。浏览器只在 HTTPS 或 localhost 下允许使用麦克风，局域网 HTTP 访问时只能上传文件。
             </li>
             <li>
-              <b>文档识别</b>：一次选多张图片，按顺序用 PP-OCR 识别，图上标出每一行的位置，结果可以复制或保存为 TXT。
+              <b>文档识别</b>：一次选多张图片，按顺序通过 VLM GGUF 视觉管线识别（支持逐行、版面、表格与公式），结果可以复制或保存为 TXT / Markdown。
               PDF 请在知识库页上传。
             </li>
           </ul>
@@ -400,7 +381,7 @@ export OPENAI_API_KEY="sk-…"`}</pre>
               以及 <code>server.env</code> 中 <code>CV84X6_MCP_PATHS</code> 列出的目录；单个文件 ≤ 50 MB。
             </li>
             <li>
-              <b>前提</b>：检索需要 Embedding 模型（加载了 Reranker 时精排），OCR 需要 PP-OCR，转写需要 Qwen3-ASR。
+              <b>前提</b>：检索需要 Embedding 模型（加载了 Reranker 时精排），OCR 需要 OCR 或 VLM（GGUF）模型，转写需要 Qwen3-ASR 或 Whisper 模型。
               对应模型没有加载时，工具会返回明确的提示。
             </li>
           </ul>
@@ -442,40 +423,18 @@ curl -H "Authorization: Bearer $CV84X6_ADMIN_KEY" ${base}/api/models
 curl -X POST -H "Authorization: Bearer $CV84X6_ADMIN_KEY" ${base}/api/models/qwen3-embedding-0.6b/load`}</pre>
 
           <h2 id="models">模型与缓存</h2>
-          <h3>上下文</h3>
+          <h3>上下文与运行参数</h3>
           <p>
-            上下文由 bmodel 决定，超出直接返回 400，不会静默截断。<b>图片占用的 token 也计入</b>。
-          </p>
-          <div className="table-wrap">
-          <table>
-            <thead><tr><th>版本</th><th>上下文</th><th>加载后 NPU 占用</th><th>适合</th></tr></thead>
-            <tbody>
-              <tr>
-                <td>长上下文 128k（<code>seq131072</code>）</td>
-                <td className="num">131072</td>
-                <td className="num">约 22.8 / 23.75 GB</td>
-                <td>单次处理很长的文档</td>
-              </tr>
-              <tr>
-                <td>长上下文 32k（<code>seq32768</code>）</td>
-                <td className="num">32768</td>
-                <td className="num">约 20.4 GB</td>
-                <td>多人同时用、反复追问同一份长文档</td>
-              </tr>
-            </tbody>
-          </table>
-          </div>
-          <p>
-            「模型」页的一键下载只提供 Qwen3.6-35B-A3B 128k（mask128 优化版：长 prompt 冷启动预填充
-            快 24–55%，输出与旧版逐 token 一致）。32k 或 Qwen3.5 的 bmodel 自己放进 <code>models/</code>
-            仍可加载使用。
-            2k 上下文的 <code>seq2048</code> demo 版不在下载列表里：它放不下本服务面向的 prompt，
-            也不是另一种权重。自己放进 <code>models/</code> 的 <code>seq2048</code> 模型仍会被扫描、
-            加载并提供接口，只是不支持前缀缓存。
+            默认上下文长度从 GGUF 元数据与目录配置自动读取，也可在「模型 → 设置」中按单模型覆盖
+            （下发为 <code>llama-server -c &lt;context_length&gt;</code>）。超出模型上下文会直接返回错误，不会静默截断。<b>图片与音频占用的 token 也计入</b>。
           </p>
           <p>
-            128k 是 NPU 内存放得下的最长档，256k 放不下。剩下的内存要分给停放的会话和前缀缓存，
-            所以 32k 版比 128k 版宽裕（约 3 GB 对约 1 GB），长文档反复提问用 32k 更稳。
+            「模型」页的官方 DFSS GGUF 目录覆盖全量实硅验证模型，支持一键下载与 SHA-256 校验；
+            也可以直接将任意标准 <code>.gguf</code>（单文件、分片 <code>-00001-of-00002.gguf</code> 以及可选 <code>mmproj-*.gguf</code>）
+            或 Whisper 权重放入 <code>models/&lt;模型名&gt;/</code> 目录，点击「重新扫描目录」即可免编译自动发现加载，无需手工准备 tokenizer 或 config 目录。
+          </p>
+          <p>
+            单模型支持在「模型 → 设置」中独立配置 <code>1/2/4-core</code> 物理核组（<code>CV84X6_CORE_LIST</code>）以及多芯设备的 <code>TP</code> / <code>PP</code> 并行模式。
           </p>
 
           <h3>前缀缓存</h3>
@@ -722,36 +681,17 @@ print(client.chat.completions.create(
           </p>
           <ul>
             <li>
-              <b>采样参数不生效</b>。bmodel 的 <code>lm_head</code> 内置 argmax，只输出一个 token id，
-              图里没有可采样的概率分布。因此 <code>temperature</code> / <code>top_p</code> /
-              <code>top_k</code> 都<b>不起作用</b>，同一输入永远得到同一输出。请求里带这些字段不报错，只是被忽略。
+              <b>真实采样（v1.0.0 已解锁）</b>。基于 <code>llama.cpp + libggml-cv84x6.so</code>，
+              <code>temperature</code> / <code>top_p</code> / <code>top_k</code> / <code>repetition_penalty</code> / <code>seed</code> 全部原生生效；
+              设为 <code>temperature=0</code> 可获得确定性贪心输出。
             </li>
             <li>
-              <b>并发是会话级，不是批推理</b>。计算图没有 batch 维，做不到把多个请求合成一个 batch。
-              并发带来的是「大家同时出字」，<b>不是总吞吐翻倍</b>：3 路并发合计约 18 token/s。
-              每模型并发路数可在「设置」页调整，硬上限 3；多出的请求排队（默认最多 16 个），
-              队列满返回 <b>429</b>（带 <code>Retry-After</code>）。
+              <b>原生连续合批与前缀缓存</b>。由 <code>llama-server</code> 原生 <code>--cont-batching</code> 与统一 KV 缓存管理，
+              多路并发与前缀复用直接在 NPU 上加速。
             </li>
             <li>
-              <b>每个请求按「prompt + max_tokens」预留 KV</b>（每 token 20 KB）。加起来放不下时，
-              后到的请求在队列里等前面的结束，不报错。128k 版上两个 17.7k token 的请求可以同时跑，
-              第三、四个排队。
-            </li>
-            <li>
-              <b>长 prompt 首字慢</b>。冷启动 prefill：2k token 约 10 秒、8k 约 45 秒、16k 约 100 秒、
-              30k 约 4.5 分钟、62k 约 13 分钟、127k 约 46 分钟。重复出现的前缀交给缓存，这是长文档场景能用的关键。
-            </li>
-            <li>
-              <b>速度</b>。35B-A3B 32k 上，短上下文 decode 约 24–30 token/s，130k 处约 14 token/s。
-              页面上显示的是实测值，不是估算值。
-            </li>
-            <li>
-              <b>预填充精度</b>。CV84X6 上多 token 预填充图里的路由专家（MoE）有数值误差：第 0 层与参考实现的
-              余弦相似度只有 0.75，解码图是 0.9999，厂商官方 bmodel 一样。长 prompt 误差会累积，
-              个别情况下改变回答。对策：2048 token 以上的 prompt，最后 64 个 token 改走解码图精确计算；
-              更短的 prompt 最后 16 个 token 精确计算。否则长度刚过 64 整数倍的短问题偶尔会只写思考、不给答案
-              （实测 40 条中 5 条，加精确尾部后修复）。可在「设置」页「prompt 精确尾部」调整，每 token 约 40 ms，0 = 关闭。
-              证据与复现见仓库 <code>tools/precision/README.md</code>；根治需要厂商修算子。
+              <b>1/2/4 核组与多芯并行</b>。可在「模型 → 设置」按模型绑定物理核组（<code>CV84X6_CORE_LIST</code>），
+              多芯平台支持张量并行（TP=2/4）与流水线并行（PP=2/4）。
             </li>
             <li>
               <b>NPU 故障</b>。TPU 卡死（驱动等待 120 秒超时）后，该模型的后续请求立即报错
@@ -848,7 +788,7 @@ sudo apt purge cv84x6-llm-server`}</pre>
             <tbody>
               <tr>
                 <td className="mono">/opt/sophgo/cv84x6_llm_server/</td>
-                <td>只有程序：<code>app/ lib/ vendor/ web/ tools/ model-config/ scripts/ VERSION</code></td>
+                <td>只有程序：<code>app/ runtime/ vendor/ web/ deploy/ scripts/ VERSION</code></td>
                 <td>整体替换</td>
               </tr>
               <tr>

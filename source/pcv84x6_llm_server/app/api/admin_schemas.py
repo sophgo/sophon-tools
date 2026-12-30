@@ -134,6 +134,16 @@ class ModelSettingsView(BaseModel):
         default=None, description="是否按需自动加载；null = 跟随全局设置")
     mem_limit_mb: int | None = Field(
         default=None, description="该模型的内存上限（MiB）；null = 用推算的默认值")
+    core_list: list[int] | None = Field(
+        default=None, description="物理核绑定（1/2/4 核组，如 [0,1]）；null = 默认 4 核")
+    multi_mode: str | None = Field(
+        default=None, description="多芯模式：none / tp / pp；null = 单芯")
+    multi_devices: list[int] | None = Field(
+        default=None, description="多芯设备 ID 列表（如 [0,1] 或 [0,1,2,3]）")
+    pp_split: str | None = Field(
+        default=None, description="PP 分层比例（如 '50,50'）")
+    context_length: int | None = Field(
+        default=None, description="上下文长度覆盖（token）；null = 使用 GGUF 默认值")
 
 
 class ModelEffective(BaseModel):
@@ -145,29 +155,65 @@ class ModelEffective(BaseModel):
     auto_load: bool = Field(description="当前生效的按需自动加载开关", examples=[False])
     mem_limit_bytes: int = Field(description="当前生效的内存上限（字节）",
                                  examples=[3221225472])
+    core_list: list[int] | None = Field(default=None, description="当前生效的物理核组")
+    multi_mode: str = Field(default="none", description="当前生效的多芯模式")
+    multi_devices: list[int] | None = Field(default=None, description="当前生效的多芯设备列表")
+    pp_split: str | None = Field(default=None, description="当前生效的 PP 分层比例")
+    context_length: int | None = Field(default=None, description="当前生效的上下文长度")
+
+
+class LegacyBModelOut(BaseModel):
+    """Read-only warning entry for a legacy ``.bmodel`` directory (never auto-deleted)."""
+
+    model_config = _DOC
+    id: str = Field(description="旧模型目录名")
+    path: str = Field(description="目录路径")
+    size_bytes: int = Field(description="目录总大小（字节）")
+    bmodel_files: list[str] = Field(description="遗留的 .bmodel 文件列表")
+    message: str = Field(description="只读迁移提示")
+
+
+class ReservedPluginOut(BaseModel):
+    """A reserved runtime plugin slot for upcoming modalities."""
+
+    model_config = _DOC
+    name: str = Field(description="插件名（如 audio.cpp / stable-diffusion.cpp）")
+    kind: str = Field(description="模态名（如 tts / image）")
+    endpoint: str = Field(description="预留 OpenAI 端点")
+    status: str = Field(description="状态（reserved）")
+    description: str = Field(description="说明")
 
 
 class ModelOut(BaseModel):
-    """One model on disk, with its live state and its memory accounting."""
+    """One GGUF/Whisper model on disk, with its live state and its memory accounting."""
 
     model_config = _DOC
-    id: str = Field(description="模型 id，即 models/ 下的目录名", examples=["qwen3.6-35b-a3b-128k"])
+    id: str = Field(description="模型 id，即 models/ 下的目录名", examples=["qwen3.5-9b-q4_k_m"])
     display_name: str = Field(description="给人看的名字")
     path: str = Field(description="模型目录的绝对路径")
-    kind: Literal["chat", "embedding", "rerank", "asr", "ocr", "ocr_vl"] = Field(
+    kind: Literal["chat", "embedding", "rerank", "asr", "ocr"] = Field(
         description="模型类型，决定它能服务哪个接口", examples=["chat"])
     size_bytes: int = Field(description="目录总大小（字节）")
-    bmodel_files: list[str] = Field(description="目录里的 .bmodel 文件")
-    has_config: bool = Field(description="目录里是否有 tokenizer/processor 配置")
-    context_length: int = Field(description="上下文长度（token）", examples=[131072])
+    gguf_files: list[str] = Field(description="目录里的 .gguf / .bin 权重文件")
+    mmproj_file: str | None = Field(default=None, description="视觉/音频多模态投影器 GGUF 文件")
+    architecture: str = Field(default="", description="GGUF 模型架构名")
+    quant: str = Field(default="", description="量化类型（如 Q4_K_M / Q8_0 / BF16）")
+    runtime_plugin: str = Field(default="llama_server", description="监督器运行的后端引擎插件")
+    missing_shards: list[str] = Field(default_factory=list, description="缺失的分片文件列表")
+    has_config: bool = Field(description="权重分片是否完整可加载")
+    context_length: int | None = Field(default=None, description="上下文长度（token）", examples=[32768])
     supports_vision: bool = Field(description="是否接受图片输入")
-    hidden_size: int = Field(description="hidden size，用于推算 embedding 维度")
+    supports_audio: bool = Field(default=False, description="是否接受音频输入")
+    hidden_size: int | None = Field(default=None, description="hidden size，用于推算 embedding 维度")
     supports_sampling: bool = Field(
-        description="bmodel 的 lm_head 是否支持采样；false 表示只能返回 argmax")
+        description="是否支持真实采样参数（temperature/top_p/top_k）；GGUF 架构默认 true")
     num_core: Literal[1, 2, 4] | None = Field(
-        default=None, description="BModel 的逻辑核数，清单未声明且无法推断时为 null")
+        default=None, description="核数提示（可选）")
     core_list: list[int] | None = Field(
-        default=None, description="当前 worker 请求绑定的物理核，未指定时为 null", examples=[[2, 3]])
+        default=None, description="当前 worker 绑定的物理核组，未指定时默认 4 核", examples=[[0, 1]])
+    multi_mode: str = Field(default="none", description="多芯模式：none / tp / pp")
+    multi_devices: list[int] | None = Field(default=None, description="多芯设备 ID 列表")
+    pp_split: str | None = Field(default=None, description="PP 分层比例")
     loaded: bool = Field(description="是否已加载并可以服务请求")
     port: int | None = Field(default=None, description="worker 的 RPC 端口（未加载时为 null）")
     pid: int | None = Field(default=None, description="worker 进程号（未加载时为 null）")
@@ -195,15 +241,19 @@ class ModelOut(BaseModel):
 
 class ModelListOut(BaseModel):
     model_config = _DOC
-    models: list[ModelOut] = Field(description="models/ 下的全部模型，含未加载的")
+    models: list[ModelOut] = Field(description="models/ 下的全部 GGUF/Whisper 模型，含未加载的")
+    legacy_bmodels: list[LegacyBModelOut] = Field(
+        default_factory=list,
+        description="扫描到的旧版 .bmodel 目录（只读告警，绝不自动删除）",
+    )
+    reserved_plugins: list[ReservedPluginOut] = Field(
+        default_factory=list,
+        description="架构预留插件位列表（audio.cpp / stable-diffusion.cpp）",
+    )
 
 
 class ModelSettingsBody(BaseModel):
-    """``PUT /api/models/{id}/settings``.
-
-    Every field is optional **and** nullable, and the two mean different things:
-    absent leaves it alone, ``null`` resets it to the default.
-    """
+    """``PUT /api/models/{id}/settings``."""
 
     model_config = _DOC
     idle_unload_min: int | None = Field(
@@ -214,6 +264,19 @@ class ModelSettingsBody(BaseModel):
     mem_limit_mb: int | None = Field(
         default=None, description="64-1048576。**省略=不改**；`null`=恢复推算的默认值",
         examples=[4096])
+    core_list: list[int] | None = Field(
+        default=None, description="1/2/4 核组物理核编号（如 [0,1]）；`null`=恢复默认 4 核",
+        examples=[[0, 1]])
+    multi_mode: str | None = Field(
+        default=None, description="多芯模式（none / tp / pp）；`null`=恢复单芯",
+        examples=["tp"])
+    multi_devices: list[int] | None = Field(
+        default=None, description="多芯设备 ID 列表（如 [0,1]）；`null`=自动选择",
+        examples=[[0, 1]])
+    pp_split: str | None = Field(
+        default=None, description="PP 分层比例（如 '50,50'）；`null`=均匀拆分")
+    context_length: int | None = Field(
+        default=None, description="上下文长度覆盖（256-262144）；`null`=使用 GGUF 默认值")
 
 
 class ModelSettingsOut(BaseModel):
@@ -247,11 +310,12 @@ class ModelActionOut(BaseModel):
 # downloads
 # ---------------------------------------------------------------------------
 class DownloadFileSpec(BaseModel):
-    """One bmodel of a multi-file model (the OCR model is four)."""
+    """One file of a multi-file GGUF model (e.g. weights + mmproj or shards)."""
 
     model_config = _DOC
-    dfss: str = Field(description="dfss 路径或 URL", examples=["open@sophgo.com:/tools/x.bmodel"])
-    md5: str | None = Field(default=None, description="期望的 md5")
+    dfss: str = Field(description="dfss 路径或 URL", examples=["open@sophgo.com:/ext_model_information/LLM/GGUF/qwen3.5/Qwen3.5-9B-Q4_K_M.gguf"])
+    sha256: str | None = Field(default=None, description="期望的 SHA-256 校验值")
+    md5: str | None = Field(default=None, description="期望的 md5（兼容字段）")
     size_bytes: int | None = Field(default=None, description="期望的文件大小")
 
 

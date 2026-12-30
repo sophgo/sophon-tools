@@ -54,7 +54,7 @@ RESERVE_MB = 1024
 def make_model(root: Path, name: str, bmodel: str = CHAT_BMODEL) -> Path:
     d = root / name
     (d / "config").mkdir(parents=True, exist_ok=True)
-    with open(d / f"{bmodel}_seq2048_4core_static.bmodel", "wb") as fh:
+    with open(d / f"{bmodel}_seq2048_4core_static.gguf", "wb") as fh:
         fh.truncate(BIG_ENOUGH)
     (d / "config" / "config.json").write_text("{}")
     return d

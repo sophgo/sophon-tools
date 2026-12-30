@@ -38,14 +38,14 @@ from app.main import create_app
 EMBED_BMODEL = "qwen3-embedding-0.6b_bf16"
 RERANK_BMODEL = "bge-reranker-v2-m3_bf16"
 ASR_BMODEL = "qwen3-asr-0.6b_bf16"
-OCR_BMODEL = "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel"
+OCR_BMODEL = "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf"
 CHAT_BMODEL = "qwen3.6-35b-a3b-int4-autow4bf16"
 
 
 def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048") -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
+    (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
     (d / "config" / "config.json").write_text("{}")
     return d
 
@@ -591,9 +591,9 @@ def test_concurrent_requests_for_one_unloaded_model_load_it_once(tmp_path):
         spawns.append(str(args[0]))
         return await original_spawn(*args, **kwargs)
 
-    async def counting_load(info):
+    async def counting_load(info, **kwargs):
         loads.append(info.model_id)
-        return await original_load(info)
+        return await original_load(info, **kwargs)
 
     asyncio.create_subprocess_exec = counting_spawn
     app.state.models._load_locked = counting_load
@@ -759,7 +759,7 @@ def test_the_gate_counts_admitted_requests():
     holds as ``_gate``. Driving the gate here is what makes the count checkable
     without putting a second request into a worker that serves one at a time.
     """
-    from app.engine import aux_backend
+    from app.engine import common as aux_backend
 
     gate = aux_backend._Serialised(max_queue=2)
     assert gate.active == 0

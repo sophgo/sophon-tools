@@ -140,7 +140,7 @@ async def _drive(app, api_key: str, tool_calls: list[tuple[str, dict]]) -> dict:
 def app_and_key(tmp_path: Path):
     models = tmp_path / "models"
     (models / "embed-model" / "config").mkdir(parents=True)
-    (models / "embed-model" / "qwen3-embedding-0.6b_bf16_seq8192_4core_static.bmodel"
+    (models / "embed-model" / "qwen3-embedding-0.6b_bf16_seq8192_4core_static.gguf"
      ).write_bytes(b"\x00" * 4096)
     (models / "embed-model" / "config" / "config.json").write_text("{}")
     app = create_app(data_dir=tmp_path / "data", models_dir=models,
@@ -232,12 +232,12 @@ async def test_the_sdk_drives_kb_search_and_ocr_read_on_real_files(tmp_path: Pat
         (d / "config").mkdir(parents=True)
         (d / "config" / "config.json").write_text("{}")
         if bmodel:
-            (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
-    (models / "ocr-model" / "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel"
+            (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
+    (models / "ocr-model" / "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf"
      ).write_bytes(b"\x00" * 4096)
-    for rec in ("ppocrv6-medium-rec_f16_48x320_bm1684x2_static_20261103.bmodel",
-                "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
-                "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel"):
+    for rec in ("paddleocr-vl-rec_f16_48x320_bm1684x2_static_20261103.gguf",
+                "paddleocr-vl-rec_f16_48x640_bm1684x2_static_20261103.gguf",
+                "paddleocr-vl-rec_f16_48x1600_bm1684x2_static_20261103.gguf"):
         (models / "ocr-model" / rec).write_bytes(b"\x00" * 2048)
 
     app = create_app(data_dir=tmp_path / "data", models_dir=models,

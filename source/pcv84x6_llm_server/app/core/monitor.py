@@ -594,6 +594,146 @@ def prime() -> None:
     cpu_percent()
 
 
+def _device_count() -> int:
+    """Number of CV84X6 accelerator devices visible on this host."""
+    if _SIMULATE["on"]:
+        return 1
+    lib = _bmlib()
+    if lib is not None:
+        try:
+            lib.bm_dev_getcount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.bm_dev_getcount.restype = ctypes.c_int
+            cnt = ctypes.c_int(0)
+            if lib.bm_dev_getcount(ctypes.byref(cnt)) == 0 and cnt.value > 0:
+                return int(cnt.value)
+        except AttributeError:
+            pass
+    devs = sorted(Path("/dev").glob("bm-sophon*"))
+    if devs:
+        return len(devs)
+    tpus = sorted(Path("/dev").glob("bm-tpu*"))
+    if tpus:
+        return len(tpus)
+    return 0
+
+
+def _heaps_for_device(dev_id: int) -> list[dict]:
+    lib = _bmlib()
+    if lib is None:
+        return []
+    handle = ctypes.c_void_p()
+    if lib.bm_dev_request(ctypes.byref(handle), int(dev_id)) != 0 or not handle:
+        return []
+    try:
+        num = ctypes.c_uint()
+        if lib.bm_get_gmem_total_heap_num(handle, ctypes.byref(num)) != 0:
+            return []
+        out = []
+        for index in range(min(num.value, len(DEVICE_HEAPS))):
+            stat = _HeapStat()
+            if lib.bm_get_gmem_heap_stat_byte_by_id(
+                    handle, ctypes.byref(stat), index) != 0:
+                continue
+            out.append({
+                "name": DEVICE_HEAPS[index],
+                "total_bytes": int(stat.mem_total),
+                "used_bytes": int(stat.mem_used),
+                "free_bytes": int(stat.mem_avail),
+            })
+        return out
+    finally:
+        lib.bm_dev_free(handle)
+
+
+def _gguf_jit_version() -> str | None:
+    """Read bundled ``cv84x6-gguf-jit`` version from ``runtime/VERSION`` if present."""
+    candidates: list[Path] = []
+    env_dir = os.environ.get("CV84X6_INSTALL_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "runtime" / "VERSION")
+    candidates.append(Path(__file__).resolve().parents[2] / "runtime" / "VERSION")
+    for path in candidates:
+        try:
+            ver = path.read_text(encoding="utf-8").strip()
+            if ver:
+                return ver
+        except OSError:
+            continue
+    return None
+
+
+def _runtime_label(version: str | None) -> str:
+    if version:
+        v = version if version.startswith("v") else f"v{version}"
+        return f"llama.cpp + libggml-cv84x6.so ({v})"
+    return "llama.cpp + libggml-cv84x6.so"
+
+
+def chip_topology() -> dict:
+    """Chip count, per-chip ION heaps, and supported core/multi-chip modes."""
+    jit_ver = _gguf_jit_version()
+    runtime_str = _runtime_label(jit_ver)
+    if _SIMULATE["on"]:
+        sim_mem = _simulated_device_memory()
+        return {
+            "backend": "llama.cpp + libggml-cv84x6.so",
+            "runtime": runtime_str,
+            "gguf_jit_version": jit_ver,
+            "chip_model": "CV84X6",
+            "chip_count": 1,
+            "cores_per_chip": 4,
+            "multi_modes": ["none"],
+            "core_presets": [[0, 1, 2, 3], [0, 1], [2, 3], [3]],
+            "chips": [{
+                "id": 0,
+                "name": "CV84X6:0",
+                "cores": 4,
+                "heaps": sim_mem["heaps"],
+                "total_bytes": sim_mem["total_bytes"],
+                "used_bytes": sim_mem["used_bytes"],
+                "free_bytes": sim_mem["free_bytes"],
+            }],
+            "devices": [{
+                "id": 0,
+                "status": "online",
+                "heaps": sim_mem["heaps"],
+            }],
+            "source": SOURCE_MOCK,
+        }
+
+    count = _device_count()
+    chips: list[dict] = []
+    for dev_id in range(count):
+        heaps = _heaps_for_device(dev_id)
+        if not heaps and dev_id == 0:
+            heaps = _heaps_from_ion()
+        total = sum(h["total_bytes"] for h in heaps)
+        used = sum(h["used_bytes"] for h in heaps)
+        chips.append({
+            "id": dev_id,
+            "name": f"CV84X6:{dev_id}",
+            "cores": 4,
+            "heaps": heaps,
+            "total_bytes": total,
+            "used_bytes": used,
+            "free_bytes": max(0, total - used),
+        })
+    modes = ["none", "tp", "pp"] if count >= 2 else ["none"]
+    return {
+        "backend": "llama.cpp + libggml-cv84x6.so",
+        "runtime": runtime_str,
+        "gguf_jit_version": jit_ver,
+        "chip_model": "CV84X6",
+        "chip_count": count,
+        "cores_per_chip": 4,
+        "multi_modes": modes,
+        "core_presets": [[0, 1, 2, 3], [0, 1], [2, 3], [3]],
+        "chips": chips,
+        "devices": [{"id": c["id"], "status": "online", "heaps": c["heaps"]} for c in chips],
+        "source": SOURCE_BMLIB if _bmlib() is not None and count > 0 else SOURCE_NONE,
+    }
+
+
 def snapshot() -> dict:
     return {
         "ts": time.time(),
@@ -606,6 +746,8 @@ def snapshot() -> dict:
         "device_mem": device_memory(),
         # TPU utilisation, the replacement for the frequency.
         "tpu_usage": tpu_usage(),
+        # Chip count, per-chip ION heaps, and multi-chip / core-group capabilities.
+        "topology": chip_topology(),
         # Deprecated for one release; the console still reads both. `npu` is
         # the NPU heap alone, `tpu_freq` is always empty.
         "npu": npu_usage(),

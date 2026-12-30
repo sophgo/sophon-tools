@@ -41,7 +41,7 @@ BASE = Path(__file__).resolve().parent.parent
 def make_model(root: Path, name: str, ctx: str = "seq2048") -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{name}-int4_w4bf16_{ctx}_4core_dynamic.bmodel").write_bytes(b"\x00" * 1024)
+    (d / f"{name}-int4_w4bf16_{ctx}_4core_dynamic.gguf").write_bytes(b"\x00" * 1024)
     (d / "config" / "config.json").write_text("{}")
     return d
 
@@ -554,7 +554,7 @@ def test_the_v1_document_is_separate_and_complete(client):
     assert set(spec["paths"]) == {
         "/v1/models", "/v1/models/{model_id}", "/v1/chat/completions",
         "/v1/embeddings", "/v1/rerank", "/v1/audio/transcriptions", "/v1/ocr",
-        "/v1/decisions",
+        "/v1/audio/speech", "/v1/images/generations",
     }
     admin = client.get("/api/openapi.json").json()
     assert not [p for p in admin["paths"] if p.startswith("/v1/")]

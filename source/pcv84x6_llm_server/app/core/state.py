@@ -102,55 +102,51 @@ MEM_LIMIT_MB_MIN = 64
 MEM_LIMIT_MB_MAX = 1024 * 1024
 
 
+#: Context length override bounds for GGUF models.
+CONTEXT_LENGTH_MIN = 512
+CONTEXT_LENGTH_MAX = 262144
+
+
 @dataclass
 class ModelSettings:
     """What an operator configured for one model, independently of the others.
 
-    Every field's ``None`` means "follow the default", and the default is a
-    different thing per field:
-
-      * ``idle_unload_min`` / ``auto_load`` -- follow the **global** settings
-        (``Settings.aux_idle_unload_min`` / ``aux_auto_load``), whose meaning
-        is exactly "the value an auxiliary model uses when nobody configured
-        it individually". That is why these start out as ``None`` rather than
-        as a copy of today's global value: a copy would freeze the model at the
-        old number the moment the operator changed the global one.
-      * ``mem_limit_mb`` -- follow this model's **derived** default
-        (``app.core.mem_limit.default_limit_bytes``), which is a function of the
-        model's own static footprint and kind, not of any global setting.
-
-    A dataclass rather than a bare dict so a state file with an unknown key
-    cannot smuggle a field into the comparison the API does; ``from_json``
-    drops anything it does not know.
+    Every field's ``None`` means "follow the default".
     """
 
     idle_unload_min: int | None = None
     auto_load: bool | None = None
     mem_limit_mb: int | None = None
+    #: Physical CV84X6 core affinity override: e.g. [0,1,2,3], [0,1], [2,3], [3].
+    core_list: list[int] | None = None
+    #: Multi-chip mode: None (default/single-chip), "none", "tp", or "pp".
+    multi_mode: str | None = None
+    #: Multi-chip device indices, e.g. [0, 1] or [0, 1, 2, 3].
+    multi_devices: list[int] | None = None
+    #: Optional layer split for PP mode, e.g. "19,21".
+    pp_split: str | None = None
+    #: Optional custom context length (-c) override for llama-server.
+    context_length: int | None = None
 
     def to_json(self) -> dict:
-        return {
+        out: dict = {
             "idle_unload_min": self.idle_unload_min,
             "auto_load": self.auto_load,
             "mem_limit_mb": self.mem_limit_mb,
+            "core_list": list(self.core_list) if self.core_list is not None else None,
+            "multi_mode": self.multi_mode,
+            "multi_devices": list(self.multi_devices) if self.multi_devices is not None else None,
+            "pp_split": self.pp_split,
+            "context_length": self.context_length,
         }
+        return out
 
     @classmethod
     def from_json(cls, raw: object) -> "ModelSettings" | None:
-        """Parse one entry of ``state.json``'s ``model_settings`` map.
-
-        Returns None when there is nothing worth keeping (an empty object, a
-        non-object, or one whose every field failed validation): a settings
-        entry that says nothing is the same as no entry, and storing it would
-        make ``PUT`` and a fresh model indistinguishable in the API response.
-
-        Invalid values are **dropped to None**, not refused: the file may have
-        been edited by hand or written by a version with different bounds, and
-        a bad field must not take the whole service down at boot. ``null`` is
-        the "follow the default" answer, which is the safe interpretation.
-        """
         if not isinstance(raw, dict):
             return None
+        from ..engine.cores import check_core_list, check_multi_devices, check_multi_mode, check_pp_split
+
         out = cls()
         minutes = raw.get("idle_unload_min")
         if minutes is not None and not isinstance(minutes, bool):
@@ -171,14 +167,57 @@ class ModelSettings:
                 limit = None
             if limit is not None and MEM_LIMIT_MB_MIN <= limit <= MEM_LIMIT_MB_MAX:
                 out.mem_limit_mb = limit
-        if out.idle_unload_min is None and out.auto_load is None and out.mem_limit_mb is None:
+        raw_cores = raw.get("core_list")
+        if raw_cores is not None:
+            try:
+                checked = check_core_list(raw_cores)
+                out.core_list = list(checked) if checked is not None else None
+            except ValueError:
+                pass
+        raw_mode = raw.get("multi_mode")
+        if raw_mode is not None:
+            try:
+                m = check_multi_mode(raw_mode)
+                out.multi_mode = m if m != "none" else None
+            except ValueError:
+                pass
+        raw_devs = raw.get("multi_devices")
+        if raw_devs is not None:
+            try:
+                checked_d = check_multi_devices(raw_devs, out.multi_mode or "none")
+                out.multi_devices = list(checked_d) if checked_d is not None else None
+            except ValueError:
+                pass
+        raw_split = raw.get("pp_split")
+        if raw_split is not None:
+            try:
+                out.pp_split = check_pp_split(raw_split)
+            except ValueError:
+                pass
+        raw_ctx = raw.get("context_length")
+        if raw_ctx is not None and not isinstance(raw_ctx, bool):
+            try:
+                ctx_val = int(raw_ctx)
+            except (TypeError, ValueError):
+                ctx_val = None
+            if ctx_val is not None and CONTEXT_LENGTH_MIN <= ctx_val <= CONTEXT_LENGTH_MAX:
+                out.context_length = ctx_val
+        if out.is_default():
             return None
         return out
 
     def is_default(self) -> bool:
         """True when every field follows its default: nothing to persist."""
-        return (self.idle_unload_min is None and self.auto_load is None
-                and self.mem_limit_mb is None)
+        return (
+            self.idle_unload_min is None
+            and self.auto_load is None
+            and self.mem_limit_mb is None
+            and self.core_list is None
+            and self.multi_mode is None
+            and self.multi_devices is None
+            and self.pp_split is None
+            and self.context_length is None
+        )
 
 
 

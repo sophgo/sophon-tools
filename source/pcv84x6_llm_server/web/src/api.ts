@@ -10,17 +10,39 @@
  */
 export type ModelOperation = 'loading' | 'unloading' | null
 
-/** What a model can serve, read by the backend off the bmodel's file name.
- *  `ocr_vl` (PaddleOCR-VL) is a vision chat model driven with OCR prompts;
- *  `decisions` (Valen) answers a whole request in one forward and produces no
- *  tokens at all, which is why it has its own route and panel. */
-export type ModelKind = 'chat' | 'embedding' | 'rerank' | 'asr' | 'ocr' | 'ocr_vl' | 'decisions'
+/** What a model can serve in v1.0.0 (unified pure-GGUF architecture). */
+export type ModelKind = 'chat' | 'embedding' | 'rerank' | 'asr' | 'ocr'
 
-/** A missing `kind` is a server older than the auxiliary models: chat. */
+/** A missing `kind` defaults to chat. */
 export function kindOf(m: { kind?: string | null }): ModelKind {
   const k = m.kind ?? 'chat'
-  return (['chat', 'embedding', 'rerank', 'asr', 'ocr', 'ocr_vl', 'decisions'] as const)
+  return (['chat', 'embedding', 'rerank', 'asr', 'ocr'] as const)
     .find((x) => x === k) ?? 'chat'
+}
+
+export type LegacyBModel = {
+  id: string
+  path: string
+  size_bytes: number
+  bmodel_files: string[]
+  message: string
+}
+
+export type ReservedPlugin = {
+  name: string
+  kind: string
+  endpoint: string
+  status: string
+  description: string
+}
+
+export type ChipTopology = {
+  chip_count: number
+  chip_model: string
+  devices: { id: number; status: string; heaps?: DeviceHeap[] }[]
+  core_presets: number[][]
+  multi_modes: string[]
+  runtime: string
 }
 
 export type Model = {
@@ -28,61 +50,77 @@ export type Model = {
   display_name: string
   path: string
   kind?: ModelKind
-  /** Output vector width (embedding: the MRL ceiling). Known once loaded. */
   hidden_size?: number | null
-  bmodel_files?: string[]
+  gguf_files?: string[]
+  mmproj_file?: string | null
+  architecture?: string
+  quant?: string
+  runtime_plugin?: string
+  missing_shards?: string[]
   size_bytes: number
   has_config: boolean
   context_length: number | null
   supports_vision: boolean
-  // False when the bmodel fuses argmax into lm_head, so temperature/top_p have
-  // no effect. Undefined for models that are not loaded yet.
+  supports_audio?: boolean
   supports_sampling?: boolean
+  num_core?: number | null
+  core_list?: number[] | null
+  multi_mode?: string
+  multi_devices?: number[] | null
+  pp_split?: string | null
   loaded: boolean
   port: number | null
   pid: number | null
   load_error: string | null
   load_seconds: number | null
-  /** Epoch seconds of the last load or inference request (auxiliary kinds). */
   last_used_at?: number | null
-  /** When an idle auxiliary model will be unloaded (epoch s), or null. */
   idle_unload_at?: number | null
-  /** "idle" when the model was unloaded by the idle sweep, else null. */
   unloaded_reason?: string | null
-  /** The operation in flight, or null. The console locks and polls on this. */
   operation: ModelOperation
-  /** Epoch seconds the operation started, for an elapsed-time label. */
   operation_since: number | null
-  /** A worker this service found but could not take over (it never answered its
-   *  health check, or another instance owns it). Not `loaded` and not idle:
-   *  loading is refused with 409 until it is unloaded, because a second worker
-   *  for the same bmodel would put two allocations on the NPU heap. */
   conflict: string | null
-  /** True when this service attached to a worker that survived a restart
-   *  instead of starting one. Shown so an operator can tell why a model is
-   *  online seconds after a restart. */
   adopted: boolean
-  /** True while a download job is still writing this model's directory: the
-   *  .bmodel is incomplete, and the backend refuses load and delete with 409.
-   *  Optional for servers older than v0.6.17. */
   downloading?: boolean
-  /** Per-model overrides as saved (null = follow the default). MYS-2675. */
   settings?: ModelSettingsRaw
-  /** What is in force right now, defaults resolved. */
-  effective?: { idle_unload_min: number; auto_load: boolean; mem_limit_bytes: number | null }
+  effective?: {
+    idle_unload_min: number
+    auto_load: boolean
+    mem_limit_bytes: number | null
+    core_list?: number[] | null
+    multi_mode?: string
+    multi_devices?: number[] | null
+    pp_split?: string | null
+    context_length?: number | null
+  }
   mem_limit_default_bytes?: number | null
-  /** Weights + neuron + instructions; measured once loaded, estimated before. */
   mem_static_bytes?: number | null
-  /** Static + session KV + prefix cache; null while not loaded. */
   mem_used_bytes?: number | null
 }
 
-export type ModelSettingsRaw = { idle_unload_min: number | null; auto_load: boolean | null; mem_limit_mb: number | null }
+export type ModelSettingsRaw = {
+  idle_unload_min: number | null
+  auto_load: boolean | null
+  mem_limit_mb: number | null
+  core_list?: number[] | null
+  multi_mode?: string | null
+  multi_devices?: number[] | null
+  pp_split?: string | null
+  context_length?: number | null
+}
 export type ModelSettingsView = {
   id: string
   kind: ModelKind
   settings: ModelSettingsRaw
-  effective: { idle_unload_min: number; auto_load: boolean; mem_limit_bytes: number | null }
+  effective: {
+    idle_unload_min: number
+    auto_load: boolean
+    mem_limit_bytes: number | null
+    core_list?: number[] | null
+    multi_mode?: string
+    multi_devices?: number[] | null
+    pp_split?: string | null
+    context_length?: number | null
+  }
   mem_limit_default_bytes: number | null
   mem_static_bytes: number | null
   mem_used_bytes: number | null
@@ -133,22 +171,22 @@ export type CatalogModel = {
   id: string
   kind?: ModelKind
   title: string
-  dfss: string | null   // null: not published on dfss yet
+  dfss: string | null
   size_bytes: number | null
   context?: number
   prefix_cache?: boolean
   vision: boolean
+  audio?: boolean
+  moe?: boolean
+  quant?: string
+  sha256?: string | null
+  reserved?: boolean
+  notes?: string
   verified: boolean
   installed: boolean
-  /** Pieces of a multi-file model that are not on disk yet (MYS-3181).
-   *  `installed` is false while this is non-empty: a directory holding the
-   *  bmodel but not the heads or the tokenizer cannot be loaded. */
   invalid_files?: string[] | null
   missing_files?: string[] | null
-  /** A download job is writing this model right now (it is not installed). */
   downloading?: boolean
-  /** Installed and its dfss download tag now points at a different build.
-   *  Absent when the tag index could not be read (offline board). */
   update_available?: boolean
   latest_file?: string | null
 }
@@ -174,6 +212,8 @@ export type DeviceStats = {
   device_mem?: DeviceMem
   /** TPU utilisation, percent, from the driver's sysfs counter. */
   tpu_usage?: { percent: number | null; cores: number[]; source: string }
+  /** Multi-chip topology & supported execution modes (v1.0.0). */
+  topology?: ChipTopology
   disk: { total_bytes: number; free_bytes: number; used_bytes: number }
 }
 
@@ -567,7 +607,7 @@ export type TranscriptResult = {
 /** Four [x, y] points in source pixels: TL, TR, BR, BL. */
 export type OcrBox = [number, number][]
 
-export type OcrMode = 'lines' | 'layout' | 'vl'
+export type OcrMode = 'lines' | 'layout' | 'vl' | 'table' | 'formula'
 
 /** One layout region (mode `layout`), in reading order. `box` is [x1, y1, x2, y2]. */
 export type OcrBlock = {
@@ -587,48 +627,11 @@ export type OcrBlock = {
 export type OcrResult = {
   /** Present only on layout responses; a lines response is the original shape. */
   mode?: OcrMode
-  /** lines: the lines joined; layout / vl: the page as Markdown (vl tables are HTML). */
+  /** lines: the lines joined; layout / vl / table / formula: Markdown output. */
   text: string
   lines: { text: string; score: number; box: OcrBox | null }[]
   usage: { det_ms: number; rec_ms: number; lines: number; layout_ms?: number; blocks?: number; vl_ms?: number; vl_tokens?: number }
   blocks?: OcrBlock[]
-}
-
-
-// ---------- decisions (Valen, MYS-3181) ----------
-/** One question, as the panel sends it. The four types are the official
- *  contract; a request may mix them freely and may repeat a type. */
-export type DecisionQuestion =
-  | { name: string; type: 'predicate'; instructions: string }
-  | { name: string; type: 'choice'; instructions: string; choices: { value: string; description: string }[] }
-  | { name: string; type: 'score'; instructions: string; levels: { label: string; description: string }[] }
-  | { name: string; type: 'bbox'; instructions: string; image?: number }
-
-/** One answer, discriminated by `type`. Only the fields that kind has are
- *  present -- the same narrowing the API's response models enforce. */
-export type DecisionAnswer =
-  | { name: string; type: 'predicate'; probability: number }
-  | { name: string; type: 'choice'; choice: string; probabilities: { value: string; probability: number }[]; confidence: number }
-  | { name: string; type: 'score'; score: number; probabilities: { label: string; value: number; probability: number }[]; confidence: number }
-  | { name: string; type: 'bbox'; bbox: [number, number, number, number]; point: [number, number]; confidence: number }
-
-export type DecisionResult = {
-  id: string
-  object?: string
-  model: string
-  answers: DecisionAnswer[]
-  /** Valen produces no tokens; `output_tokens` is always 0. */
-  usage: { input_tokens: number; output_tokens: number }
-  /** The port's own timing and image count, when the worker reports them. */
-  internal_usage?: { compute_tokens?: number; seconds?: number; images?: number } | null
-}
-
-/** The body `POST /v1/decisions` (and the console proxy) takes. Images go
- *  inline as `data:` URLs -- the API refuses a path or a remote URL. */
-export type DecisionRequest = {
-  model: string
-  input: string | { role: 'user' | 'assistant' | 'system'; content: unknown[] }[]
-  questions: DecisionQuestion[]
 }
 
 // ---------- logs & audit (MYS-2674, docs/logs.md) ----------
@@ -693,7 +696,7 @@ export const api = {
     `/api/logs/${encodeURIComponent(source)}/download${qs({ ...q, limit: undefined, cursor: undefined })}`,
   audit: (q: AuditQuery) => req<AuditPage>(`/api/audit${qs(q)}`),
   auditExportUrl: (q: AuditQuery) => `/api/audit/export${qs({ ...q, limit: undefined, offset: undefined })}`,
-  models: () => req<{ models: Model[] }>('/api/models'),
+  models: () => req<{ models: Model[]; legacy_bmodels?: LegacyBModel[]; reserved_plugins?: ReservedPlugin[] }>('/api/models'),
   modelSettings: (id: string) => req<ModelSettingsView>(`/api/models/${encodeURIComponent(id)}/settings`),
   saveModelSettings: (id: string, body: Partial<ModelSettingsRaw>) =>
     req<ModelSettingsView>(`/api/models/${encodeURIComponent(id)}/settings`,
@@ -788,8 +791,6 @@ export const api = {
     if (opts.prompt) fd.append('prompt', opts.prompt)
     return req<TranscriptResult>('/api/test/audio/transcriptions', { method: 'POST', body: fd })
   },
-  testDecisions: (body: DecisionRequest) =>
-    req<DecisionResult>('/api/test/decisions', { method: 'POST', body: JSON.stringify(body) }),
   testOcr: (model: string, file: File, mode: OcrMode = 'lines') => {
     const fd = new FormData()
     fd.append('model', model)
@@ -888,6 +889,10 @@ export async function streamChat(
   opts: {
     maxTokens?: number
     temperature?: number
+    topP?: number
+    topK?: number
+    repetitionPenalty?: number
+    seed?: number | null
     images?: string[]
     enableThinking?: boolean
     messages?: ChatMessage[]
@@ -895,12 +900,19 @@ export async function streamChat(
   },
   onDelta: (text: string) => void,
 ): Promise<ChatUsage> {
+  const sampling: Record<string, unknown> = {
+    max_tokens: opts.maxTokens ?? 512,
+    temperature: opts.temperature ?? 0.8,
+  }
+  if (opts.topP !== undefined) sampling.top_p = opts.topP
+  if (opts.topK !== undefined) sampling.top_k = opts.topK
+  if (opts.repetitionPenalty !== undefined) sampling.repetition_penalty = opts.repetitionPenalty
+  if (opts.seed !== undefined && opts.seed !== null) sampling.seed = opts.seed
   const body = opts.messages
     ? {
         model,
         prompt: '',
-        max_tokens: opts.maxTokens ?? 512,
-        temperature: opts.temperature ?? 0.8,
+        ...sampling,
         images: [],
         enable_thinking: opts.enableThinking ?? false,
         messages: opts.messages,
@@ -908,8 +920,7 @@ export async function streamChat(
     : {
         model,
         prompt,
-        max_tokens: opts.maxTokens ?? 512,
-        temperature: opts.temperature ?? 0.8,
+        ...sampling,
         images: opts.images ?? [],
         enable_thinking: opts.enableThinking ?? false,
       }

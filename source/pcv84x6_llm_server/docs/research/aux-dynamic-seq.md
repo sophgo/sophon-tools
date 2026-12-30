@@ -5,7 +5,7 @@
 > 本文只做研究与原型：**未改 `app/`、`native/src`、`web/`、标签、版本号、release**。
 > 所有数字在 `.157`（`10.43.0.157`，CV84X6，libsophon 0.4.15，内核
 > `5.10.4-9c6431d06-sophon-custom-00610`）实测，测量时间是 2026-11-08。
-> 复现脚本在 [`../../tools/embed/`](../../tools/embed/)，命令见 §11。
+> 历史 BModel 阶段复现脚本原位于 `tools/embed/`（v1.0.0 纯 GGUF 架构已移除）。
 >
 > **过程中重启过一次板子**：动态 Reranker 让 NPU 进入不可恢复的死锁，
 > 只能 `systemctl reboot --force --force`（§5.3）。重启后已确认线上模型文件

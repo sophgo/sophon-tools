@@ -47,9 +47,8 @@
 | [`research/aux-dynamic-seq.md`](research/aux-dynamic-seq.md) | Embedding / Reranker 该不该用动态 shape：动态图只在 ≤100 token 赢、≥250 token 输、长输入输一个数量级；多档静态图不能合进一个 bmodel，只能按长度选档；推荐维持 static2048 + 增设 static512 |
 | [`research/d7-tpu-hang.md`](research/d7-tpu-hang.md) | D7 TPU 偶发卡死：触发条件（同一 worker 并发 ≥2 + 堆几乎占满）、驱动侧根因与取证、给驱动团队的复现步骤 |
 
-可复现探针在 [`../analysis/`](../analysis/README.md)（decode/队列）与
-[`../tools/prefill_ab_eval.py`](../tools/prefill_ab_eval.py)（预填充评测）；
-精度问题的证据在 [`../tools/precision/README.md`](../tools/precision/README.md)。
+可复现探针在 [`../analysis/`](../analysis/README.md)（decode/队列）；历史 BModel 阶段的
+`tools/prefill_ab_eval.py` 与 `tools/precision/README.md` 已于 v1.0.0 移除。
 
 ## 测试报告
 

@@ -11,7 +11,6 @@ import pytest
 
 from app.engine.base import GenerateParams
 from app.engine.mock import MockBackend
-from app.engine.native import NativeSession
 from app.engine.prefix_cache import PrefixCache
 from app.engine.scheduler import Scheduler
 
@@ -140,47 +139,3 @@ def test_evict_one_never_drops_the_snapshot_being_restored():
     assert other.released and not keep.released
     assert cache.evict_one(exclude=keep) is False
     assert len(cache) == 1
-
-
-@pytest.mark.asyncio
-async def test_native_call_frees_cache_and_retries_on_npu_oom():
-    calls = []
-
-    class FakeBackend:
-        _lib = None
-
-        def __init__(self):
-            self.freed = 0
-
-        def oom_relief(self, keep):
-            if self.freed >= 2:
-                return False
-            self.freed += 1
-            return True
-
-    be = FakeBackend()
-    sess = NativeSession(be, 1)
-
-    def flaky():
-        calls.append(1)
-        if len(calls) < 3:
-            raise RuntimeError("NPU heap exhausted parking a session (8192 tokens)")
-        return 7
-
-    assert await sess._call(flaky) == 7
-    assert be.freed == 2
-
-    calls.clear()
-    be.freed = 2  # nothing left to free: the error surfaces
-
-    def always():
-        raise RuntimeError("NPU heap exhausted parking a session (8192 tokens)")
-
-    with pytest.raises(RuntimeError, match="heap exhausted"):
-        await sess._call(always)
-
-    def other():
-        raise RuntimeError("NPU fault: sync timed out")
-
-    with pytest.raises(RuntimeError, match="fault"):
-        await sess._call(other)

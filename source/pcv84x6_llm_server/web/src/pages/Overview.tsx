@@ -309,6 +309,42 @@ export default function Overview() {
         </div>
       </div>
 
+      {d.topology && (
+        <>
+          <h2>推理引擎与芯片拓扑</h2>
+          <div className="card tight" data-testid="overview-topology" style={{ marginBottom: 'var(--s-4)' }}>
+            <div className="grid c4">
+              <div>
+                <div className="metric-label">推理底座</div>
+                <div className="value" style={{ fontSize: 'var(--t-sm)' }}>{d.topology.runtime}</div>
+                <div className="note">纯 GGUF 零编译直载</div>
+              </div>
+              <div>
+                <div className="metric-label">芯片拓扑</div>
+                <div className="value">{d.topology.chip_count} 芯 · {d.topology.chip_model}</div>
+                <div className="note">
+                  设备：{d.topology.devices.map((dev) => `#${dev.id}`).join(', ') || '#0'}
+                </div>
+              </div>
+              <div>
+                <div className="metric-label">物理核组</div>
+                <div className="value" style={{ fontSize: 'var(--t-sm)' }}>1 / 2 / 4-core</div>
+                <div className="note">按模型独立绑核，多模型并行无干扰</div>
+              </div>
+              <div>
+                <div className="metric-label">多芯并行模式</div>
+                <div className="value" style={{ fontSize: 'var(--t-sm)' }}>
+                  {d.topology.multi_modes.map((m) => m.toUpperCase()).join(' / ')}
+                </div>
+                <div className="note">
+                  {d.topology.chip_count > 1 ? '支持 TP / PP 多芯加速' : '单芯模式（多芯板自动解锁 TP/PP）'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
       {/* CPU and TPU side by side (same window, same scale), decode speed below at
           full width: all three answer "is the box coping".
           They used to sit as two cards of different heights inside the 3-up

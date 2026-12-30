@@ -27,7 +27,7 @@ from app.main import create_app
 def make_model(root: Path, name: str, bmodel: str, context: str = "seq2048"):
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
+    (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
     (d / "config" / "config.json").write_text("{}")
     return d
 

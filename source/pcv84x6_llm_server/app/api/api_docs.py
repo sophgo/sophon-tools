@@ -169,9 +169,9 @@ DOCS: dict[tuple[str, str], dict] = {
     # -- downloads -------------------------------------------------------
     ("POST", "/api/downloads"): _entry(
         "downloads", "启动一个模型下载任务",
-        "`kind: \"dfss\"` 走 dfss，`kind: \"url\"` 走 http(s)。多文件模型（OCR 是四个 "
-        "bmodel）用 `files` 给出清单；`kind: dfss` 且省略时用本版本登记的清单展开，"
-        "这样「一键下载」不会只装一个碎片。目标模型正在运行、正在加载或已在下载时返回 409。",
+        "`kind: \"dfss\"` 走 dfss，`kind: \"url\"` 走 http(s)。多文件模型（如 VLM 权重 + mmproj 或分片 "
+        "GGUF）用 `files` 给出清单；`kind: dfss` 且省略时用本版本登记的清单展开，"
+        "并按 SHA-256 逐文件校验。目标模型正在运行、正在加载或已在下载时返回 409。",
         body=s.DownloadBody, response=s.StartDownloadOut, errors=(400, 409)),
     ("GET", "/api/downloads"): _entry(
         "downloads", "列出下载任务与磁盘残留",
@@ -267,7 +267,7 @@ DOCS: dict[tuple[str, str], dict] = {
     ("POST", "/api/chat"): _entry(
         "console", "控制台的对话（非流式）",
         "与 `/v1/chat/completions` 走同一条推理路径，但用控制台凭据而不是 API key，"
-        "因此操作者不必先申请 key 才能在界面上试一句话。只服务 chat / ocr_vl 两类模型；"
+        "因此操作者不必先申请 key 才能在界面上试一句话。只服务 chat 模型；"
         "别的类型请用 `/api/test/*`。",
         body=s.ChatBody, response=s.ChatOut, errors=(400, 409, 500)),
     ("POST", "/api/chat/stream"): _entry(
@@ -293,19 +293,12 @@ DOCS: dict[tuple[str, str], dict] = {
     ("POST", "/api/test/ocr"): _entry(
         "console", "控制台测试面板：OCR",
         "`multipart/form-data`（`file` + `model`）或 JSON（`{\"model\", \"image\"}`），"
-        "由 `/v1/ocr` 的处理函数读取，含 `mode=vl` 的两模型编排。",
+        "由 `/v1/ocr` 的处理函数读取，基于 VLM GGUF 统一视觉管线支持 lines / layout / table / formula。",
         content="application/json", errors=(400, 409, 429, 503)),
     ("POST", "/api/test/chat/completions"): _entry(
         "console", "控制台测试面板：OpenAI 对话（含视觉）",
         "直接调用 `/v1/chat/completions` 的处理函数，因此拿到与官方客户端完全相同的"
         "类型规则与响应。请求体见 `app/schemas.py` 的 `ChatCompletionRequest`。",
-        content="application/json", errors=(400, 409, 429, 503)),
-    ("POST", "/api/test/decisions"): _entry(
-        "console", "控制台测试面板：Valen 决策",
-        "直接调用 `/v1/decisions` 的处理函数：请求体是官方 Valen 的 "
-        "`{\"model\", \"input\", \"questions\"}` 契约，图片用 `data:` URL 内联；"
-        "响应是一题一条的类型化答案。字段与错误码见 `/v1/openapi.json` 的 "
-        "`POST /v1/decisions`。",
         content="application/json", errors=(400, 409, 429, 503)),
     # -- logs / audit ----------------------------------------------------
     ("GET", "/api/logs/sources"): _entry(

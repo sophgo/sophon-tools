@@ -59,21 +59,17 @@ class ChatBody(BaseModel):
     prompt: str = ""
     max_tokens: int = 256
     temperature: float = 0.8
+    top_p: float | None = None
+    top_k: int | None = None
+    repetition_penalty: float | None = None
+    seed: int | None = None
     images: list[str] = []          # raw base64, shown before the text
     enable_thinking: bool = False
-    # Optional full conversation (OpenAI message shape, images as data URLs).
-    # When given it replaces prompt/images, so the console can hold a
-    # multi-turn chat -- which is also what lets it hit the prefix cache.
     messages: list[dict] | None = None
 
 
 def _playground_messages(body: ChatBody) -> list:
-    """The conversation this console request means, in OpenAI message terms.
-
-    The console either sends a full ``messages`` list or a single prompt plus a
-    list of already-encoded images; both are reduced to one message list so the
-    prompt renderer and the audit record describe the same request.
-    """
+    """The conversation this console request means, in OpenAI message terms."""
     from ..schemas import ChatMessage
     from .openai_api import IMAGE_PLACEHOLDER
 
@@ -88,52 +84,35 @@ def _playground_messages(body: ChatBody) -> list:
     return [ChatMessage(role="user", content=text)]
 
 
-def _playground_request(body: ChatBody, ocr_vl: bool = False,
-                        qwen4: bool = False) -> tuple[str | list, list[str]]:
-    """Render the console's request with the model's template: (prompt, images).
-
-    ``ocr_vl`` picks PaddleOCR-VL's template instead of Qwen's. ``qwen4`` uses
-    Qwen4's segmented protocol encoder so control tokens carry
-    ``allow_special=True`` while user text stays ordinary (preventing
-    ``encode_ordinary`` from splitting ``<|im_start|>``/``<|im_end|>`` into
-    plain ASCII tokens).
-    """
-    from ..schemas import ChatMessage
-    from .openai_api import _ocr_vl_prompt, build_prompt
-
-    if qwen4:
-        from ..engine.qwen4.protocol import render_chat
-
-        if body.messages:
-            msgs = _playground_messages(body)
-        elif body.images:
-            parts: list[dict] = [
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": img if img.startswith("data:") else f"data:image/jpeg;base64,{img}",
-                    },
-                }
-                for img in body.images
-            ]
-            if body.prompt:
-                parts.append({"type": "text", "text": body.prompt})
-            msgs = [ChatMessage(role="user", content=parts)]
-        else:
-            msgs = [ChatMessage(role="user", content=body.prompt)]
-        try:
-            return render_chat(msgs, body.enable_thinking, None)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+def _playground_request(body: ChatBody) -> tuple[str, list[str]]:
+    """Render the console's request into ``(prompt, images)``."""
+    from .openai_api import build_prompt
 
     msgs = _playground_messages(body)
-    if ocr_vl:
-        prompt, images = _ocr_vl_prompt(msgs)
-        return prompt, (list(body.images) if not body.messages else images)
     prompt, images = build_prompt(msgs, enable_thinking=body.enable_thinking)
-    # The console's own image list lives outside the message text; the caller
-    # hands it back so the record can order it with the message's own pictures.
     return prompt, (list(body.images) if not body.messages else images)
+
+
+def _playground_serialized_messages(body: ChatBody) -> list[dict]:
+    """Serialize the console request as OpenAI-format messages for llama-server."""
+    from .openai_api import _serialize_messages
+
+    if body.messages:
+        return _serialize_messages(_playground_messages(body))
+    if body.images:
+        parts: list[dict] = [
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": img if img.startswith("data:") else f"data:image/jpeg;base64,{img}",
+                },
+            }
+            for img in body.images
+        ]
+        if body.prompt:
+            parts.append({"type": "text", "text": body.prompt})
+        return [{"role": "user", "content": parts}]
+    return [{"role": "user", "content": body.prompt}]
 
 
 # -- session -------------------------------------------------------------
@@ -293,6 +272,11 @@ def _model_view(mgr, info) -> dict:
         "idle_unload_min": mgr.effective_idle_minutes(info),
         "auto_load": mgr.effective_auto_load(info),
         "mem_limit_bytes": mgr.mem_limit_bytes(info),
+        "core_list": list(info.core_list) if info.core_list else (list(stored.core_list) if stored.core_list else None),
+        "multi_mode": info.multi_mode if info.loaded else (stored.multi_mode or "none"),
+        "multi_devices": list(info.multi_devices) if info.multi_devices else (list(stored.multi_devices) if stored.multi_devices else None),
+        "pp_split": info.pp_split if info.loaded else stored.pp_split,
+        "context_length": stored.context_length or info.context_length,
     }
     view["mem_limit_default_bytes"] = mgr.mem_limit_default_bytes(info)
     view["mem_static_bytes"] = mgr.static_bytes(info)
@@ -375,60 +359,53 @@ async def list_models(request: Request, _=Depends(require_admin)):
                 except Exception:
                     pass
         out.append(dict(_model_view(mgr, m), **caps))
-    return {"models": out}
+    from ..engine.supervisor import list_reserved_plugins
+
+    return {
+        "models": out,
+        "legacy_bmodels": mgr.legacy_bmodels(),
+        "reserved_plugins": list_reserved_plugins(),
+    }
 
 
 class ModelSettingsBody(BaseModel):
-    """What ``PUT /api/models/{id}/settings`` accepts.
-
-    Every field is optional **and nullable**, and the two mean different things,
-    which is why they cannot share FastAPI's usual "absent leaves it alone":
-
-      * absent -- leave this field alone (a console that sends only the switch
-        the operator moved patches exactly that field);
-      * ``null`` -- reset this field to its default (the global setting for the
-        two idle switches, the derived figure for the memory limit).
-
-    pydantic v2 distinguishes the two through ``model_fields_set``, which is what
-    ``update_model_settings`` reads; a plain ``None`` default cannot tell them
-    apart and would make resetting a field impossible.
-
-    Bounds are **refused**, not clamped, unlike ``/api/settings``: there the
-    value comes from a spinner and a stale number should not fail the save, but
-    here a memory limit is the thing an operator uses to protect a board, and
-    silently accepting 0 for "32 MiB" would defeat it. ``null`` is how you ask
-    for the default; an out-of-range number is a mistake worth reporting.
-    """
+    """What ``PUT /api/models/{id}/settings`` accepts."""
 
     idle_unload_min: int | None = None
     auto_load: bool | None = None
     mem_limit_mb: int | None = None
+    core_list: list[int] | None = None
+    multi_mode: str | None = None
+    multi_devices: list[int] | None = None
+    pp_split: str | None = None
+    context_length: int | None = None
 
 
 def _settings_view_for(mgr, info) -> dict:
     """The GET/PUT body for one model's settings (see ``_model_view``)."""
+    stored = mgr.settings_for(info.model_id)
     return {
         "id": info.model_id,
         "kind": info.kind,
-        "settings": mgr.settings_for(info.model_id).to_json(),
+        "settings": stored.to_json(),
         "effective": {
             "idle_unload_min": mgr.effective_idle_minutes(info),
             "auto_load": mgr.effective_auto_load(info),
             "mem_limit_bytes": mgr.mem_limit_bytes(info),
+            "core_list": list(info.core_list) if info.core_list else (list(stored.core_list) if stored.core_list else None),
+            "multi_mode": info.multi_mode if info.loaded else (stored.multi_mode or "none"),
+            "multi_devices": list(info.multi_devices) if info.multi_devices else (list(stored.multi_devices) if stored.multi_devices else None),
+            "pp_split": info.pp_split if info.loaded else stored.pp_split,
+            "context_length": stored.context_length or info.context_length,
         },
         "mem_limit_default_bytes": mgr.mem_limit_default_bytes(info),
         "mem_static_bytes": mgr.static_bytes(info),
         "mem_used_bytes": mgr.mem_used_bytes(info) if info.loaded else None,
-        # The bounds this route enforces, published so a console field can use
-        # them instead of restating them (the same rule ``/api/settings``
-        # follows for ``aux_idle_unload_limit_min``).
         "limits": {
             "idle_unload_min_max": AUX_IDLE_UNLOAD_MAX_MIN,
             "mem_limit_mb_min": MEM_LIMIT_MB_MIN,
             "mem_limit_mb_max": MEM_LIMIT_MB_MAX,
         },
-        # A 35B mapping 20 GB takes tens of seconds, and the console should say
-        # so before an operator turns on-demand loading on for one.
         "auto_load_note": ("自动加载大模型需要几十秒；辅助模型通常几秒"),
     }
 
@@ -539,7 +516,15 @@ async def update_model_settings(model_id: str, body: ModelSettingsBody,
         sent = body.model_fields_set
         entry = mgr.settings_for(model_id)
 
-        for field in ("idle_unload_min", "auto_load", "mem_limit_mb"):
+        from ..engine.cores import (
+            check_core_list,
+            check_multi_devices,
+            check_multi_mode,
+            check_pp_split,
+        )
+
+        for field in ("idle_unload_min", "auto_load", "mem_limit_mb",
+                      "core_list", "multi_mode", "multi_devices", "pp_split", "context_length"):
             if field not in sent:
                 continue
             value = getattr(body, field)
@@ -550,12 +535,41 @@ async def update_model_settings(model_id: str, body: ModelSettingsBody,
                         detail=f"idle_unload_min 必须是 0-{AUX_IDLE_UNLOAD_MAX_MIN} "
                                f"之间的整数或 null（0 表示不自动卸载），收到 {value!r}")
                 value = int(value)
-            if field == "mem_limit_mb" and value is not None:
+            elif field == "mem_limit_mb" and value is not None:
                 if isinstance(value, bool) or not MEM_LIMIT_MB_MIN <= int(value) <= MEM_LIMIT_MB_MAX:
                     raise HTTPException(
                         status_code=400,
                         detail=f"mem_limit_mb 必须是 {MEM_LIMIT_MB_MIN}-{MEM_LIMIT_MB_MAX} "
                                f"之间的整数或 null（null 表示用推算的默认值），收到 {value!r}")
+                value = int(value)
+            elif field == "core_list":
+                try:
+                    checked = check_core_list(value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                value = list(checked) if checked is not None else None
+            elif field == "multi_mode":
+                try:
+                    value = check_multi_mode(value) if value is not None else None
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            elif field == "multi_devices":
+                eff_mm = body.multi_mode if "multi_mode" in sent else entry.multi_mode
+                try:
+                    checked_devs = check_multi_devices(value, eff_mm or "none")
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                value = list(checked_devs) if checked_devs is not None else None
+            elif field == "pp_split":
+                try:
+                    value = check_pp_split(value)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            elif field == "context_length" and value is not None:
+                if isinstance(value, bool) or not 256 <= int(value) <= 262144:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"context_length 必须是 256-262144 之间的整数或 null，收到 {value!r}")
                 value = int(value)
             setattr(entry, field, value)
 
@@ -911,10 +925,6 @@ async def _apply_mem_limit(request: Request, info, *, limit_bytes: int | None = 
             timeout=10)
         if not isinstance(reply, dict):
             raise WorkerTransportError("worker 未返回配置确认")
-        if info.resident_budget is not None and limit_bytes is not None and "error" not in reply:
-            expected = max(0, limit_bytes - info.resident_budget.static)
-            if reply.get("mem_runtime_budget_bytes") != expected:
-                raise WorkerTransportError("worker 未确认请求的运行时额度")
         return reply
     except WorkerTransportError:
         # Not a refusal: the worker may have applied it. The caller settles this
@@ -926,8 +936,24 @@ async def _apply_mem_limit(request: Request, info, *, limit_bytes: int | None = 
 
 class LoadOptions(BaseModel):
     core_list: list[StrictInt] | None = Field(
-        default=None, examples=[[2, 3]],
-        description="连续升序的物理核编号，范围 0–3，数量须等于卷的 num_core。省略或 null 沿用服务默认设置。",
+        default=None, examples=[[0, 1]],
+        description="物理核编号（1/2/4 核组，范围 0–3）。省略或 null 沿用模型或服务默认设置。",
+    )
+    multi_mode: str | None = Field(
+        default=None, examples=["tp"],
+        description="多芯模式：none（单芯）/ tp（张量并行）/ pp（流水线并行）。",
+    )
+    multi_devices: list[StrictInt] | None = Field(
+        default=None, examples=[[0, 1]],
+        description="多芯设备 ID 列表（如 [0, 1] 或 [0, 1, 2, 3]）。",
+    )
+    pp_split: str | None = Field(
+        default=None, examples=["50,50"],
+        description="PP 分层比例（可选，如 '50,50'）。",
+    )
+    context_length: StrictInt | None = Field(
+        default=None, examples=[8192],
+        description="覆盖上下文长度（token）。",
     )
 
 
@@ -938,10 +964,19 @@ async def load_model(model_id: str, request: Request, options: LoadOptions | Non
     mgr = app.state.models
     mgr.refresh()
     try:
-        if options is not None and options.core_list is not None:
-            info = await mgr.load(model_id, core_list=options.core_list)
-        else:
-            info = await mgr.load(model_id)
+        kwargs = {}
+        if options is not None:
+            if options.core_list is not None:
+                kwargs["core_list"] = options.core_list
+            if options.multi_mode is not None:
+                kwargs["multi_mode"] = options.multi_mode
+            if options.multi_devices is not None:
+                kwargs["multi_devices"] = options.multi_devices
+            if options.pp_split is not None:
+                kwargs["pp_split"] = options.pp_split
+            if options.context_length is not None:
+                kwargs["context_length"] = options.context_length
+        info = await mgr.load(model_id, **kwargs)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except KeyError:
@@ -1305,9 +1340,6 @@ async def update_settings(body: SettingsBody, request: Request, _=Depends(requir
     """
     store = request.app.state.store
     mgr = request.app.state.models
-    if (body.max_concurrent_per_model is not None and body.max_concurrent_per_model > 1
-            and mgr.serial_concurrency_in_use()):
-        raise HTTPException(status_code=409, detail="请先卸载按单并发加载的 Huihui r10.2，再调整并发数")
     with store._lock:
         s = store.settings
         for f in _SETTING_FIELDS:
@@ -1501,18 +1533,22 @@ async def get_inference_record(record_id: str, request: Request, _=Depends(requi
 
 # -- playground ----------------------------------------------------------
 def _playground_params(body: ChatBody) -> dict:
-    """The console's effective sampling parameters.
-
-    Only what this endpoint really sends to the worker: the console has no
-    top_p/top_k/repetition_penalty controls, and recording them as ``null``
-    would read as "unknown" rather than "not applicable to this endpoint".
-    """
-    return {
+    """The console's effective sampling parameters."""
+    params: dict = {
         "max_tokens": body.max_tokens,
         "temperature": body.temperature,
         "stop": [],
         "enable_thinking": body.enable_thinking,
     }
+    if body.top_p is not None:
+        params["top_p"] = body.top_p
+    if body.top_k is not None:
+        params["top_k"] = body.top_k
+    if body.repetition_penalty is not None:
+        params["repetition_penalty"] = body.repetition_penalty
+    if body.seed is not None:
+        params["seed"] = body.seed
+    return params
 
 
 def _console_context(request: Request, body: ChatBody, *, req_id: str,
@@ -1547,7 +1583,9 @@ def _console_context(request: Request, body: ChatBody, *, req_id: str,
 
 
 async def _console_stream(client, req_id: str, prompt: str | list, images: list[str],
-                          params: dict, store, ctx) -> AsyncIterator[str]:
+                          params: dict, store, ctx, *,
+                          messages: list[dict] | None = None,
+                          enable_thinking: bool = False) -> AsyncIterator[str]:
     """The console's SSE body for one inference.
 
     Extracted from the route so it can be driven directly by a test: the
@@ -1606,10 +1644,19 @@ async def _console_stream(client, req_id: str, prompt: str | list, images: list[
             )
 
     try:
-        async for evt in client.generate(req_id, prompt, params, images or None):
+        from .openai_api import _call_generate
+
+        async for evt in _call_generate(
+            client, req_id, prompt, params, images or None,
+            messages=messages,
+            enable_thinking=enable_thinking,
+        ):
             if evt["op"] == "delta":
-                emitted.append(evt["text"])
-                yield f"data: {json.dumps({'text': evt['text']})}\n\n"
+                if evt.get("reasoning_content"):
+                    yield f"data: {json.dumps({'reasoning_content': evt['reasoning_content']})}\n\n"
+                if evt.get("text"):
+                    emitted.append(evt["text"])
+                    yield f"data: {json.dumps({'text': evt['text']})}\n\n"
             elif evt["op"] == "done":
                 done = evt
                 yield f"data: {json.dumps({'done': True, **{k: evt.get(k) for k in ('prompt_tokens','completion_tokens','cached_tokens','first_token_latency_s','decode_tps','finish_reason')}})}\n\n"
@@ -1658,24 +1705,23 @@ async def playground_chat_stream(body: ChatBody, request: Request, _=Depends(req
     # generate op, and a 400 naming /v1/embeddings is a better answer than the
     # worker's "unknown op".
     info, client = await _resolve_model(request, body.model, expect=CHAT_KINDS)
-    params = {"max_tokens": body.max_tokens, "temperature": body.temperature, "stop": []}
+    params = _playground_params(body)
 
     store = request.app.state.store
 
-    prompt, images = _playground_request(
-        body,
-        ocr_vl=info.kind == "ocr_vl",
-        qwen4=getattr(info, "qwen4_volume", False),
-    )
+    prompt, images = _playground_request(body)
+    serialized_messages = _playground_serialized_messages(body)
 
     req_id = uuid.uuid4().hex
-    # Created when the request is dispatched, at the instant the inference
-    # starts: everything above is validation, which never reaches the NPU.
     ctx = _console_context(request, body, req_id=req_id, model=info.model_id,
                            prompt=prompt)
 
     return StreamingResponse(
-        _console_stream(client, req_id, prompt, images, params, store, ctx),
+        _console_stream(
+            client, req_id, prompt, images, params, store, ctx,
+            messages=serialized_messages,
+            enable_thinking=body.enable_thinking,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -1683,36 +1729,30 @@ async def playground_chat_stream(body: ChatBody, request: Request, _=Depends(req
 
 @router.post("/chat")
 async def playground_chat(body: ChatBody, request: Request, _=Depends(require_admin)):
-    """Same path as /v1/chat/completions, for the built-in test dialog.
-
-    Kept separate so the console can drive a model without minting an API key.
-    """
+    """Same path as /v1/chat/completions, for the built-in test dialog."""
     from ..core.inference_log import STATUS_ERROR, STATUS_OK
     from .openai_api import CHAT_KINDS, _resolve_model
 
-    # Both console chat routes are chat-only: an embedding model has no
-    # generate op, and a 400 naming /v1/embeddings is a better answer than the
-    # worker's "unknown op".
     info, client = await _resolve_model(request, body.model, expect=CHAT_KINDS)
     import uuid
 
     req_id = uuid.uuid4().hex
-    prompt, images = _playground_request(
-        body,
-        ocr_vl=info.kind == "ocr_vl",
-        qwen4=getattr(info, "qwen4_volume", False),
-    )
+    prompt, images = _playground_request(body)
+    serialized_messages = _playground_serialized_messages(body)
+    params = _playground_params(body)
     ctx = _console_context(request, body, req_id=req_id, model=info.model_id,
                            prompt=prompt)
     text_parts: list[str] = []
     done: dict = {}
     try:
-        async for evt in client.generate(
-            req_id, prompt,
-            {"max_tokens": body.max_tokens, "temperature": body.temperature, "stop": []},
-            images or None,
+        from .openai_api import _call_generate
+
+        async for evt in _call_generate(
+            client, req_id, prompt, params, images or None,
+            messages=serialized_messages,
+            enable_thinking=body.enable_thinking,
         ):
-            if evt["op"] == "delta":
+            if evt["op"] == "delta" and evt.get("text"):
                 text_parts.append(evt["text"])
             elif evt["op"] == "done":
                 done = evt
@@ -1797,28 +1837,7 @@ async def console_ocr(request: Request, _=Depends(require_admin)):
 @router.post("/test/chat/completions")
 async def console_chat_completions(body: ChatCompletionRequest, request: Request,
                                    _=Depends(require_admin)):
-    """The OpenAI chat route, for kinds /api/chat* does not serve.
-
-    /api/chat/stream is chat-only by contract (it renders the console's own
-    prompt shape). A vision-OCR model is driven with OpenAI's vision message
-    format through /v1/chat/completions, so the console calls that handler and
-    gets exactly the kind rules it applies.
-    """
+    """The OpenAI chat route, for console callers using cookie auth."""
     from . import openai_api
 
     return await openai_api.chat_completions(body, request, key_id="")
-
-
-@router.post("/test/decisions")
-async def console_decisions(request: Request, _=Depends(require_admin)):
-    """Valen's ``/v1/decisions``, driven by the console's own cookie.
-
-    Read from the request rather than typed as a pydantic body, exactly like
-    ``/api/test/ocr``: the body's contract is the *official* Valen one and its
-    validator is ``app.api.decisions`` (it reproduces ``valen_sdk.protocol``),
-    so a pydantic model here would be a second definition that could disagree
-    with the one the client's own error messages come from.
-    """
-    from . import openai_api
-
-    return await openai_api.decisions(request, key_id="")

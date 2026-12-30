@@ -920,21 +920,14 @@ def _ws_impl() -> str | None:
     return None
 
 
-def _default_lib() -> str:
-    """The release ships lib/; a source checkout builds into native/build/."""
-    for cand in (BASE / "lib" / "libcv84x6_llm.so",
-                 BASE / "native" / "build" / "libcv84x6_llm.so"):
-        if cand.exists():
-            return str(cand)
-    return str(BASE / "lib" / "libcv84x6_llm.so")
-
-
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
+    # "native" is accepted as a compatibility alias for "gguf" so an in-place
+    # upgrade from v0.6.76 preserves an existing etc/server.env untouched.
     p.add_argument("--backend", default=os.environ.get("CV84X6_BACKEND", "mock"),
-                   choices=["mock", "sail", "native"])
+                   choices=["mock", "gguf", "native"])
     p.add_argument("--data-dir", default=None)
     p.add_argument("--models-dir", default=None)
     p.add_argument("--data-root", default=os.environ.get("CV84X6_DATA_ROOT") or None,
@@ -953,12 +946,11 @@ def main() -> int:
                    help="at most this many chat models loaded at once; 0 = no limit "
                         "(default; CV84X6_MAX_LOADED in server.env)")
     p.add_argument("--context-length", type=int, default=None,
-                   help="mock backend only")
+                   help="override context length for loaded models")
     p.add_argument("--core-list", "--core_list", type=parse_core_list,
                    default=os.environ.get("CV84X6_CORE_LIST") or None,
-                   help="default contiguous TPU IDs for native workers, e.g. 2,3")
-    p.add_argument("--native-lib", default=os.environ.get("CV84X6_LLM_LIB") or _default_lib(),
-        help="path to libcv84x6_llm.so (native backend)")
+                   help="default contiguous TPU core IDs for GGUF workers, e.g. 0,1 or 2,3")
+    p.add_argument("--native-lib", default=None, help=argparse.SUPPRESS)
     p.add_argument("--public-origin", default=os.environ.get("CV84X6_PUBLIC_ORIGIN") or None,
         help="the origin operators reach this console on (e.g. "
              "http://172.26.166.96:18080). Passed to agents whose config names "
@@ -972,15 +964,18 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    backend_kind = "gguf" if args.backend == "native" else args.backend
+    if args.backend == "native":
+        logger.warning("CV84X6_BACKEND=native 已自动映射为 gguf（v1.0.0 全量 GGUF 架构）")
+
     import uvicorn
 
     app = create_app(
         data_dir=args.data_dir,
         models_dir=args.models_dir,
-        backend_kind=args.backend,
+        backend_kind=backend_kind,
         max_loaded=args.max_loaded,
         context_length_override=args.context_length,
-        native_lib=args.native_lib,
         core_list=args.core_list,
         data_root=Path(args.data_root) if args.data_root else None,
         env_file=Path(args.env_file) if args.env_file else None,

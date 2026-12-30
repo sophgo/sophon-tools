@@ -30,16 +30,16 @@ ROOT = Path(__file__).resolve().parent.parent
 IMG = ROOT / "tests" / "data" / "ocr" / "img"
 
 BMODELS = {
-    "embed-model": ["qwen3-embedding-0.6b_bf16_seq8192_4core_static.bmodel"],
-    "rerank-model": ["bge-reranker-v2-m3_bf16_seq2048_4core_static.bmodel"],
-    "asr-model": ["qwen3-asr-0.6b_bf16_seq1024_4core_static.bmodel"],
+    "embed-model": ["qwen3-embedding-0.6b_bf16_seq8192_4core_static.gguf"],
+    "rerank-model": ["bge-reranker-v2-m3_bf16_seq2048_4core_static.gguf"],
+    "asr-model": ["qwen3-asr-0.6b_bf16_seq1024_4core_static.gguf"],
     "ocr-model": [
-        "ppocrv6-medium-det_f16_736_bm1684x2_static_20261103.bmodel",
-        "ppocrv6-medium-rec_f16_48x320_bm1684x2_static_20261103.bmodel",
-        "ppocrv6-medium-rec_f16_48x640_bm1684x2_static_20261103.bmodel",
-        "ppocrv6-medium-rec_f16_48x1600_bm1684x2_static_20261103.bmodel",
+        "paddleocr-vl-det_f16_736_bm1684x2_static_20261103.gguf",
+        "paddleocr-vl-rec_f16_48x320_bm1684x2_static_20261103.gguf",
+        "paddleocr-vl-rec_f16_48x640_bm1684x2_static_20261103.gguf",
+        "paddleocr-vl-rec_f16_48x1600_bm1684x2_static_20261103.gguf",
     ],
-    "chat-model": ["qwen3.6-35b-a3b-int4-autow4bf16_seq2048_4core_dynamic.bmodel"],
+    "chat-model": ["qwen3.6-35b-a3b-int4-autow4bf16_seq2048_4core_dynamic.gguf"],
 }
 
 

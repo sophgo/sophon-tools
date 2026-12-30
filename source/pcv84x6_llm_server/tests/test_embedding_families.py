@@ -70,7 +70,7 @@ def _sibling_catalogue_entry(monkeypatch):
             "id": SHORT_ID,
             "kind": "embedding",
             "title": "synthetic seq512 sibling",
-            "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/synthetic_seq512.bmodel",
+            "dfss": "open@sophgo.com:/tools/cv84x6_llm_server/synthetic_seq512.gguf",
             "context": 512,
             "vector_family": LONG_ID,
         }
@@ -80,7 +80,7 @@ def _sibling_catalogue_entry(monkeypatch):
 def make_model(root: Path, name: str, bmodel: str, context: str) -> Path:
     d = root / name
     (d / "config").mkdir(parents=True)
-    (d / f"{bmodel}_{context}_4core_static.bmodel").write_bytes(b"\x00" * 4096)
+    (d / f"{bmodel}_{context}_4core_static.gguf").write_bytes(b"\x00" * 4096)
     (d / "config" / "config.json").write_text("{}")
     return d
 

@@ -112,8 +112,61 @@ class FakeDfss:
         return self
 
 
+_SYNTHETIC_TAGGED_CATALOG: list[dict] = [
+    {
+        "id": "qwen3-asr-0.6b",
+        "kind": "asr",
+        "title": "Qwen3-ASR-0.6B (synthetic tagged GGUF test entry)",
+        "dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/qwen3-asr-0.6b.gguf",
+        "dflag": "cv84x6_llm_qwen3-asr-0.6b",
+        "md5": "0" * 32,
+        "size_bytes": 1024,
+    },
+    {
+        "id": "qwen3-reranker-0.6b",
+        "kind": "rerank",
+        "title": "Qwen3-Reranker-0.6B (synthetic untagged GGUF test entry)",
+        "dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/qwen3-reranker-0.6b.gguf",
+        "md5": "1" * 32,
+        "size_bytes": 1024,
+    },
+    {
+        "id": "qwen3-embedding-0.6b",
+        "kind": "embedding",
+        "title": "Qwen3-Embedding-0.6B (synthetic tagged GGUF test entry)",
+        "dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/qwen3-embedding-0.6b.gguf",
+        "dflag": "cv84x6_llm_qwen3-embedding-0.6b",
+        "md5": "2" * 32,
+        "size_bytes": 1024,
+    },
+    {
+        "id": "ppocrv6-medium",
+        "kind": "ocr",
+        "title": "Multi-file tagged GGUF test entry",
+        "dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/ocr-det.gguf",
+        "files": [
+            {"dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/ocr-det.gguf",
+             "size_bytes": 512, "md5": "3" * 32, "dflag": None},
+            {"dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/ocr-rec.gguf",
+             "size_bytes": 512, "md5": "4" * 32, "dflag": None},
+            {"dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/ocr-enc.gguf",
+             "size_bytes": 512, "md5": "5" * 32, "dflag": None},
+            {"dfss": "open@sophgo.com:/open/ext_model_information/LLM/GGUF/ocr-dec.gguf",
+             "size_bytes": 512, "md5": "6" * 32, "dflag": None},
+        ],
+        "size_bytes": 2048,
+    },
+]
+
+
+@pytest.fixture(autouse=True)
+def _inject_tagged_catalog(monkeypatch):
+    """Inject synthetic tagged GGUF entries so --dflag transport tests run against real downloader logic."""
+    monkeypatch.setattr(dl, "CATALOG", [*dl.CATALOG, *_SYNTHETIC_TAGGED_CATALOG])
+
+
 def _entry(model_id: str = "qwen3-asr-0.6b") -> dict:
-    """A real catalogue entry, copied so a test can edit it."""
+    """A catalogue entry, copied so a test can edit it."""
     entry = catalog_entry(model_id)
     assert entry is not None
     return json.loads(json.dumps(entry))
@@ -141,21 +194,21 @@ def _with_digest(entry: dict, payload: bytes) -> dict:
 def test_a_sidecar_yields_the_digest_and_the_real_file_name():
     """``md5sum``'s format, which is what the publisher writes."""
     parsed = parse_sidecar(
-        "8df49b25d6ab7775bb86961c3e407465  qwen3-asr-0.6b_bf16_seq1024_x.bmodel\n")
+        "8df49b25d6ab7775bb86961c3e407465  qwen3-asr-0.6b_bf16_seq1024_x.gguf\n")
     assert parsed == ("8df49b25d6ab7775bb86961c3e407465",
-                      "qwen3-asr-0.6b_bf16_seq1024_x.bmodel")
+                      "qwen3-asr-0.6b_bf16_seq1024_x.gguf")
 
 
 def test_a_sidecar_is_read_past_blank_lines_and_a_binary_marker():
-    assert parse_sidecar("\n\n  1234567890abcdef1234567890abcdef *m.bmodel  \n") == (
-        "1234567890abcdef1234567890abcdef", "m.bmodel")
+    assert parse_sidecar("\n\n  1234567890abcdef1234567890abcdef *m.gguf  \n") == (
+        "1234567890abcdef1234567890abcdef", "m.gguf")
 
 
 def test_a_sidecar_without_a_digest_is_rejected():
     """Better no metadata than a digest of the wrong shape used as one."""
     assert parse_sidecar("") is None
-    assert parse_sidecar("not a digest  m.bmodel") is None
-    assert parse_sidecar("deadbeef  m.bmodel") is None  # too short to be md5
+    assert parse_sidecar("not a digest  m.gguf") is None
+    assert parse_sidecar("deadbeef  m.gguf") is None  # too short to be md5
 
 
 def test_a_sidecar_never_yields_a_path():
@@ -169,7 +222,7 @@ async def test_a_tag_install_verifies_against_the_sidecar(tmp_path, monkeypatch)
     """The happy path: sidecar first, model second, digest checked, renamed in."""
     entry = _entry()
     body = b"model-bytes" * 100
-    fake = FakeDfss({entry["dflag"]: ("real-name.bmodel", body)}).install(monkeypatch)
+    fake = FakeDfss({entry["dflag"]: ("real-name.gguf", body)}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_dfss(entry["dfss"], entry["id"], files=[entry])
     await dm._tasks[job.id]
@@ -177,7 +230,7 @@ async def test_a_tag_install_verifies_against_the_sidecar(tmp_path, monkeypatch)
     assert job.state == "done", job.message
     # The *real* file name, not the one the catalogue guessed: a tag is how a
     # new build with a new name reaches a board that never heard of it.
-    assert (tmp_path / "models" / entry["id"] / "real-name.bmodel").read_bytes() == body
+    assert (tmp_path / "models" / entry["id"] / "real-name.gguf").read_bytes() == body
     assert "标签" in job.message and "md5 校验通过" in job.message
     assert job.transport == "dflag"
     # The sidecar was fetched before the model, from the tag's own name.
@@ -189,7 +242,7 @@ async def test_a_digest_mismatch_installs_nothing(tmp_path, monkeypatch):
     """A tag that serves a truncated file must not become a model."""
     entry = _entry()
     body = b"good" * 100
-    fake = FakeDfss({entry["dflag"]: ("m.bmodel", body)}).install(monkeypatch)
+    fake = FakeDfss({entry["dflag"]: ("m.gguf", body)}).install(monkeypatch)
 
     # The sidecar declares the truth; make the *catalogue* disagree, which is
     # the case where the two sources have drifted.
@@ -223,10 +276,10 @@ async def test_a_tag_that_serves_a_different_name_than_its_sidecar_is_refused(
     """
     entry = _entry()
     body = b"x" * 64
-    fake = FakeDfss({entry["dflag"]: ("m.bmodel", body)}).install(monkeypatch)
+    fake = FakeDfss({entry["dflag"]: ("m.gguf", body)}).install(monkeypatch)
 
     async def lying_sidecar(tag, scratch, on_line):
-        return hashlib.md5(body).hexdigest(), "a-different-name.bmodel"
+        return hashlib.md5(body).hexdigest(), "a-different-name.gguf"
 
     monkeypatch.setattr(dl, "_fetch_sidecar", lying_sidecar)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
@@ -248,14 +301,14 @@ async def test_a_missing_sidecar_falls_back_to_the_catalogue_digest(tmp_path, mo
     body = b"y" * 128
     _with_digest(entry, body)
     # The model tag resolves, the sidecar tag does not.
-    fake = FakeDfss({entry["dflag"]: ("m.bmodel", body)},
+    fake = FakeDfss({entry["dflag"]: ("m.gguf", body)},
                     fail_tags={entry["dflag"] + DFLAG_MD5_SUFFIX}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_dfss(entry["dfss"], entry["id"], files=[entry])
     await dm._tasks[job.id]
 
     assert job.state == "done", job.message
-    assert (tmp_path / "models" / entry["id"] / "m.bmodel").read_bytes() == body
+    assert (tmp_path / "models" / entry["id"] / "m.gguf").read_bytes() == body
     assert ("flag", entry["dflag"] + DFLAG_MD5_SUFFIX) in fake.calls
 
 
@@ -268,7 +321,7 @@ async def test_a_missing_sidecar_and_no_catalogue_digest_refuses_the_file(tmp_pa
     entry = _entry()
     entry["md5"] = None
     body = b"z" * 32
-    FakeDfss({entry["dflag"]: ("m.bmodel", body)},
+    FakeDfss({entry["dflag"]: ("m.gguf", body)},
              fail_tags={entry["dflag"] + DFLAG_MD5_SUFFIX}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_dfss(entry["dfss"], entry["id"], files=[entry])
@@ -335,13 +388,13 @@ async def test_a_tag_that_fails_mid_transfer_falls_back_to_the_fixed_url(tmp_pat
     entry = _entry()
     body = b"h" * 64
     _with_digest(entry, body)
-    fake = FakeDfss({entry["dflag"]: ("m.bmodel", body)}).install(monkeypatch)
+    fake = FakeDfss({entry["dflag"]: ("m.gguf", body)}).install(monkeypatch)
 
     async def broken(tag, dest_dir, on_line=None):
         if tag == entry["dflag"]:
             # A truncated file is left behind on purpose: the fallback must not
             # be able to mistake it for the file the URL download produces.
-            (Path(dest_dir) / "m.bmodel").write_bytes(b"half")
+            (Path(dest_dir) / "m.gguf").write_bytes(b"half")
             return 1, ["ERROR main.cpp:1300: write failed (No space left on device)"]
         return await fake.run_flag(tag, dest_dir, on_line)
 
@@ -366,7 +419,7 @@ async def test_a_tag_that_fails_on_a_disk_that_fills_falls_back(tmp_path, monkey
     entry = _entry()
     body = b"k" * 32
     _with_digest(entry, body)
-    fake = FakeDfss({entry["dflag"]: ("m.bmodel", body)},
+    fake = FakeDfss({entry["dflag"]: ("m.gguf", body)},
                     fail_tags={entry["dflag"], entry["dflag"] + DFLAG_MD5_SUFFIX})
     url_name = entry["dfss"].rsplit("/", 1)[-1]
     fake.tags["placeholder"] = (url_name, body)
@@ -397,7 +450,7 @@ async def test_every_file_of_an_ocr_entry_goes_through_its_own_tag(tmp_path, mon
     entry = _tagged_ocr()
     files = catalog_file_set(entry)
     assert len(files) == OCR_FILE_COUNT and all(f["dflag"] for f in files)
-    tags = {f["dflag"]: (f"served-{i}.bmodel".replace("served", "m"), b"body-%d" % i)
+    tags = {f["dflag"]: (f"served-{i}.gguf".replace("served", "m"), b"body-%d" % i)
             for i, f in enumerate(files)}
     FakeDfss(tags).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
@@ -416,7 +469,7 @@ async def test_one_unusable_tag_does_not_stop_the_others(tmp_path, monkeypatch):
     """Per-file fallback, reported as partial: three tags, one fixed URL."""
     entry = _tagged_ocr()
     files = catalog_file_set(entry)
-    tags = {f["dflag"]: (f"m{i}.bmodel", b"body-%d" % i) for i, f in enumerate(files)}
+    tags = {f["dflag"]: (f"m{i}.gguf", b"body-%d" % i) for i, f in enumerate(files)}
     dead = files[2]["dflag"]
     fake = FakeDfss(tags, fail_tags={dead}).install(monkeypatch)
     # The URL path has to be able to serve the missing one for the job to finish.
@@ -433,8 +486,8 @@ async def test_one_unusable_tag_does_not_stop_the_others(tmp_path, monkeypatch):
 # -- the tag index --------------------------------------------------------
 def test_the_index_maps_tags_to_the_file_name_they_point_at():
     flags = DfssFlags()
-    flags.tags = {"a": "tools/x/model_v2.bmodel", "b": "tools/x/side.md5"}
-    assert flags.tag_filename("a") == "model_v2.bmodel"
+    flags.tags = {"a": "tools/x/model_v2.gguf", "b": "tools/x/side.md5"}
+    assert flags.tag_filename("a") == "model_v2.gguf"
     assert flags.tag_filename("missing") is None
 
 
@@ -446,12 +499,12 @@ async def test_a_refresh_populates_the_cache_and_is_reused(tmp_path, monkeypatch
     async def fake_run(target, dest_dir, on_line=None, bootstrap=True):
         calls.append(target)
         (Path(dest_dir) / ".dfss_flags").write_text(json.dumps(
-            {"t": {"filepath": "tools/x/m.bmodel"}}))
+            {"t": {"filepath": "tools/x/m.gguf"}}))
         return 0, ["ok"]
 
     monkeypatch.setattr(dl, "run_dfss", fake_run)
-    assert await flags.refresh() == {"t": "tools/x/m.bmodel"}
-    assert await flags.refresh() == {"t": "tools/x/m.bmodel"}
+    assert await flags.refresh() == {"t": "tools/x/m.gguf"}
+    assert await flags.refresh() == {"t": "tools/x/m.gguf"}
     assert len(calls) == 1, "the second read must come from the cache"
     assert flags.fresh()
     # force=True is what the background refresher uses.
@@ -470,9 +523,9 @@ async def test_an_offline_board_keeps_the_catalogue_working(tmp_path, monkeypatc
     assert await flags.refresh() == {}
     assert flags.error and "network unreachable" in flags.error
     # And a stale-but-present cache survives a failed refresh.
-    flags.tags = {"t": "a/m.bmodel"}
+    flags.tags = {"t": "a/m.gguf"}
     flags.fetched_at = -1e9
-    assert await flags.refresh() == {"t": "a/m.bmodel"}
+    assert await flags.refresh() == {"t": "a/m.gguf"}
 
 
 async def test_a_malformed_index_is_rejected_rather_than_half_read(tmp_path, monkeypatch):
@@ -495,9 +548,9 @@ def test_the_terminal_download_does_not_wait_for_the_index():
     download is what would turn a dead dfss route into a hanging console.
     """
     flags = DfssFlags()
-    flags.tags = {"t": "a/m.bmodel"}
+    flags.tags = {"t": "a/m.gguf"}
     flags.fetched_at = 1e18  # fresh
-    assert flags.schedule_refresh() == {"t": "a/m.bmodel"}
+    assert flags.schedule_refresh() == {"t": "a/m.gguf"}
 
 
 # -- "有新版本" ------------------------------------------------------------
@@ -511,32 +564,32 @@ def _installed(tmp_path: Path, model_id: str, *names: str) -> Path:
 
 def test_a_matching_name_is_up_to_date(tmp_path):
     entry = _entry("qwen3-asr-0.6b")
-    directory = _installed(tmp_path, entry["id"], "m_v2.bmodel")
+    directory = _installed(tmp_path, entry["id"], "m_v2.gguf")
     flags = DfssFlags()
-    flags.tags = {entry["dflag"]: "tools/x/m_v2.bmodel"}
+    flags.tags = {entry["dflag"]: "tools/x/m_v2.gguf"}
     status = update_status(entry, directory, flags)
     assert status is not None
     assert status["update_available"] is False
-    assert status["latest_file"] == "m_v2.bmodel"
+    assert status["latest_file"] == "m_v2.gguf"
 
 
 def test_a_different_name_means_an_update(tmp_path):
     """The published name changed: the tag now points at a build we do not have."""
     entry = _entry("qwen3-asr-0.6b")
-    directory = _installed(tmp_path, entry["id"], "m_v1.bmodel")
+    directory = _installed(tmp_path, entry["id"], "m_v1.gguf")
     flags = DfssFlags()
-    flags.tags = {entry["dflag"]: "tools/x/m_v2.bmodel"}
+    flags.tags = {entry["dflag"]: "tools/x/m_v2.gguf"}
     status = update_status(entry, directory, flags)
     assert status["update_available"] is True
-    assert status["latest_file"] == "m_v2.bmodel"
-    assert status["missing_files"] == ["m_v2.bmodel"]
+    assert status["latest_file"] == "m_v2.gguf"
+    assert status["missing_files"] == ["m_v2.gguf"]
 
 
 def test_one_stale_file_of_a_set_means_an_update(tmp_path):
     """All but one current is still not the released build."""
     entry = _tagged_ocr()
     files = catalog_file_set(entry)
-    names = [f"a{i}.bmodel" for i in range(OCR_FILE_COUNT)]
+    names = [f"a{i}.gguf" for i in range(OCR_FILE_COUNT)]
     directory = _installed(tmp_path, entry["id"], *names[:-1])
     flags = DfssFlags()
     flags.tags = {f["dflag"]: f"tools/x/{name}"
@@ -578,7 +631,7 @@ def test_a_directory_missing_only_the_layout_model_reports_an_update(tmp_path):
 def test_no_index_means_no_claim(tmp_path):
     """None, not False: a check that could not run must not read as "up to date"."""
     entry = _entry("qwen3-asr-0.6b")
-    directory = _installed(tmp_path, entry["id"], "m.bmodel")
+    directory = _installed(tmp_path, entry["id"], "m.gguf")
     assert update_status(entry, directory, DfssFlags()) is None
 
 
@@ -586,9 +639,9 @@ def test_a_vendor_entry_without_a_tag_is_not_checked(tmp_path):
     """Multi-file packages without a single-file dflag have no tag to compare."""
     entry = _entry("qwen3-reranker-0.6b")
     assert "dflag" not in entry
-    directory = _installed(tmp_path, entry["id"], "m.bmodel")
+    directory = _installed(tmp_path, entry["id"], "m.gguf")
     flags = DfssFlags()
-    flags.tags = {"cv84x6_llm_unrelated": "x/y.bmodel"}
+    flags.tags = {"cv84x6_llm_unrelated": "x/y.gguf"}
     assert update_status(entry, directory, flags) is None
 
 
@@ -603,13 +656,13 @@ def test_the_embedding_model_is_now_offered_as_an_update(tmp_path):
     """
     entry = _entry("qwen3-embedding-0.6b")
     assert entry["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b"
-    installed = "qwen3-embedding-0.6b_bf16_seq8192_bm1684x2_4core_static_20260920_184312.bmodel"
+    installed = "qwen3-embedding-0.6b_bf16_seq8192_bm1684x2_4core_static_20260920_184312.gguf"
     directory = _installed(tmp_path, entry["id"], installed)
     flags = DfssFlags()
     flags.tags = {
         entry["dflag"]:
             "tools/cv84x6_llm_server/"
-            "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel",
+            "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.gguf",
     }
     status = update_status(entry, directory, flags)
     assert status is not None, "the new build must be offered"
@@ -619,9 +672,9 @@ def test_the_embedding_model_is_now_offered_as_an_update(tmp_path):
 def test_a_tag_the_index_does_not_know_is_not_a_verdict(tmp_path):
     """A tag still being scanned must not make every board report an update."""
     entry = _entry("qwen3-asr-0.6b")
-    directory = _installed(tmp_path, entry["id"], "m.bmodel")
+    directory = _installed(tmp_path, entry["id"], "m.gguf")
     flags = DfssFlags()
-    flags.tags = {"some-other-tag": "a/m.bmodel"}
+    flags.tags = {"some-other-tag": "a/m.gguf"}
     assert update_status(entry, directory, flags) is None
 
 
@@ -635,15 +688,15 @@ def test_embedding_tag_ignores_unrelated_sibling_tag(tmp_path):
     assert long_entry["dflag"] == "cv84x6_llm_qwen3-embedding-0.6b"
 
     directory = _installed(tmp_path, long_entry["id"],
-                           "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel")
+                           "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.gguf")
     flags = DfssFlags()
     flags.tags = {
         long_entry["dflag"]:
             "tools/cv84x6_llm_server/"
-            "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.bmodel",
+            "qwen3-embedding-0.6b_bf16_seq2048_bm1684x2_4core_static_20261108_011851.gguf",
         "cv84x6_llm_qwen3-embedding-0.6b-seq512":
             "tools/cv84x6_llm_server/"
-            "qwen3-embedding-0.6b_bf16_seq512_bm1684x2_4core_static_20261108_045357.bmodel",
+            "qwen3-embedding-0.6b_bf16_seq512_bm1684x2_4core_static_20261108_045357.gguf",
     }
     status = update_status(long_entry, directory, flags)
     assert status is not None
@@ -656,7 +709,7 @@ def test_embedding_tag_ignores_unrelated_sibling_tag(tmp_path):
 async def _installed_entry(tmp_path: Path, model_id: str = "qwen3-asr-0.6b"):
     """An installed model holding the old build, plus the entry for it."""
     entry = _entry(model_id)
-    old_name = "old-build.bmodel"
+    old_name = "old-build.gguf"
     _installed(tmp_path, model_id, old_name)
     return entry, tmp_path / "models" / model_id / old_name
 
@@ -669,15 +722,15 @@ async def test_an_update_replaces_the_old_build(tmp_path, monkeypatch):
     """
     entry, old = await _installed_entry(tmp_path)
     new_body = b"n" * 256
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", new_body)}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", new_body)}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_update(entry)
     await dm._tasks[job.id]
 
     assert job.state == "done", job.message
     directory = tmp_path / "models" / entry["id"]
-    assert sorted(p.name for p in directory.iterdir()) == ["new-build.bmodel"]
-    assert (directory / "new-build.bmodel").read_bytes() == new_body
+    assert sorted(p.name for p in directory.iterdir()) == ["new-build.gguf"]
+    assert (directory / "new-build.gguf").read_bytes() == new_body
     assert not old.exists()
     assert "已删除旧文件" in job.message
 
@@ -687,7 +740,7 @@ async def test_a_failed_update_leaves_the_installed_build_alone(tmp_path, monkey
     entry, old = await _installed_entry(tmp_path)
     body = b"q" * 64
     _with_digest(entry, body)
-    fake = FakeDfss({entry["dflag"]: ("new-build.bmodel", body)},
+    fake = FakeDfss({entry["dflag"]: ("new-build.gguf", body)},
                     fail_tags={entry["dflag"], entry["dflag"] + DFLAG_MD5_SUFFIX})
     fake.install(monkeypatch)
     # And the fixed URL is dead too, so nothing can arrive.
@@ -697,7 +750,7 @@ async def test_a_failed_update_leaves_the_installed_build_alone(tmp_path, monkey
 
     assert job.state == "error"
     assert old.read_bytes() == b"x"
-    assert sorted(p.name for p in old.parent.iterdir()) == ["old-build.bmodel"]
+    assert sorted(p.name for p in old.parent.iterdir()) == ["old-build.gguf"]
     assert dm.active_names() == set()
 
 
@@ -711,10 +764,10 @@ async def test_an_update_is_locked_while_it_runs(tmp_path, monkeypatch):
         entered.set()
         await release.wait()
         if tag.endswith(DFLAG_MD5_SUFFIX):
-            (Path(dest_dir) / "new-build.bmodel.md5").write_text(
-                f"{hashlib.md5(b'n').hexdigest()}  new-build.bmodel\n")
+            (Path(dest_dir) / "new-build.gguf.md5").write_text(
+                f"{hashlib.md5(b'n').hexdigest()}  new-build.gguf\n")
         else:
-            (Path(dest_dir) / "new-build.bmodel").write_bytes(b"n")
+            (Path(dest_dir) / "new-build.gguf").write_bytes(b"n")
         return 0, ["ok"]
 
     async def ensure(on_line=None, **_kw):
@@ -763,10 +816,10 @@ def test_the_catalogue_reports_an_available_update(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     models = tmp_path / "models"
-    _installed(tmp_path, "qwen3-asr-0.6b", "old-build.bmodel")
+    _installed(tmp_path, "qwen3-asr-0.6b", "old-build.gguf")
     entry = _entry("qwen3-asr-0.6b")
     app = _app(tmp_path, monkeypatch)
-    app.state.downloads.flags.tags = {entry["dflag"]: "tools/x/new-build.bmodel"}
+    app.state.downloads.flags.tags = {entry["dflag"]: "tools/x/new-build.gguf"}
     app.state.downloads.flags.fetched_at = 1e18  # fresh, so nothing is fetched
     with TestClient(app) as client:
         _login(client)
@@ -774,7 +827,7 @@ def test_the_catalogue_reports_an_available_update(tmp_path, monkeypatch):
     row = rows["qwen3-asr-0.6b"]
     assert row["installed"] is True
     assert row["update_available"] is True
-    assert row["latest_file"] == "new-build.bmodel"
+    assert row["latest_file"] == "new-build.gguf"
 
 
 def test_the_catalogue_says_nothing_when_it_cannot_check(tmp_path, monkeypatch):
@@ -785,7 +838,7 @@ def test_the_catalogue_says_nothing_when_it_cannot_check(tmp_path, monkeypatch):
     """
     from fastapi.testclient import TestClient
 
-    _installed(tmp_path, "qwen3-asr-0.6b", "m.bmodel")
+    _installed(tmp_path, "qwen3-asr-0.6b", "m.gguf")
     app = _app(tmp_path, monkeypatch)
 
     async def dead(target, dest_dir, on_line=None, bootstrap=True):
@@ -806,7 +859,7 @@ def test_updating_a_loaded_model_is_refused_with_409(tmp_path, monkeypatch):
     """A worker has the bmodel mapped; replacing it is corruption, not upgrade."""
     from fastapi.testclient import TestClient
 
-    _installed(tmp_path, "qwen3-asr-0.6b", "m.bmodel")
+    _installed(tmp_path, "qwen3-asr-0.6b", "m.gguf")
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         _login(client)
@@ -833,7 +886,7 @@ def test_updating_a_model_outside_the_catalogue_is_400(tmp_path, monkeypatch):
     """An operator's hand-imported model has no tag, so there is nothing to fetch."""
     from fastapi.testclient import TestClient
 
-    _installed(tmp_path, "my-own-model", "m.bmodel")
+    _installed(tmp_path, "my-own-model", "m.gguf")
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
         _login(client)
@@ -848,10 +901,10 @@ def test_the_update_route_downloads_and_swaps(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     entry = _entry("qwen3-asr-0.6b")
-    _installed(tmp_path, entry["id"], "old-build.bmodel")
-    old = tmp_path / "models" / entry["id"] / "old-build.bmodel"
+    _installed(tmp_path, entry["id"], "old-build.gguf")
+    old = tmp_path / "models" / entry["id"] / "old-build.gguf"
     new_body = b"z" * 512
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", new_body)}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", new_body)}).install(monkeypatch)
 
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
@@ -870,7 +923,7 @@ def test_the_update_route_downloads_and_swaps(tmp_path, monkeypatch):
             _time.sleep(0.02)
     assert state["state"] == "done", state["message"]
     directory = tmp_path / "models" / entry["id"]
-    assert sorted(p.name for p in directory.iterdir()) == ["new-build.bmodel"]
+    assert sorted(p.name for p in directory.iterdir()) == ["new-build.gguf"]
     assert not old.exists()
 
 
@@ -878,13 +931,13 @@ def test_the_update_route_downloads_and_swaps(tmp_path, monkeypatch):
 async def test_an_update_rescans_so_a_load_names_the_file_that_exists(tmp_path, monkeypatch):
     """The old name is gone; a manager still listing it would load nothing.
 
-    Modelled on the real defect risk: ``ModelInfo.bmodel_files`` is what the
+    Modelled on the real defect risk: ``ModelInfo.gguf_files`` is what the
     worker's command line is built from, and it is refreshed by a scan. An
     update renames the file, so without a rescan a load in the window between
     the swap and the console's next poll hands the worker a deleted path.
     """
     entry, _old = await _installed_entry(tmp_path)
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", b"n" * 32)}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", b"n" * 32)}).install(monkeypatch)
     rescanned: list[str] = []
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     dm.on_installed = rescanned.append
@@ -905,10 +958,10 @@ async def test_a_directory_that_vanishes_mid_update_is_not_resurrected(tmp_path,
         entered.set()
         await release.wait()
         if tag.endswith(DFLAG_MD5_SUFFIX):
-            (Path(dest_dir) / "new-build.bmodel.md5").write_text(
-                f"{hashlib.md5(b'n').hexdigest()}  new-build.bmodel\n")
+            (Path(dest_dir) / "new-build.gguf.md5").write_text(
+                f"{hashlib.md5(b'n').hexdigest()}  new-build.gguf\n")
         else:
-            (Path(dest_dir) / "new-build.bmodel").write_bytes(b"n")
+            (Path(dest_dir) / "new-build.gguf").write_bytes(b"n")
         return 0, ["ok"]
 
     async def ensure(on_line=None, **_kw):
@@ -940,7 +993,7 @@ async def test_a_digest_does_not_block_the_event_loop(tmp_path, monkeypatch):
     """While a large file is hashed, other coroutines keep running."""
     entry = _entry()
     body = b"b" * 1024
-    FakeDfss({entry["dflag"]: ("m.bmodel", body)}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("m.gguf", body)}).install(monkeypatch)
 
     import hashlib as _hashlib
     import threading
@@ -987,7 +1040,7 @@ async def test_the_hash_itself_runs_off_the_loop_thread(tmp_path):
     """``md5_file_async`` is a thread hop, not a coroutine that pretends to be one."""
     import threading
 
-    target = tmp_path / "m.bmodel"
+    target = tmp_path / "m.gguf"
     target.write_bytes(b"payload")
     caller = threading.get_ident()
     seen: list[int] = []
@@ -1033,7 +1086,7 @@ async def test_an_update_refuses_the_fixed_url_and_keeps_the_installed_build(
     # Nothing was downloaded over the URL, and the old file is untouched.
     assert ("url", entry["dfss"]) not in fake.calls
     assert old.read_bytes() == b"x"
-    assert sorted(p.name for p in old.parent.iterdir()) == ["old-build.bmodel"]
+    assert sorted(p.name for p in old.parent.iterdir()) == ["old-build.gguf"]
 
 
 async def test_an_update_does_not_downgrade_a_newer_installed_build(
@@ -1045,7 +1098,7 @@ async def test_an_update_does_not_downgrade_a_newer_installed_build(
     saying ``update_available`` -- the board losing bytes it already had.
     """
     entry = _entry()
-    newer = "build-20261104.bmodel"
+    newer = "build-20261104.gguf"
     directory = _installed(tmp_path, entry["id"], newer)
     older = entry["dfss"].rsplit("/", 1)[-1]
     fake = FakeDfss({}, fail_tags={entry["dflag"], entry["dflag"] + DFLAG_MD5_SUFFIX})
@@ -1067,11 +1120,11 @@ async def test_a_partial_tag_outage_stops_the_whole_update(tmp_path, monkeypatch
     """One file without a tag is enough: a mixed set is not a released build."""
     entry = _tagged_ocr()
     files = catalog_file_set(entry)
-    directory = _installed(tmp_path, entry["id"], "stale-det.bmodel")
-    tags = {files[0]["dflag"]: ("new-det.bmodel", b"d"),
-            files[1]["dflag"]: ("new-rec320.bmodel", b"r"),
-            files[2]["dflag"]: ("new-rec640.bmodel", b"r"),
-            files[3]["dflag"]: ("new-rec1600.bmodel", b"r")}
+    directory = _installed(tmp_path, entry["id"], "stale-det.gguf")
+    tags = {files[0]["dflag"]: ("new-det.gguf", b"d"),
+            files[1]["dflag"]: ("new-rec320.gguf", b"r"),
+            files[2]["dflag"]: ("new-rec640.gguf", b"r"),
+            files[3]["dflag"]: ("new-rec1600.gguf", b"r")}
     fake = FakeDfss(tags, fail_tags={files[2]["dflag"]})
     for f in files:
         fake.tags.setdefault(f["dfss"].rsplit("/", 1)[-1], ("unused", b""))
@@ -1083,7 +1136,7 @@ async def test_a_partial_tag_outage_stops_the_whole_update(tmp_path, monkeypatch
     assert job.state == "error"
     assert "无法更新" in job.message
     # The half-fetched files went with the staging directory, not into models/.
-    assert sorted(p.name for p in directory.iterdir()) == ["stale-det.bmodel"]
+    assert sorted(p.name for p in directory.iterdir()) == ["stale-det.gguf"]
     assert dm.active_names() == set()
 
 
@@ -1097,9 +1150,9 @@ async def test_a_download_onto_an_older_build_replaces_it(tmp_path, monkeypatch)
     true for the file that was just fetched.
     """
     entry = _entry()
-    directory = _installed(tmp_path, entry["id"], "old-build.bmodel")
+    directory = _installed(tmp_path, entry["id"], "old-build.gguf")
     new_body = b"n" * 128
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", new_body)}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", new_body)}).install(monkeypatch)
     rescanned: list[str] = []
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     dm.on_installed = rescanned.append
@@ -1107,20 +1160,20 @@ async def test_a_download_onto_an_older_build_replaces_it(tmp_path, monkeypatch)
     await dm._tasks[job.id]
 
     assert job.state == "done", job.message
-    assert sorted(p.name for p in directory.iterdir()) == ["new-build.bmodel"]
-    assert (directory / "new-build.bmodel").read_bytes() == new_body
-    assert "已替换旧文件 old-build.bmodel" in job.message
+    assert sorted(p.name for p in directory.iterdir()) == ["new-build.gguf"]
+    assert (directory / "new-build.gguf").read_bytes() == new_body
+    assert "已替换旧文件 old-build.gguf" in job.message
     assert rescanned == [entry["id"]], "the renamed bmodel needs a rescan"
 
 
 async def test_a_download_keeps_what_is_not_a_bmodel(tmp_path, monkeypatch):
     """A tokenizer or config directory beside the bmodel is the operator's."""
     entry = _entry()
-    directory = _installed(tmp_path, entry["id"], "old-build.bmodel")
+    directory = _installed(tmp_path, entry["id"], "old-build.gguf")
     (directory / "tokenizer_config.json").write_text("{}")
     (directory / "sub").mkdir()
     (directory / "sub" / "chat_template.jinja").write_text("x")
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", b"n")}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", b"n")}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_dfss(entry["dfss"], entry["id"], files=[entry])
     await dm._tasks[job.id]
@@ -1128,14 +1181,14 @@ async def test_a_download_keeps_what_is_not_a_bmodel(tmp_path, monkeypatch):
     assert job.state == "done", job.message
     assert (directory / "tokenizer_config.json").is_file()
     assert (directory / "sub" / "chat_template.jinja").is_file()
-    assert sorted(p.name for p in directory.glob("*.bmodel")) == ["new-build.bmodel"]
+    assert sorted(p.name for p in directory.glob("*.gguf")) == ["new-build.gguf"]
 
 
 async def test_a_first_install_replaces_nothing_and_says_nothing(
         tmp_path, monkeypatch):
     """The replacement branch must be silent when the directory was empty."""
     entry = _entry()
-    FakeDfss({entry["dflag"]: ("new-build.bmodel", b"n")}).install(monkeypatch)
+    FakeDfss({entry["dflag"]: ("new-build.gguf", b"n")}).install(monkeypatch)
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
     job = dm.start_dfss(entry["dfss"], entry["id"], files=[entry])
     await dm._tasks[job.id]
@@ -1152,7 +1205,7 @@ def test_a_failed_exdev_copy_leaves_no_part_file(tmp_path, monkeypatch):
     """
     entry = _entry()
     dm = DownloadManager(tmp_path / "models", tmp_path / "staging")
-    source = tmp_path / "staging-file.bmodel"
+    source = tmp_path / "staging-file.gguf"
     source.write_bytes(b"x")
     job = dl.DownloadJob(id="j", kind="dfss", target="t", name=entry["id"])
     dm.jobs[job.id] = job
