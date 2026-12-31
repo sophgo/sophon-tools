@@ -1,6 +1,6 @@
 #!/bin/bash
 
-GET_INFO_VERSION="1.7.3"
+GET_INFO_VERSION="1.8.0"
 
 shopt -s compat31
 
@@ -183,6 +183,252 @@ function get_ion_usage()
         echo "$usage"
     else
         echo "0"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# CV84X6 PMIC 功耗与电压精确采集（MP2985B / JWH63782，基于完整 Datasheet 与 AVP 负载线公式）
+#
+# Datasheet 核对要点：
+#   1) JWH63782 (MFR_ID 0x99 = 0x5702, Rev.0.1 p.24-25, p.30-32, p.40-41):
+#      - VOUT_MODE(20h): 21h=VID, 16h=ULINEAR16(N=-10), 17h=ULINEAR16(N=-9), 40h=Direct(1mV/LSB)
+#      - VID 公式: VREF(mV) = (VID + 49) * VID_Step * GRS
+#          VID_Step: page5 C2h 高字节 0->5mV, 非0->10mV
+#          GRS     : page5 22h bit[7:6] 0->1.0, 1->0.6, 2->0.4
+#      - AVP 负载线公式 Eq.(2): VOUT = VOUT@NO_LOAD - ILOAD * RLL
+#          RLL 由 VOUT_DROOP(28h, page0/1) SLINEAR11 配置（同系早期芯片如 JWH6374 在 page2 05h/06h）
+#      - READ_VOUT(8Bh) 经 VOSEN/VOREF 差分采样，反映带载压降后的实际 VOUT；
+#        READ_IOUT(8Ch) 为 SLINEAR11 (D = M * 2^N A)；JWH63782 无 READ_POUT(96h)。
+#   2) MP2985B (MFR_ID 0x99 = 0x5303, EVB 真机实测核验):
+#      - VOUT_MODE(20h): 40h=Direct(1mV/LSB) 或 17h=ULINEAR16(N=-9)
+#      - VOUT_COMMAND(21h) 恒为 VID 编码: (VID + 49) * step * gain
+#          step: page2 0Dh bit[4] 1->5mV, 0->10mV
+#          gain: page2 0Eh bit[0] 1->0.5, 0->1.0
+#      - VOUT_DROOP(28h) / READ_IOUT(8Ch) 均为标准 PMBus SLINEAR11。
+#   3) 功耗计算（绝不重复扣减压降，绝不拿空载电压 VOUT_COMMAND 乘电流）:
+#      - 正常路径: READ_VOUT(已含负载线压降) × READ_IOUT -> POUT = VOUT * ILOAD
+#      - READ_VOUT 缺失回退: 按 AVP Eq.(2) VOUT = VOUT@NO_LOAD - ILOAD * RLL 再算 POUT
+#      - READ_IOUT 缺失回退: 当 DC 负载线生效 (RLL > 0 且 V_noload > READ_VOUT) 时，
+#        由 Eq.(2) 反推 ILOAD = (VOUT@NO_LOAD - READ_VOUT) / RLL 再算 POUT
+#   4) 硬件安全约束: 严禁对 5036000.i2c 发 SMBus Block Read（会触发 DesignWare I2C
+#      IRQ 风暴导致总线锁死），全程只使用 byte/word 读写，读完 page2/5 后必切回 page0。
+
+# [16-bit raw hex/dec] -> PMBus SLINEAR11 浮点值 (M * 2^N)
+function pmbus_decode_slinear11() {
+    local raw_str="${1:-}" raw_dec
+    case "${raw_str}" in
+        0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) raw_dec=$(( raw_str )) ;;
+        [0-9]*) raw_dec=$(( 10#${raw_str} )) ;;
+        *) return 1 ;;
+    esac
+    awk -v raw="${raw_dec}" 'BEGIN {
+        exp5 = int(raw / 2048) % 32;
+        if (exp5 >= 16) exp5 -= 32;
+        mant = raw % 2048;
+        if (mant >= 1024) mant -= 2048;
+        printf "%.6f\n", mant * (2 ^ exp5);
+    }'
+}
+
+# [raw hex/dec] [vout_mode byte hex/dec] [vid_step_mv] [grs] -> 电压 (mV 浮点)
+function pmbus_decode_vout_mv() {
+    local raw_str="${1:-}" mode_str="${2:-0x40}" step="${3:-5}" grs="${4:-1.0}"
+    local raw_dec mode_dec
+    case "${raw_str}" in
+        0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) raw_dec=$(( raw_str )) ;;
+        [0-9]*) raw_dec=$(( 10#${raw_str} )) ;;
+        *) return 1 ;;
+    esac
+    case "${mode_str}" in
+        0x[0-9a-fA-F]*|0X[0-9a-fA-F]*) mode_dec=$(( mode_str & 0xFF )) ;;
+        [0-9]*) mode_dec=$(( 10#${mode_str} & 0xFF )) ;;
+        *) mode_dec=64 ;;
+    esac
+    awk -v raw="${raw_dec}" -v mode="${mode_dec}" -v step="${step}" -v grs="${grs}" 'BEGIN {
+        if (mode == 64) {
+            # 0x40: Direct 1mV/LSB
+            printf "%.3f\n", raw + 0.0;
+        } else if (mode == 33) {
+            # 0x21: Intel VID (VID + 49) * step * GRS
+            vid = raw % 256;
+            if (vid == 0) printf "0.000\n";
+            else printf "%.3f\n", (vid + 49.0) * step * grs;
+        } else if (int(mode / 32) == 0) {
+            # 0x00..0x1F: PMBus ULINEAR16 (0x16 -> N=-10, 0x17 -> N=-9)
+            exp5 = mode % 32;
+            if (exp5 >= 16) exp5 -= 32;
+            printf "%.3f\n", raw * (2 ^ exp5) * 1000.0;
+        } else {
+            printf "%.3f\n", raw + 0.0;
+        }
+    }'
+}
+
+# [vout_rd_mv] [v_noload_mv] [rll_mohm] [iout_rd_a] -> "<vout_int_mv>|<pout_2dp_W>"
+# 任意不可用参数传空串或 "NA"。读不到合法值时对应字段留空，绝不填 0 冒充。
+function calc_cv84x6_avp_power() {
+    local v_rd="${1:-NA}" v_nl="${2:-NA}" rll="${3:-NA}" i_rd="${4:-NA}"
+    awk -v v_rd_s="${v_rd}" -v v_nl_s="${v_nl}" -v rll_s="${rll}" -v i_rd_s="${i_rd}" '
+    function is_num(s) { return (s ~ /^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)$/) }
+    BEGIN {
+        v_rd_given = is_num(v_rd_s);
+        v_rd_ok = (v_rd_given && (v_rd_s + 0.0) >= 300.0 && (v_rd_s + 0.0) <= 2000.0);
+        v_nl_ok = (is_num(v_nl_s) && (v_nl_s + 0.0) >= 300.0 && (v_nl_s + 0.0) <= 2000.0);
+        rll_val = (is_num(rll_s) && (rll_s + 0.0) > 0.0) ? (rll_s + 0.0) : 0.0;
+        i_rd_ok = (is_num(i_rd_s) && (i_rd_s + 0.0) >= -0.5 && (i_rd_s + 0.0) <= 250.0);
+
+        # 若 READ_VOUT 已读出但落出正常核心电压范围（如掉电/欠压 50mV），不得用 VOUT_COMMAND 掩盖
+        if (v_rd_given && !v_rd_ok) exit 0;
+
+        vout = -1.0; iout = -1.0;
+        if (v_rd_ok && i_rd_ok) {
+            # Case 1: READ_VOUT 已反映带载负载线压降，直接算 POUT = READ_VOUT * READ_IOUT
+            vout = v_rd_s + 0.0;
+            iout = ((i_rd_s + 0.0) < 0.0) ? 0.0 : (i_rd_s + 0.0);
+        } else if (!v_rd_given && v_nl_ok && i_rd_ok) {
+            # Case 2: READ_VOUT 缺失时，按 AVP Eq.(2): VOUT = VOUT@NO_LOAD - ILOAD * RLL
+            iout = ((i_rd_s + 0.0) < 0.0) ? 0.0 : (i_rd_s + 0.0);
+            vout = (v_nl_s + 0.0) - iout * rll_val;
+        } else if (v_rd_ok && !i_rd_ok && v_nl_ok && rll_val > 0.0 && ((v_nl_s + 0.0) > (v_rd_s + 0.0))) {
+            # Case 3: READ_IOUT 缺失且存在 DC 负载线压降时，由 Eq.(2) 反推 ILOAD = (V_noload - VOUT) / RLL
+            vout = v_rd_s + 0.0;
+            iout = ((v_nl_s + 0.0) - vout) / rll_val;
+        } else if (v_rd_ok) {
+            # 仅有电压、无电流且无法反推，保留电压、功耗留空
+            printf "%.0f|\n", v_rd_s + 0.0;
+            exit 0;
+        } else {
+            exit 0;
+        }
+
+        if (vout < 300.0 || vout > 2000.0) exit 0;
+        pout = (vout / 1000.0) * iout;
+        if (pout < 0.0 || pout > 300.0) {
+            printf "%.0f|\n", vout;
+            exit 0;
+        }
+        printf "%.0f|%.2f\n", vout, pout;
+    }'
+}
+
+# CV84X6 主芯片（CPU/TPU 同轨）实时电压与功耗采集 -> 输出 "<VDDC_VOLTAGE(mV)>|<VDDC_POWER(W)>"
+function collect_cv84x6_pmic_metrics() {
+    local dvfs_dir="/sys/devices/platform/cv84x2-dvfs"
+
+    # 优先走 PMBUS0 (5036000.i2c) 同步采集 VOUT/VOUT_CMD/VOUT_DROOP/IOUT（支持 MP2985B & JWH63782）
+    # 注意：绝不与 cv84x2-dvfs/cpu_volt_mv（直写 5036000.i2c MMIO）混用；对 5036000.i2c 加 flock 互斥
+    if [[ "$(cmd_validate i2cget)" == "1" ]] && [[ "$(cmd_validate i2cset)" == "1" ]]; then
+        local bus="" dev=""
+        for dev in /sys/class/i2c-dev/i2c-*; do
+            case "$(readlink -f "${dev}/device" 2>/dev/null)" in
+                *5036000*) bus="${dev##*-}"; break ;;
+            esac
+        done
+        if [[ -n "${bus}" ]]; then
+            local _lock_fd="" _lock_file=""
+            if [[ "$(cmd_validate flock)" == "1" ]]; then
+                for _lock_file in /run/lock/cv84x6_pmbus0.lock /tmp/.cv84x6_pmbus0.lock; do
+                    if [ -w "${_lock_file}" ] || { [ ! -e "${_lock_file}" ] && [ -w "${_lock_file%/*}" ]; }; then
+                        if { exec 9>>"${_lock_file}"; } 2>/dev/null; then
+                            flock -w 2 9 2>/dev/null || true
+                            _lock_fd=9
+                            break
+                        fi
+                    fi
+                done
+            fi
+
+            local addr="" mfr_id="" pmic="" res=""
+            for addr in 0x20 0x00; do
+                i2cset -a -f -y "${bus}" "${addr}" 0x00 0x00 b 2>/dev/null || continue
+                mfr_id=$(i2cget -a -f -y "${bus}" "${addr}" 0x99 w 2>/dev/null)
+                case "${mfr_id,,}" in
+                    0x5303|0x0353) pmic="MP2985B"; break ;;
+                    0x5702|0x0257) pmic="JWH63782"; break ;;
+                esac
+            done
+
+            if [[ -n "${pmic}" ]]; then
+                local step="5" grs="1.0" cfg1="" cfg2=""
+                if [[ "${pmic}" == "MP2985B" ]]; then
+                    if i2cset -a -f -y "${bus}" "${addr}" 0x00 0x02 b 2>/dev/null; then
+                        cfg1=$(i2cget -a -f -y "${bus}" "${addr}" 0x0d w 2>/dev/null)
+                        cfg2=$(i2cget -a -f -y "${bus}" "${addr}" 0x0e w 2>/dev/null)
+                        case "${cfg1}" in 0x[0-9a-fA-F]*) (( (cfg1 & 0x10) != 0 )) && step="5" || step="10" ;; esac
+                        case "${cfg2}" in 0x[0-9a-fA-F]*) (( (cfg2 & 0x01) != 0 )) && grs="0.5" || grs="1.0" ;; esac
+                    fi
+                elif [[ "${pmic}" == "JWH63782" ]]; then
+                    if i2cset -a -f -y "${bus}" "${addr}" 0x00 0x05 b 2>/dev/null; then
+                        cfg1=$(i2cget -a -f -y "${bus}" "${addr}" 0xc2 w 2>/dev/null)
+                        cfg2=$(i2cget -a -f -y "${bus}" "${addr}" 0x22 w 2>/dev/null)
+                        case "${cfg1}" in 0x[0-9a-fA-F]*) (( ((cfg1 >> 8) & 0xFF) != 0 )) && step="10" || step="5" ;; esac
+                        case "${cfg2}" in 0x[0-9a-fA-F]*)
+                            local _gb=$(( (cfg2 >> 6) & 0x3 ))
+                            if [ "${_gb}" -eq 1 ]; then grs="0.6"; elif [ "${_gb}" -eq 2 ]; then grs="0.4"; else grs="1.0"; fi
+                        ;; esac
+                    fi
+                fi
+                # 必切回 page0（CPU/TPU 共享物理主轨）
+                i2cset -a -f -y "${bus}" "${addr}" 0x00 0x00 b 2>/dev/null || true
+
+                local vmode="" vcmd_raw="" vdrp_raw="" vout_raw="" iout_raw=""
+                vmode=$(i2cget -a -f -y "${bus}" "${addr}" 0x20 b 2>/dev/null)
+                vcmd_raw=$(i2cget -a -f -y "${bus}" "${addr}" 0x21 w 2>/dev/null)
+                vdrp_raw=$(i2cget -a -f -y "${bus}" "${addr}" 0x28 w 2>/dev/null)
+                vout_raw=$(i2cget -a -f -y "${bus}" "${addr}" 0x8b w 2>/dev/null)
+                iout_raw=$(i2cget -a -f -y "${bus}" "${addr}" 0x8c w 2>/dev/null)
+
+                local v_nl="NA" v_rd="NA" rll="NA" i_rd="NA"
+                if [[ "${vcmd_raw}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                    if [[ "${pmic}" == "MP2985B" ]]; then
+                        v_nl=$(pmbus_decode_vout_mv "${vcmd_raw}" 0x21 "${step}" "${grs}")
+                    else
+                        v_nl=$(pmbus_decode_vout_mv "${vcmd_raw}" "${vmode:-0x21}" "${step}" "${grs}")
+                    fi
+                fi
+                if [[ "${vout_raw}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                    v_rd=$(pmbus_decode_vout_mv "${vout_raw}" "${vmode:-0x40}" "${step}" "${grs}")
+                fi
+                if [[ "${vdrp_raw}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                    rll=$(pmbus_decode_slinear11 "${vdrp_raw}")
+                fi
+                if [[ "${iout_raw}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                    i_rd=$(pmbus_decode_slinear11 "${iout_raw}")
+                fi
+
+                res=$(calc_cv84x6_avp_power "${v_rd}" "${v_nl}" "${rll}" "${i_rd}")
+            fi
+
+            if [[ -n "${_lock_fd}" ]]; then
+                flock -u 9 2>/dev/null || true
+                exec 9>&- 2>/dev/null || true
+            fi
+
+            if [[ -n "${res}" ]]; then
+                echo "${res}"
+                return 0
+            fi
+        fi
+    fi
+
+    # 回退（仅在非 root 或 I2C 不可达时读 sysfs，避免与 /dev/i2c-* 并发访问 5036000.i2c）
+    local sys_mv="" sys_pw=""
+    if [ -r "${dvfs_dir}/cpu_volt_mv" ]; then
+        sys_mv=$(awk '{print $1}' "${dvfs_dir}/cpu_volt_mv" 2>/dev/null)
+        case "${sys_mv}" in
+            ''|*[!0-9]*) sys_mv="" ;;
+        esac
+    fi
+    if [ -r "${dvfs_dir}/cpu_pwr_mW" ]; then
+        local _mw
+        _mw=$(awk '{print $1}' "${dvfs_dir}/cpu_pwr_mW" 2>/dev/null)
+        case "${_mw}" in
+            ''|*[!0-9]*) ;;
+            *) sys_pw=$(awk -v m="${_mw}" 'BEGIN{printf "%.2f", m/1000.0}') ;;
+        esac
+    fi
+    if [[ -n "${sys_mv}" || -n "${sys_pw}" ]]; then
+        echo "${sys_mv}|${sys_pw}"
     fi
 }
 
@@ -1287,52 +1533,19 @@ if [[ "$GET_INFO_PMBUS_ENABLE" == "1" ]]; then
     fi
 fi
 
-# VDDC_VOLTAGE —— CV84X6 主芯片（CPU/TPU 同轨）实时电压
-# 两条路径按优先级尝试，前者为正常路径，后者兜住 dtb/驱动不匹配的设备：
-#   1) sysfs：驱动 probe 成功时 /sys/devices/platform/cv84x2-dvfs/cpu_volt_mv 可读，
-#      内容形如 "980 mV (pmic=JWH63782)"，驱动内部已完成 PMBus 换算，最准最省事。
-#   2) i2c 直读：驱动未就绪时回退。按控制器 5036000 反查总线号（dts 无 i2c aliases，
-#      总线号按 probe 顺序分配、不固定），PMIC 地址按 MFR_ID(0x99)=0x5702 在 0x00/0x20
-#      两个候选上探测（实测 SE13 板在 0x00，wevb 板在 0x20）。
-# 读不到就保持空，绝不填 0 或估算值 —— 空表示"该板不可测"，0 会被下游误当成真实读数。
+# VDDC_VOLTAGE & VDDC_POWER —— CV84X6 主芯片（CPU/TPU 同轨）实时电压与功耗
+# 基于完整 Datasheet（MP2985B / JWH63782）与 AVP 负载线公式：
+#   VOUT = VOUT@NO_LOAD - ILOAD * RLL,  POUT = VOUT * ILOAD
+# 优先通过 PMBUS0 (5036000.i2c) 同步采集 READ_VOUT/VOUT_COMMAND/VOUT_DROOP/READ_IOUT，
+# 非 root 或 I2C 不可达时自动回退 /sys/devices/platform/cv84x2-dvfs/cpu_volt_mv。
+# CPU 与 TPU 物理同轨，VTPU_VOLTAGE / VTPU_POWER 保持为空，绝不拿 VDDC 值冒充。
 if [[ "${WORK_MODE}" == "SOC" ]] && [[ "${CPU_MODEL}" == "cv84x6" ]]; then
-    _cv_dvfs_dir="/sys/devices/platform/cv84x2-dvfs"
-    if [ -r "${_cv_dvfs_dir}/cpu_volt_mv" ]; then
-        _cv_mv=$(awk '{print $1}' "${_cv_dvfs_dir}/cpu_volt_mv" 2>/dev/null)
-        case "${_cv_mv}" in
-            ''|*[!0-9]*) _cv_mv="" ;;
-        esac
-        VDDC_VOLTAGE="${_cv_mv}"
+    _cv_pmic_pair=$(collect_cv84x6_pmic_metrics)
+    if [[ -n "${_cv_pmic_pair}" ]]; then
+        VDDC_VOLTAGE="${_cv_pmic_pair%%|*}"
+        VDDC_POWER="${_cv_pmic_pair#*|}"
     fi
-    if [[ -z "${VDDC_VOLTAGE}" ]] && [[ "$(cmd_validate i2cget)" == "1" ]]; then
-        # 反查 PMBUS0（5036000.i2c）对应的 /dev/i2c-N
-        _cv_bus=""
-        for _cv_dev in /sys/class/i2c-dev/i2c-*; do
-            case "$(readlink -f "${_cv_dev}/device" 2>/dev/null)" in
-                *5036000*) _cv_bus="${_cv_dev##*-}"; break ;;
-            esac
-        done
-        if [[ -n "${_cv_bus}" ]]; then
-            for _cv_addr in 0x00 0x20; do
-                # -a：i2cget/i2cset 默认拒绝 0x08 以下地址，0x00 必须加 -a 才可访问
-                _cv_id=$(i2cget -a -f -y "${_cv_bus}" "${_cv_addr}" 0x99 w 2>/dev/null)
-                if [[ "${_cv_id}" == "0x5702" ]]; then
-                    # 确保读的是 page0（CPU rail），否则 READ_VOUT 取到的是别的 page
-                    i2cset -a -f -y "${_cv_bus}" "${_cv_addr}" 0x00 0x00 b 2>/dev/null
-                    _cv_vid=$(i2cget -a -f -y "${_cv_bus}" "${_cv_addr}" 0x8b w 2>/dev/null)
-                    case "${_cv_vid}" in
-                        0x*)
-                            # step=10mV、GRS=1.0（本芯片实测确定，见 BSP 笔记 §87.22）
-                            VDDC_VOLTAGE=$(( (${_cv_vid} + 49) * 10 ))
-                            ;;
-                    esac
-                    break
-                fi
-            done
-        fi
-        unset _cv_bus _cv_addr _cv_id _cv_vid
-    fi
-    unset _cv_dvfs_dir _cv_mv _cv_dev
+    unset _cv_pmic_pair
 fi
 
 
@@ -1431,6 +1644,10 @@ if [[ "${WORK_MODE}" == "SOC" ]]; then
             for _bus in /dev/i2c-*; do
                 [ -e "$_bus" ] || continue
                 _b=${_bus#/dev/i2c-}
+                # 跳过 PMBUS0 (5036000.i2c)：该总线仅接核心 PMIC，不接 MCU，避免向 PMBus 总线发送 0x17 探针
+                case "$(readlink -f "/sys/class/i2c-dev/i2c-${_b}/device" 2>/dev/null)" in
+                    *5036000*) continue ;;
+                esac
                 _mcubt=$(i2cget -f -y "$_b" 0x17 0x00 2>/dev/null)
                 _mcusw=$(i2cget -f -y "$_b" 0x17 0x01 2>/dev/null)
                 _mcuhw=$(i2cget -f -y "$_b" 0x17 0x02 2>/dev/null)

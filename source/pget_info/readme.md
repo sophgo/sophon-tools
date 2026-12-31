@@ -67,19 +67,25 @@ ls *get_info.log.gz | sort -n | xargs -I{} zcat {} 1>>/data/get_info.log
 
 1. get_info默认不会使用pmbus工具记录PMIC相关信息，如果需要，请确保除了get_info之外没有其他任何程序在操作PMIC，然后配置环境变量`GET_INFO_PMBUS_ENABLE=1`后运行get_info即可
 
-#### CV84X6 电压采集说明
+#### CV84X6 电压与功耗采集说明
 
-CV84X6（CV84X2）没有 bm1684 那类 pmbus 电源监控器件，但主芯片电压由 `cv84x2-dvfs-pmbus` 驱动通过 PMBus 控制 JWH63782 PMIC，因此 `VDDC_VOLTAGE(mV)` 可以采集到实时值：
+CV84X6（CV84X2）主芯片（CPU + TPU 共享物理单轨 `PAGE 0`）由 PMBUS0 控制器（`5036000.i2c`）挂载 `MP2985B`（`MFR_ID=0x5303`）或 `JWH63782`（`MFR_ID=0x5702`）PMIC，`VDDC_VOLTAGE(mV)` 与 `VDDC_POWER(W)` 均可实时采集：
 
-* **首选路径**：读 `/sys/devices/platform/cv84x2-dvfs/cpu_volt_mv`（驱动 probe 成功后存在，驱动内部已完成 PMBus 换算）。不依赖 `GET_INFO_PMBUS_ENABLE`。
-* **回退路径**：驱动未就绪（如 dtb 缺 `pmic-addr` 属性导致 probe 失败）时，按 `5036000.i2c` 控制器反查总线号，在 `0x00` / `0x20` 两个候选地址上按 `MFR_ID=0x5702` 探测，按 `V=(VID+49)×10` 换算。
-* **`VTPU_VOLTAGE(mV)` 恒为空**：该芯片 CPU 与 TPU 共用同一路供电（single rail, shared），page1 从未使能，物理上不存在独立的 TPU 电压，故不采集、也不用 CPU 值冒充。
+* **精确计算公式（完整 Datasheet + AVP 负载线核对）**：
+  * $V_{OUT} = V_{OUT@\text{NO LOAD}} - I_{LOAD} \times R_{LL}$，$P_{OUT} = V_{OUT} \times I_{LOAD}$
+  * 正常路径同步读取 `VOUT_MODE(0x20)`、`VOUT_COMMAND(0x21)`、`VOUT_DROOP(0x28)`、`READ_VOUT(0x8B)`、`READ_IOUT(0x8C)`：
+    * `MP2985B` 支持 `Direct(1mV/LSB)` / `ULINEAR16` 及 `page2 0Dh/0Eh` 的 `5/10mV` VID 步进与增益；
+    * `JWH63782` 支持 `VID(0x21)` / `ULINEAR16(0x16/0x17)` / `Direct(0x40)` 及 `page5 C2h/22h` 的 `VID_Step` 与 `GRS(1.0/0.6/0.4)`；
+    * `READ_VOUT` 经 `VOSEN/VOREF` 差分采样已包含带载压降（绝不重复扣减，也不拿空载电压 `VOUT_COMMAND` 乘电流）；当 `READ_VOUT` 或 `READ_IOUT` 任一缺失时自动按 AVP 公式回退。
+* **非 root 回退**：无权访问 `/dev/i2c-*` 时，自动回退读 `/sys/devices/platform/cv84x2-dvfs/cpu_volt_mv`（及 `cpu_pwr_mW`，若存在）。
+* **`VTPU_VOLTAGE(mV)` / `VTPU_POWER(W)` 恒为空**：该芯片 CPU 与 TPU 共用同一路物理供电，page1 从未使能，不拿 `VDDC` 值冒充。
 * **读不到时留空**：不填 0、不做估算，空值表示"该板不可测"。
 
 ``` bash
-root@cv84x6:~$ sudo bash get_info.sh | grep -E "CPU_MODEL|VDDC_VOLTAGE"
+root@cv84x6:~$ sudo bash get_info.sh | grep -E "CPU_MODEL|VDDC_"
 CPU_MODEL|cv84x6|
-VDDC_VOLTAGE(mV)|980|
+VDDC_POWER(W)|7.34|
+VDDC_VOLTAGE(mV)|940|
 ```
 
 #### CV84X6 TPU 运行态采集说明
